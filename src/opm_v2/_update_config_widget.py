@@ -340,7 +340,8 @@ class OPMSettingsV2(QWidget):
             connect_to_fn=self.update_config,
         )
         self.cmbx_ao_mirror.setToolTip(
-            "Snapshot this correction at acquisition start. Applied when AO runs."
+            "Changing this selection immediately applies the correction to the mirror. "
+            "Also use it as the starting correction for acquisition AO."
         )
         self.cmbx_ao_sequential_correction.setToolTip(
             "Reuse the starting correction, chain completed AO results within this "

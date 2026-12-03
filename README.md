@@ -108,8 +108,10 @@ instead of silently substituting another correction.
 
 **Last optimized** as the starting correction deliberately imports the saved
 result from before acquisition start, including its mirror reference. Changing
-these controls does not move the mirror; the selected correction is applied
-when AO runs. **AO mode** still determines when optimization runs, and
+**Starting correction** immediately applies that correction to the mirror and
+selects the starting correction for acquisition AO. **Sequential correction**
+controls subsequent AO runs without moving the mirror when edited.
+**AO mode** still determines when optimization runs, and
 **AO Metric Accept** still determines which valid fitted updates are accepted.
 Existing configurations retain their previous initialization behavior until
 the new settings are changed.

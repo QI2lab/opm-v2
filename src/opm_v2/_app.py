@@ -1621,6 +1621,10 @@ class OPMAppController:
         self.mmc.events.configSet.connect(self.update_live_state)
         self.update_live_state()
 
+        self.opm_settings_widget.cmbx_ao_starting_correction.currentIndexChanged.connect(
+            self.update_ao_mirror_state
+        )
+
         # Connect live preview
         self.mmc.events.continuousSequenceAcquisitionStarting.connect(
             self.setup_preview_mode_callback
@@ -1642,6 +1646,7 @@ class OPMAppController:
             "OPM STOP button -> cooperative software-boundary stop",
             "Picard shutter button -> O2-O3 shutter state",
             "mmc.events.configSet -> update_live_state",
+            "AO starting correction -> update_ao_mirror_state",
             "continuousSequenceAcquisitionStarting -> setup_preview_mode_callback",
             "Live start/stop -> suspend/restore Stage Explorer polling",
         )
@@ -2090,16 +2095,29 @@ class OPMAppController:
 
     def update_ao_mirror_state(self) -> None:
         """Apply the AO mirror state selected in the OPM settings widget."""
-        ao_mirror_state = self.config["acq_config"]["AO"]["mirror_state"]
-
-        if "system" in ao_mirror_state:
-            self.opm_ao_mirror.apply_system_flat_voltage()
-        elif "optimized" in ao_mirror_state:
-            self.opm_ao_mirror.apply_optimized_voltage()
-        elif "factory" in ao_mirror_state:
-            self.opm_ao_mirror.apply_factory_flat_voltage()
-        elif "zeros" in ao_mirror_state:
-            self.opm_ao_mirror.apply_zeros_voltage()
+        ao_mirror_state = (
+            self.opm_settings_widget.cmbx_ao_starting_correction.currentText()
+        )
+        apply_state = {
+            "system flat": self.opm_ao_mirror.apply_system_flat_voltage,
+            "last optimized": self.opm_ao_mirror.apply_optimized_voltage,
+            "factory flat": self.opm_ao_mirror.apply_factory_flat_voltage,
+            "zeros": self.opm_ao_mirror.apply_zeros_voltage,
+        }.get(ao_mirror_state)
+        if apply_state is None:
+            self.warning("UNKNOWN AO MIRROR STATE", f"Mirror state: {ao_mirror_state}")
+            return
+        try:
+            success = apply_state()
+        except Exception as exc:
+            self.warning("AO MIRROR UPDATE FAILED", f"{ao_mirror_state}: {exc}")
+            return
+        if not success:
+            self.warning(
+                "AO MIRROR UPDATE FAILED",
+                f"Could not apply and verify mirror state: {ao_mirror_state}",
+            )
+            return
 
         self.debug("AO MIRROR STATE UPDATED", f"Mirror state: {ao_mirror_state}")
 

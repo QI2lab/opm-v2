@@ -224,14 +224,12 @@ def test_registered_extension_composes_gui_engine_and_hardware_instances(
         assert controller.opm_nidaq.simulate
         assert controller.opm_picard_shutter.simulate
 
-        # Policy edits configure the next AO run without commanding the mirror.
+        # The starting correction also applies to the mirror immediately.
         settings = controller.opm_settings_widget
-        with patch.object(
-            controller.opm_ao_mirror, "set_reference_state"
-        ) as set_reference:
-            settings.cmbx_ao_starting_correction.setCurrentText("factory flat")
-            settings.cmbx_ao_sequential_correction.setCurrentText("previous AO result")
-            set_reference.assert_not_called()
+        settings.cmbx_ao_starting_correction.setCurrentText("factory flat")
+        assert controller.opm_ao_mirror._reference_state == "factory_flat"
+        settings.cmbx_ao_sequential_correction.setCurrentText("previous AO result")
+        assert controller.opm_ao_mirror._reference_state == "factory_flat"
 
         grid = controller.mda_widget.grid_plan
         controller.mda_widget.tab_wdg.setChecked(grid, True)
