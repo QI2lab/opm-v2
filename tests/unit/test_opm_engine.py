@@ -81,6 +81,92 @@ def test_autofocus_setup_delegates_standard_fields_to_mda_engine() -> None:
     assert event.action.name == ACTION_O2O3_AUTOFOCUS
 
 
+@pytest.mark.parametrize("frame_count", [1, 14])
+def test_sequence_drains_last_frame_arriving_as_camera_stops(frame_count):
+    """Reproduce the final-frame race without changing acquisition sequencing."""
+    core = MagicMock()
+    engine = _isolated_engine()
+    MDAEngine.__init__(engine, core)
+    events = tuple(MDAEvent(index={"z": i}, exposure=1) for i in range(frame_count))
+    event = SequencedEvent(events=events)
+    frames = list(range(frame_count - 1))
+    final_frame_published = False
+
+    def sequence_running():
+        nonlocal final_frame_published
+        if frames:
+            return True
+        if not final_frame_published:
+            frames.append(frame_count - 1)
+            final_frame_published = True
+        return False
+
+    core.isSequenceRunning.side_effect = sequence_running
+    core.getRemainingImageCount.side_effect = lambda: len(frames)
+    core.popNextImageAndMD.side_effect = lambda: (frames.pop(0), {})
+    core.isBufferOverflowed.return_value = False
+    engine._create_seqimg_payload_from_popped = lambda img, meta, **kw: (
+        img,
+        kw["event"],
+        meta,
+    )
+
+    payloads = list(engine._exec_single_camera_sequence(event, 0))
+
+    assert all(payload is not None for payload in payloads)
+    assert [payload[0] for payload in payloads] == list(range(frame_count))
+    assert [payload[1] for payload in payloads] == list(events)
+    assert not frames
+
+
+@pytest.mark.parametrize("received", [0, 13])
+def test_real_camera_reader_rejects_genuinely_incomplete_sequence(received):
+    core = MagicMock()
+    engine = _isolated_engine()
+    MDAEngine.__init__(engine, core)
+    event = SequencedEvent(events=tuple(MDAEvent(index={"z": i}) for i in range(14)))
+    frames = list(range(received))
+    core.getNumberOfCameraChannels.return_value = 1
+    core.isSequenceRunning.return_value = False
+    core.getRemainingImageCount.side_effect = lambda: len(frames)
+    core.popNextImageAndMD.side_effect = lambda: (frames.pop(0), {})
+    core.isBufferOverflowed.return_value = False
+    engine._create_seqimg_payload_from_popped = lambda image, meta, **kw: (
+        image,
+        kw["event"],
+        meta,
+    )
+
+    with pytest.raises(IncompleteHardwareSequenceError) as error:
+        list(engine._exec_complete_hardware_sequence(event))
+
+    assert error.value.opm_received_frames == received
+    assert error.value.expected_frames == 14
+
+
+def test_camera_reader_honors_cancellation_before_consuming_next_frame():
+    core = MagicMock()
+    engine = _isolated_engine()
+    MDAEngine.__init__(engine, core)
+    event = SequencedEvent(events=(MDAEvent(), MDAEvent()))
+    core.isSequenceRunning.return_value = True
+    core.getRemainingImageCount.return_value = 2
+    core.popNextImageAndMD.return_value = (np.ones((2, 2)), {})
+    engine._create_seqimg_payload_from_popped = lambda image, meta, **kw: (
+        image,
+        kw["event"],
+        meta,
+    )
+    stream = engine._exec_single_camera_sequence(event, 0)
+    assert next(stream) is not None
+
+    with pytest.raises(StopIteration):
+        stream.send("cancel")
+
+    core.stopSequenceAcquisition.assert_called_once_with()
+    core.popNextImageAndMD.assert_called_once_with()
+
+
 def test_sequenced_timeout_restarts_complete_tile_once() -> None:
     """Retry a failed hardware tile while preserving generator payload order."""
     engine = _isolated_engine()

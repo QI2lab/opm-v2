@@ -1612,6 +1612,58 @@ class OPMEngineV2(MDAEngine):
             return self._exec_complete_hardware_sequence(event)
         return super().exec_event(event) or ()
 
+    def _exec_single_camera_sequence(
+        self, event: SequencedEvent, t0_ms: float
+    ) -> Iterator[tuple[NDArray, MDAEvent, FrameMetaV1] | None]:
+        """Drain the final camera frame even when acquisition stops during a poll.
+
+        Read running state before buffer occupancy. The camera publishes its
+        last frame before reporting stopped; reversing these reads can mistake
+        that final buffered frame for a missing image.
+        """
+        core = self.mmcore
+        count = 0
+        pause_warned = False
+        timeout = self._initial_timeout(event)
+        frame_timeout = self._frame_timeout(event)
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            running = core.isSequenceRunning()
+            remaining = core.getRemainingImageCount()
+            if remaining:
+                timeout = frame_timeout
+                deadline = monotonic() + timeout
+                image, metadata = core.popNextImageAndMD()
+                signal = yield self._create_seqimg_payload_from_popped(
+                    image,
+                    metadata,
+                    event=event.events[count],
+                    channel=0,
+                    event_t0=t0_ms,
+                    remaining=remaining - 1,
+                )
+                count += 1
+                if signal == "cancel":
+                    core.stopSequenceAcquisition()
+                    return
+                if signal == "pause" and not pause_warned:
+                    pause_warned = True
+                    logging.getLogger("pymmcore-plus").warning(
+                        "MDA: Pause has been requested, but sequenced acquisition "
+                        "cannot yet be paused, only canceled."
+                    )
+            elif running:
+                sleep(0.001)
+            else:
+                break
+        else:
+            self._handle_timeout(timeout)
+
+        if core.isBufferOverflowed():
+            raise MemoryError("Camera circular buffer overflowed during OPM sequence")
+        for _ in range(len(event.events) - count):
+            yield None
+
     def _exec_complete_hardware_sequence(
         self,
         event: SequencedEvent,
