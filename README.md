@@ -125,13 +125,23 @@ Failed fits, invalid metrics, and rejected mirror commands still reject the
 mode. **zero** compares the candidate to the current sweep's zero probe, while
 **accept all** can deliberately retain a lower-scoring valid candidate. Console
 output labels trial measurements as **Candidate metric** and reports the
-retained value separately as **Retained best metric (historical)**.
+retained value separately as **Retained best metric (current iteration)**.
+
+At the start of each later iteration, AO remeasures the retained correction and
+resets its best metric and matching image to that measurement. Coefficients carry
+forward; the new baseline accounts for photobleaching between rounds. The same
+metric, frame averaging, and spot prior apply. A baseline measurement failure
+stops AO with the retained correction applied. Each later iteration adds one
+metric acquisition. The images (or O3 stacks) and scores are saved separately as
+`iteration_start_images` and `iteration_start_metrics` in `ao_results.zarr`.
+The existing probe-history arrays keep their original layout.
 
 After a rejected update, AO restores the retained correction, waits 100 ms,
 then measures it again using the same metric, frame averaging, and spot prior.
-The console reports **Restored correction measured metric**, the historical
-best, and the sweep's zero-probe score. This diagnostic never changes the
-retained correction or acceptance threshold, even if its score is higher.
+The console reports **Restored correction measured metric**, the best score
+recorded within the current iteration, and the sweep's zero-probe score.
+This diagnostic never changes the retained correction or acceptance threshold,
+even if its score is higher.
 Each check is saved immediately in `ao_restore_checks.zarr/check_NNNNNN` in
 the AO results directory: `image` contains the averaged image (or O3 stack);
 attributes contain the fresh score, validity, historical and zero scores,
@@ -151,9 +161,9 @@ Autofocus uses the current AO illumination and exposure with the retained
 mirror correction applied. It does not open or close any shutter. STOP is
 checked between autofocus frames and stage moves; an interrupted scan returns
 O3 to its pre-scan position. Refocus positions are saved immediately in
-`ao_alignment_focus.zarr` and included in final AO metadata. The historical
-metric acceptance threshold is unchanged. Frame averaging no longer implicitly
-triggers autofocus; use this explicit interval instead.
+`ao_alignment_focus.zarr` and included in final AO metadata. Refocusing within
+an iteration does not reset its acceptance threshold. Frame averaging no longer
+implicitly triggers autofocus; use this explicit interval instead.
 
 ## Stage Explorer polygon regions
 
