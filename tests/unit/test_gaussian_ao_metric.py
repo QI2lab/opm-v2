@@ -8,6 +8,24 @@ import pytest
 from opm_v2.utils import sensorless_ao as ao
 
 
+def test_localize_metric_fits_synthetic_spots_without_writing_figures(monkeypatch):
+    """Execute the CPU localization dependency used by the GUI's legacy metric."""
+    yy, xx = np.indices((64, 64), dtype=float)
+
+    def unexpected_plot(*args, **kwargs):
+        raise AssertionError("Metric-only localization must not write a plot")
+
+    monkeypatch.setattr(ao, "plot_2d_localization_fit_summary", unexpected_plot)
+    metrics = []
+    for sigma in (2.0, 4.0):
+        image = 100 + 10000 * np.exp(
+            -((xx - 32) ** 2 + (yy - 32) ** 2) / (2 * sigma**2)
+        )
+        metrics.append(ao.metric_localize_gauss2d(image))
+    assert np.isfinite(metrics).all()
+    assert metrics[0] > 1.8 * metrics[1]
+
+
 def spot(center=(25.3, 30.2), widths=(2.0, 3.0), amplitude=5000.0):
     """Return a Gaussian on a camera background.
 

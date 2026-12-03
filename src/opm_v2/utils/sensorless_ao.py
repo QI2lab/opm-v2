@@ -2443,9 +2443,8 @@ def localize_2d_img(
         use_gpu_filter=False,
         return_filtered_images=False,
         fit_filtered_images=False,
-        verbose=True,
+        verbose=verbose,
     )
-    save_dir_path = Path(r"F:\optimize_now")
     if save_dir_path:
         plot_2d_localization_fit_summary(r, img, coords_2d, save_dir_path, showfig)
 

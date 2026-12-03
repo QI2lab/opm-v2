@@ -81,6 +81,24 @@ def test_last_optimized_restores_the_saved_accepted_correction() -> None:
     np.testing.assert_array_equal(mirror.current_voltage, accepted_voltage)
 
 
+def test_simulated_mirror_saves_controller_state_without_vendor_sdk(tmp_path):
+    mirror = AOMirror(simulate=True)
+    mirror.output_path = tmp_path
+    coefficients = np.full(mirror.current_coeffs.shape, 0.1, dtype=np.float32)
+    assert mirror.set_modal_coefficients(coefficients)
+    mirror.update_optimized_array()
+
+    mirror.save_current_state("optimized")
+
+    saved = json.loads((tmp_path / "optimized_aoMirror_state.json").read_text())
+    np.testing.assert_allclose(saved["current_state"]["mode_amplitudes"], coefficients)
+    np.testing.assert_allclose(
+        saved["current_state"]["volt_amplitudes"], mirror.current_voltage
+    )
+    assert saved["optimized_state"]["reference_state"] == "system_flat"
+    assert (tmp_path / "optimized_aoMirror_zernike.json").is_file()
+
+
 def test_simulated_ao_mirror_preserves_position_corrections() -> None:
     """Verify saved modal corrections round-trip through mirror positions."""
     mirror = AOMirror(simulate=True, n_modes=4, n_positions=2)

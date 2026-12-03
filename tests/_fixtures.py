@@ -434,10 +434,13 @@ class CameraFrameRecorder:
         Independent copies of frames in camera delivery order.
     events : list[MDAEvent]
         Events paired with the delivered frames.
+    metadata : list[dict[str, Any]]
+        Camera-delivery metadata, including hardware-triggering evidence.
     """
 
     frames: list[np.ndarray] = field(default_factory=list)
     events: list[MDAEvent] = field(default_factory=list)
+    metadata: list[dict[str, Any]] = field(default_factory=list)
 
     def frameReady(self, frame: np.ndarray, event: MDAEvent, _meta: Any) -> None:
         """Record one camera-delivered frame and its event.
@@ -453,6 +456,7 @@ class CameraFrameRecorder:
         """
         self.frames.append(np.asarray(frame).copy())
         self.events.append(event.model_copy(deep=True))
+        self.metadata.append(deepcopy(dict(_meta)))
 
     def assert_matches_store(
         self, array: np.ndarray, storage_axes: Sequence[str]

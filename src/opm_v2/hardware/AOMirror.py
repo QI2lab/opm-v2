@@ -1017,7 +1017,8 @@ class AOMirror:
                 actuator_save_path = self._output_path / Path(
                     f"{prefix}_wfc_voltage.wcs"
                 )
-                self.wfc.save_current_positions_to_file(str(actuator_save_path))
+                if not self.simulate:
+                    self.wfc.save_current_positions_to_file(str(actuator_save_path))
 
                 # save current state and last optimized positions to disk
                 metadata_path = self._output_path / Path(

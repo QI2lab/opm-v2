@@ -8,9 +8,12 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
+import zarr
 from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtWidgets import QComboBox, QDoubleSpinBox, QSpinBox
+from pymmcore_plus.core._sequencing import SequencedEvent
 
 from opm_v2._app import ConfigStore, OPMAppController, launch_opm_app
 from opm_v2._update_config_widget import OPMSettingsV2
@@ -632,6 +635,7 @@ def run_custom_gui_selection_reaches_engine_and_tensorstore(
     camera_frame_recorder,
     opm_config_from_scenario,
     sequence_for_scenario,
+    simulate_devices,
 ) -> None:
     """Run one configured OPM mode and its options through persisted pixels."""
     scenario = gui_integration_scenario
@@ -639,6 +643,7 @@ def run_custom_gui_selection_reaches_engine_and_tensorstore(
     ao_options = scenario["ao_options"]
     simultaneous = is_simultaneous(scenario.get("laser_mode"))
     config = opm_config_from_scenario(scenario)
+    config["OPM"]["circular_buffer_mb"] = 64
     config_path = opm_config_factory.write(
         config, workspace_tmp_path / f"{scenario['name']}_gui.json"
     )
@@ -659,10 +664,9 @@ def run_custom_gui_selection_reaches_engine_and_tensorstore(
         qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
         controller = window.opm_controller
         settings = controller.opm_settings_widget
-        # Keep GUI-to-storage scenarios deterministic with DemoCamera.  The
-        # camera-start/ASI-start hardware-sequence hook has an isolated engine
-        # test; DemoCamera intermittently returns 13/14 stage-sequence frames.
-        controller.opm_engine.use_hardware_sequencing = False
+        devices = simulate_devices(controller)
+        assert controller.opm_engine.use_hardware_sequencing
+        assert not controller.opm_engine.simulate_hardware
 
         alternate_mode = "mirror" if mode == "stage" else "stage"
         settings.cmbx_opm_mode.setCurrentText(alternate_mode)
@@ -836,10 +840,7 @@ def run_custom_gui_selection_reaches_engine_and_tensorstore(
         }
         for key, expected in expected_policies.items():
             assert stored_config["acq_config"]["AO"][key] == expected
-        # Verify the GUI selections reached actual dispatched AO actions, as well
-        # as the persisted acquisition config. Demo mode skips mirror optimization;
-        # coefficient inheritance is exercised by test_ao_initialization and
-        # test_sensorless_ao with real engine/optimizer boundaries.
+        # Follow dispatched AO through the real feedback loop and saved results.
         ao_payloads = []
         for event in started_events:
             action = event.action
@@ -849,6 +850,22 @@ def run_custom_gui_selection_reaches_engine_and_tensorstore(
                 ao_payloads.append(action.data["AO"]["ao_dict"])
         if scenario["ao_mode"] != "none":
             assert ao_payloads
+            results = list(output.parent.rglob("ao_results.zarr"))
+            assert results, "AO actions did not execute and save an optimization"
+            assert devices.measurements
+            for result in results:
+                saved = zarr.open_group(str(result), mode="r")
+                assert saved["all_images"].shape[0] > 1
+                metrics = saved["all_metrics"][:]
+                finite_metrics = metrics[np.isfinite(metrics)]
+                assert finite_metrics.size > 1
+                assert np.ptp(finite_metrics) > 0
+                for key, expected in expected_policies.items():
+                    assert saved.attrs["initialization"][key] == expected
+            measured_coefficients = np.stack([m[0] for m in devices.measurements])
+            assert np.any(np.ptp(measured_coefficients, axis=0) > 0)
+            measured_voltages = np.stack([m[1] for m in devices.measurements])
+            assert np.any(np.ptp(measured_voltages, axis=0) > 0)
         for payload in ao_payloads:
             for key, expected in expected_policies.items():
                 assert payload[key] == expected
@@ -860,9 +877,7 @@ def run_custom_gui_selection_reaches_engine_and_tensorstore(
             for frame in stored_frames
         )
         if mode == "stage":
-            stage_speed_mm_s = demo_core.mda.engine.simulated_asi_state[
-                "scan_axis_speed_mm_s"
-            ]
+            stage_speed_mm_s = devices.scan_starts[0]["speed_mm_s"]
             actual_exposure_ms = (
                 scenario["scan_axis_step_um"]
                 / 1000
@@ -915,12 +930,21 @@ def run_custom_gui_selection_reaches_engine_and_tensorstore(
             frame["event_metadata"]["Camera"]["camera_crop_y"] == expected_crop_y
             for frame in stored_frames
         )
-        actions = controller.opm_engine.simulated_custom_actions
+        actions = [getattr(event.action, "name", None) for event in started_events]
+        sequenced_events = [
+            event for event in started_events if isinstance(event, SequencedEvent)
+        ]
+        if mode in {"stage", "mirror"}:
+            assert sequenced_events
+            assert any(
+                metadata.get("hardware_triggered")
+                for metadata in camera_frame_recorder.metadata
+            )
+        assert len(devices.sequence_starts) == len(sequenced_events)
         if mode == "stage":
             assert ACTION_ASI_SETUP_SCAN in actions
-            # This deterministic GUI/storage test disables camera hardware
-            # sequencing, so setup/teardown keeps the simulated ASI state idle.
-            assert controller.opm_engine.simulated_asi_transitions == ["Idle"]
+            assert devices.scan_starts
+            assert devices.properties[(devices.xy, "ScanState")] == "Idle"
             assert {
                 frame["event_metadata"]["OPM"]["excess_scan_start_positions"]
                 for frame in stored_frames
@@ -931,7 +955,7 @@ def run_custom_gui_selection_reaches_engine_and_tensorstore(
             } == {scenario.get("excess_end_frames", 0)}
         else:
             assert ACTION_ASI_SETUP_SCAN not in actions
-            assert controller.opm_engine.simulated_asi_state == {}
+            assert not devices.scan_starts
         if scenario["fluidics"] not in {"none", "1"}:
             assert ACTION_FLUIDICS in actions
         if scenario["o2o3_mode"] != "none":

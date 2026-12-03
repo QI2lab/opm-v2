@@ -30,6 +30,7 @@ classifiers = [
 # add your package dependencies here
 dependencies = [
     "imageio",
+    "localize-psf",
     "matplotlib",
     "numba",
     "ome-writers[tensorstore]",
@@ -70,6 +71,7 @@ dev = [
 lint = ["prek==0.5.7", "ruff==0.16.10"]
 
 [tool.uv.sources]
+localize-psf = { git = "https://github.com/QI2lab/localize-psf", rev = "332f991c6bea64f73738b1478bc70b46f4cc1bc7" }
 pymmcore-plus = { git = "https://github.com/pymmcore-plus/pymmcore-plus", rev = "70d330d57c97d5936e4aa8efefcab6bb161c0030" }
 pymmcore-gui = { git = "https://github.com/pymmcore-plus/pymmcore-gui", rev = "0cf73c58e287559d9d1e0b85f99824f8afd95d19" }
 pymmcore-widgets = { git = "https://github.com/pymmcore-plus/pymmcore-widgets", rev = "d61a158cb9bfc5da316f2d6cb74ea8c24206d3e4" }
