@@ -616,6 +616,15 @@ class OPMNIDAQ:
         self.reset_ao_channels()
         self.reset_do_channels()
 
+    def _create_ao_channels(self, task: daqmx.Task, names: tuple[str, str]) -> None:
+        """Configure the image and projection galvo outputs in hardware order."""
+        for address, name, limit in zip(
+            self._address_ao_mirrors, names, (6.0, 1.0), strict=True
+        ):
+            task.CreateAOVoltageChan(
+                address, name, -limit, limit, daqmx.DAQmx_Val_Volts, None
+            )
+
     def reset_ao_channels(self) -> None:
         """Stop tasks and reset analog outputs to neutral mirror positions."""
         self.clear_tasks()
@@ -634,22 +643,7 @@ class OPMNIDAQ:
         samples_per_ch_ct = ct.c_int32()
         try:
             with daqmx.Task("ResetAO") as _task:
-                _task.CreateAOVoltageChan(
-                    self._address_ao_mirrors[0],
-                    "reset_ao0",
-                    -6.0,
-                    6.0,
-                    daqmx.DAQmx_Val_Volts,
-                    None,
-                )
-                _task.CreateAOVoltageChan(
-                    self._address_ao_mirrors[1],
-                    "reset_ao1",
-                    -1.0,
-                    1.0,
-                    daqmx.DAQmx_Val_Volts,
-                    None,
-                )
+                self._create_ao_channels(_task, ("reset_ao0", "reset_ao1"))
                 _task.WriteAnalogF64(
                     1,
                     True,
@@ -698,219 +692,74 @@ class OPMNIDAQ:
     # -----------------------------------------------------#
 
     def generate_waveforms(self) -> None:
-        """Generate waveforms necessary to capture 1 'scan_type'.
-
-        Waveforms run after receiving change detection from camera trigger.
-        Possible 'scan_type':
-        - '2d' for a 2d scan is a single image mirror position.
-        - 'stage' for a 2d scan during a constant speed stage movement.
-        - 'projection' for a projection scan is a linear ramp for both the image and projection mirrors.
-        - 'mirror' for a mirror scan is n_scan_step frames x n_do channels x camera_roi
-        """
-        # Physical laser outputs and camera channels differ in simultaneous mode.
+        """Generate camera-clocked laser signals and galvo voltages."""
         groups = (
             [self._active_channels_indices]
             if self.simultaneous
             else [[index] for index in self._active_channels_indices]
         )
         if not groups and self.scan_type == "2d":
-            # External alignment illumination: a valid blanked camera cycle,
-            # with both mirrors stationary and every imaging laser TTL low.
+            # External alignment illumination: one camera cycle with no imaging laser.
             groups = [[]]
-        n_exposure_channels = len(groups)
-        if self.scan_type == "2d":
-            """Only fire the active channel lasers, keep the mirrors in their neutral positions."""
-
-            # -----------------------------------------------------#
-            # The DO channel changes with changes in camera's trigger output,
-            # There are 2 time steps per frame, except for first frame plus one final frame to reset voltage
-            self.samples_per_do_ch = (2 * n_exposure_channels - 1) + 1
-            self.samples_per_do_ch = (2 * n_exposure_channels - 1) + 1
-
-            # Generate values for DO
-            _do_waveform = np.zeros(
-                (self.samples_per_do_ch, self._num_do_channels), dtype=np.uint8
-            )
-            for ii, ind in enumerate(groups):
-                if self._laser_blanking:
-                    _do_waveform[2 * ii :: 2 * n_exposure_channels, ind] = 1
-                else:
-                    _do_waveform[:, ind] = 1
-
+        samples_per_plane = 2 * len(groups)
+        n_planes = self.n_scan_steps if self.scan_type == "mirror" else 1
+        self.samples_per_do_ch = samples_per_plane * n_planes
+        digital = np.zeros(
+            (self.samples_per_do_ch, self._num_do_channels), dtype=np.uint8
+        )
+        for index, lines in enumerate(groups):
             if self._laser_blanking:
-                _do_waveform[-1, :] = 0
+                digital[2 * index :: samples_per_plane, lines] = 1
+            else:
+                digital[:, lines] = 1
+        if self._laser_blanking:
+            digital[-1] = 0
 
-            # -----------------------------------------------------#
-            # Create ao waveform, keeping the mirrors in their neutral positions
-            # In 2d mode, the first time point gets set.
-            _ao_waveform = np.zeros((1, 2))
-            _ao_waveform[:, 0] = self._ao_neutral_positions[0]
-            _ao_waveform[:, 1] = self._ao_neutral_positions[1]
-
-        elif self.scan_type == "projection":
-            """Perform projection scan.
-
-               - Fire active lasers
-               - Synchronize image scanning mirror and projection mirror to rolling shutter.
-               - Capture one frame per active channel.
-               - Start camera in light sheet mode, apply linear ramp to each mirror?
-            """
-            # -----------------------------------------------------#
-            # The DO channel changes with changes in camera's trigger output,
-            # There are 2 time steps per frame, except for first frame plus one final frame to reset voltage
-            self.samples_per_do_ch = (2 * n_exposure_channels - 1) + 1
-            self.samples_per_do_ch = (2 * n_exposure_channels - 1) + 1
-
-            # Generate values for DO
-            _do_waveform = np.zeros(
-                (self.samples_per_do_ch, self._num_do_channels), dtype=np.uint8
-            )
-            for ii, ind in enumerate(groups):
-                if self._laser_blanking:
-                    _do_waveform[2 * ii :: 2 * n_exposure_channels, ind] = 1
-                else:
-                    _do_waveform[:, ind] = 1
-
-            if self._laser_blanking:
-                _do_waveform[-1, :] = 0
-
-            # -----------------------------------------------------#
-            # Create ao waveform, scan the image mirror and projection mirror voltages.
-            # This array is written for both AO channels and runs at the camera di rising edge
-            n_voltage_steps = int(self._exposure_s * self._daq_sample_rate_hz) + 1
-            # n_return_steps = 1
-
-            # Generate projection mirror linear ramp
+        if self.scan_type == "projection":
+            # Sweep both galvos during each exposure, then return to the start.
+            ramp_samples = int(self._exposure_s * self._daq_sample_rate_hz)
             self.proj_mirror_min_volt = self._projection_scan_range_volts / 2
-            self.proj_mirror_max_volt = -self._projection_scan_range_volts / 2
-            proj_mirror_sweep_volts = np.linspace(
-                self.proj_mirror_min_volt,
-                self.proj_mirror_max_volt,
-                n_voltage_steps - 1,
-            )
-            # proj_mirror_return_volts = np.linspace(self.proj_mirror_max_volt, self.proj_mirror_min_volt, n_return_steps)
-            # proj_mirror_volts = np.concatenate(
-            #     (proj_mirror_sweep_volts,
-            #      proj_mirror_return_volts)
-            # )
+            self.proj_mirror_max_volt = -self.proj_mirror_min_volt
             if self.verbose:
                 print(self.proj_mirror_min_volt)
                 print(self.proj_mirror_max_volt)
-
-            # Generate image scanning mirror voltage steps
-            image_mirror_max_volts = (
-                self._image_mirror_min_volt + self._image_axis_range_volts
-            )
-            image_mirror_sweep_volts = np.linspace(
-                self._image_mirror_min_volt, image_mirror_max_volts, n_voltage_steps - 1
-            )
-            # TODO: add return sweep to reset the projection mirror...
-            # image_mirror_return_volts = np.linspace(image_mirror_max_volts, self._image_mirror_min_volt, n_return_steps)
-            # image_mirror_volts = np.concatenate(
-            #     (image_mirror_sweep_volts,
-            #      image_mirror_return_volts)
-            # )
-            # Combine image and proj mirror waveforms to program to daq
-            # _ao_waveform = np.column_stack(
-            #     (image_mirror_volts,
-            #      proj_mirror_volts)
-            # )
-
-            # Create an empty AO waveform
-            _ao_waveform = np.zeros((n_voltage_steps, 2))
-            self.samples_per_ao_ch = _ao_waveform.shape[0]
-
-            # Set the last time point (when exp is off) to the first mirror positions.
-            _ao_waveform[:-1, 0] = image_mirror_sweep_volts
-            _ao_waveform[:-1, 1] = proj_mirror_sweep_volts
-
-            _ao_waveform[-1, 0] = image_mirror_sweep_volts[0]
-            _ao_waveform[-1, 1] = proj_mirror_sweep_volts[0]
-
-        elif self.scan_type == "mirror":
-            """Fire active lasers, advance image scanning galvo in a linear ramp,
-               hold the projection galvo in it's neutral position."""
-
-            # -----------------------------------------------------#
-            # The DO channel changes with changes in camera's trigger output,
-            # There are 2 time steps per frame, except for first frame plus one final frame to reset voltage
-            # Collect one frame for each scan position
-            n_voltage_steps = int(self._image_scan_steps)
-            self.samples_per_do_ch = 2 * n_voltage_steps * n_exposure_channels
-
-            # Generate values for DO
-            _do_waveform = np.zeros(
-                (self.samples_per_do_ch, self._num_do_channels), dtype=np.uint8
-            )
-            for ii, ind in enumerate(groups):
-                # Turn laser on in order for each image position
-                if self._laser_blanking:
-                    _do_waveform[2 * ii :: 2 * n_exposure_channels, ind] = 1
-                else:
-                    _do_waveform[:, ind] = 1
-
-            if self._laser_blanking:
-                _do_waveform[-1, :] = 0
-
-            # -----------------------------------------------------#
-            # Create ao waveform, scan the image mirror voltage, keep the projection mirror neutral
-            # This array is written for both AO channels
-            _ao_waveform = np.zeros((self.samples_per_do_ch, 2))
-
-            # Generate plane centers at the requested spacing around neutral.
-            # The configured range is the total sampled footprint, so N planes
-            # of width/spacing d occupy N*d while their centers span (N-1)*d.
-            centered_plane_indices = np.arange(n_voltage_steps, dtype=float)
-            centered_plane_indices -= (n_voltage_steps - 1) / 2.0
-            scan_mirror_volts = (
-                self._ao_neutral_positions[0]
-                + centered_plane_indices * self._image_axis_step_volts
-            )
-
-            # Set the last time point (when exp is off) to the first mirror positions.
-            _ao_waveform[0 : 2 * n_exposure_channels - 1, 0] = scan_mirror_volts[0]
-
-            if len(scan_mirror_volts) > 1:
-                # (2 * # active channels) voltage values for all other frames
-                _ao_waveform[2 * n_exposure_channels - 1 : -1, 0] = np.kron(
-                    scan_mirror_volts[1:], np.ones(2 * n_exposure_channels)
+            sweep = np.column_stack(
+                (
+                    np.linspace(
+                        self._image_mirror_min_volt,
+                        self._image_mirror_min_volt + self._image_axis_range_volts,
+                        ramp_samples,
+                    ),
+                    np.linspace(
+                        self.proj_mirror_min_volt,
+                        self.proj_mirror_max_volt,
+                        ramp_samples,
+                    ),
                 )
-
-            # set back to initial value at end
-            _ao_waveform[-1, 0] = scan_mirror_volts[0]
-            _ao_waveform[:, 1] = self._ao_neutral_positions[1]
-
-        elif self.scan_type == "stage":
-            """Only fire the active channel lasers,keep the mirrors in their neutral positions"""
-
-            # -----------------------------------------------------#
-            # setup digital trigger buffer on DAQ
-            self.samples_per_do_ch = 2 * int(n_exposure_channels)
-            self.samples_per_do_ch = 2 * int(n_exposure_channels)
-
-            # create DAQ pattern for laser strobing controlled via rolling shutter
-            _do_waveform = np.zeros(
-                (self.samples_per_do_ch, self._num_do_channels), dtype=np.uint8
             )
-            for ii, ind in enumerate(groups):
-                if self._laser_blanking:
-                    _do_waveform[2 * ii :: 2 * int(n_exposure_channels), ind] = 1
-                else:
-                    _do_waveform[:, ind] = 1
+            analog = np.vstack((sweep, sweep[0]))
+            self.samples_per_ao_ch = len(analog)
+        elif self.scan_type == "mirror":
+            # Each plane occupies one complete channel cycle. Advance on its
+            # final falling edge and return to the first plane after the last.
+            plane_indices = np.arange(n_planes, dtype=float) - (n_planes - 1) / 2
+            voltages = (
+                self._ao_neutral_positions[0]
+                + plane_indices * self._image_axis_step_volts
+            )
+            analog = np.column_stack(
+                (
+                    np.roll(np.repeat(voltages, samples_per_plane), -1),
+                    np.full(self.samples_per_do_ch, self._ao_neutral_positions[1]),
+                )
+            )
+        elif self.scan_type in ("2d", "stage"):
+            analog = np.asarray([self._ao_neutral_positions], dtype=float)
+        else:
+            raise ValueError(f"Unknown DAQ scan type: {self.scan_type}")
 
-            if self._laser_blanking:
-                _do_waveform[-1, :] = 0
-
-            # -----------------------------------------------------#
-            # Create ao waveform, keeping the mirrors in their neutral positions
-            # In stage scan mode, only the first time point gets set.
-            _ao_waveform = np.zeros((1, 2))
-            _ao_waveform[:, 0] = self._ao_neutral_positions[0]
-            _ao_waveform[:, 1] = self._ao_neutral_positions[1]
-
-        # Update daq waveforms
-        self._do_waveform = _do_waveform
-        self._ao_waveform = _ao_waveform
+        self._do_waveform = digital
+        self._ao_waveform = analog
 
     def program_daq_waveforms(self) -> None:
         """Create DAQ tasks for synchronizing camera output triggers to lasers and galvo mirrors."""
@@ -999,22 +848,7 @@ class OPMNIDAQ:
                         np.full(2, self._ao_waveform[0, 1]),
                     )
                 )
-                _task.CreateAOVoltageChan(
-                    self._address_ao_mirrors[0],
-                    "initialize_ao0",
-                    -6.0,
-                    6.0,
-                    daqmx.DAQmx_Val_Volts,
-                    None,
-                )
-                _task.CreateAOVoltageChan(
-                    self._address_ao_mirrors[1],
-                    "initialize_ao1",
-                    -1.0,
-                    1.0,
-                    daqmx.DAQmx_Val_Volts,
-                    None,
-                )
+                self._create_ao_channels(_task, ("initialize_ao0", "initialize_ao1"))
                 _task.WriteAnalogF64(
                     1,
                     True,
@@ -1031,21 +865,8 @@ class OPMNIDAQ:
             # Create and configure timing for AO tasks
             if self._task_ao is None:
                 self._task_ao = daqmx.Task("TaskAO")
-                self._task_ao.CreateAOVoltageChan(
-                    self._address_ao_mirrors[0],
-                    "AO_ImageScanning",
-                    -6.0,
-                    6.0,
-                    daqmx.DAQmx_Val_Volts,
-                    None,
-                )
-                self._task_ao.CreateAOVoltageChan(
-                    self._address_ao_mirrors[1],
-                    "AO_ProjectionScanning",
-                    -1.0,
-                    1.0,
-                    daqmx.DAQmx_Val_Volts,
-                    None,
+                self._create_ao_channels(
+                    self._task_ao, ("AO_ImageScanning", "AO_ProjectionScanning")
                 )
 
                 if self.scan_type == "mirror":
@@ -1078,28 +899,14 @@ class OPMNIDAQ:
                     # Make the task retriggerable, for every exposure
                     self._task_ao.SetStartTrigRetriggerable(True)
 
-            # Write waveforms
-            if self.scan_type == "mirror":
-                # Write the output waveform
+            if self.scan_type in ("mirror", "projection"):
                 self._task_ao.WriteAnalogF64(
-                    self.samples_per_do_ch,
+                    self._ao_waveform.shape[0],
                     False,
                     10.0,
                     daqmx.DAQmx_Val_GroupByScanNumber,
                     self._ao_waveform,
-                    ct.byref(samples_per_ch_ct),
-                    None,
-                )
-            elif self.scan_type == "projection":
-                # Write the output waveform
-                samples_per_ch_ct = ct.c_int32()
-                self._task_ao.WriteAnalogF64(
-                    self.samples_per_ao_ch,
-                    False,
-                    10.0,
-                    daqmx.DAQmx_Val_GroupByScanNumber,
-                    self._ao_waveform,
-                    ct.byref(samples_per_ch_ct),
+                    ct.byref(ct.c_int32()),
                     None,
                 )
         except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):

@@ -1,6 +1,7 @@
 """Run the physical NI task-programming paths against a device-boundary fake."""
 
 import importlib
+from unittest.mock import call
 
 import numpy as np
 import pytest
@@ -42,6 +43,17 @@ def test_physical_task_programming_preserves_waveforms_and_timing(
     assert daq.programmed()
     tasks = {task.name: task for task in driver.tasks}
     np.testing.assert_array_equal(tasks["TaskDO"].writes[-1][1], digital)
+    for name, channel_names in (
+        ("TaskInitAO", ("initialize_ao0", "initialize_ao1")),
+        ("TaskAO", ("AO_ImageScanning", "AO_ProjectionScanning")),
+    ):
+        assert tasks[name].CreateAOVoltageChan.call_args_list == [
+            call(address, label, -limit, limit, driver.DAQmx_Val_Volts, None)
+            for address, label, limit in zip(
+                daq._address_ao_mirrors, channel_names, (6.0, 1.0), strict=True
+            )
+        ]
+    np.testing.assert_array_equal(tasks["TaskInitAO"].writes[0][1][0], analog[0])
     if mode in {"projection", "mirror"}:
         np.testing.assert_array_equal(tasks["TaskAO"].writes[-1][1], analog)
     if mode == "projection":
@@ -71,6 +83,12 @@ def test_physical_task_programming_preserves_waveforms_and_timing(
     np.testing.assert_allclose(
         resets["ResetAO"].writes[-1][1][0], daq._ao_neutral_positions
     )
+    assert resets["ResetAO"].CreateAOVoltageChan.call_args_list == [
+        call(address, f"reset_ao{index}", -limit, limit, driver.DAQmx_Val_Volts, None)
+        for index, (address, limit) in enumerate(
+            zip(daq._address_ao_mirrors, (6.0, 1.0), strict=True)
+        )
+    ]
 
 
 def test_failed_programming_releases_partial_tasks(physical_daq):

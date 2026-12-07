@@ -133,6 +133,31 @@ def test_mirror_planes_use_requested_step_centered_on_neutral() -> None:
     assert plane_voltages[2] == pytest.approx(neutral_v)
 
 
+@pytest.mark.parametrize("simultaneous", [False, True])
+@pytest.mark.parametrize("plane_count", [1, 4])
+def test_mirror_advances_on_the_last_channel_falling_edge(simultaneous, plane_count):
+    daq = MockOPMNIDAQ(image_mirror_calibration=0.04)
+    daq.set_mirror_neutral_position(image_mirror_v=0.25, projection_mirror_v=-0.1)
+    daq.set_acquisition_params(
+        scan_type="mirror",
+        channel_states=[False, True, False, True, False],
+        image_mirror_range_um=plane_count,
+        image_mirror_step_um=1,
+        simultaneous=simultaneous,
+    )
+    daq.generate_waveforms()
+
+    camera_channels = 1 if simultaneous else 2
+    planes = daq.analog_waveform.reshape(plane_count, 2 * camera_channels, 2)
+    expected_voltages = 0.25 + (np.arange(plane_count) - (plane_count - 1) / 2) * 0.04
+    for index, waveform in enumerate(planes):
+        np.testing.assert_allclose(waveform[:-1, 0], expected_voltages[index])
+        assert waveform[-1, 0] == pytest.approx(
+            expected_voltages[(index + 1) % plane_count]
+        )
+    np.testing.assert_allclose(planes[:, :, 1], -0.1)
+
+
 @pytest.mark.parametrize("laser_blanking", (False, True))
 def test_mirror_laser_blanking_controls_enabled_digital_lines(
     laser_blanking: bool,
