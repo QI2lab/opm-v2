@@ -2044,18 +2044,19 @@ class OPMAppController:
         # ------------------------------------------------------------------------------#
 
         # Set / check camera ROI
-        if crop_y != self.mmc.getROI()[-1]:
+        roi = (
+            int(camera_roi["center_x"] - camera_roi["crop_x"] // 2),
+            int(camera_roi["center_y"] - crop_y // 2),
+            int(camera_roi["crop_x"]),
+            crop_y,
+        )
+        if tuple(self.mmc.getROI()) != roi:
             self.mmc.clearROI()
             self.mmc.waitForDevice(str(self.config["Camera"]["camera_id"]))
-            self.mmc.setROI(
-                int(camera_roi["center_x"] - camera_roi["crop_x"] // 2),
-                int(camera_roi["center_y"] - crop_y // 2),
-                int(camera_roi["crop_x"]),
-                crop_y,
-            )
+            self.mmc.setROI(*roi)
             self.mmc.waitForDevice(str(self.config["Camera"]["camera_id"]))
 
-            self.debug("CAMERA ROI UPDATED", f"Crop Y: {crop_y}")
+            self.debug("CAMERA ROI UPDATED", f"ROI: {roi}")
 
         # Set / check camera exposure
         if self.mmc.getExposure() != exposure_ms:

@@ -1055,6 +1055,58 @@ def test_stage_explorer_arms_projection_from_mm_config_groups(
     controller.opm_nidaq.start_waveform_playback.assert_called_once_with()
 
 
+@pytest.mark.parametrize("live_mode", ["0-Standard", "1-Projection"])
+@pytest.mark.parametrize(
+    "field,value,offset",
+    [
+        ("center_x", 144, (16, 0, 0, 0)),
+        ("center_y", 144, (0, 16, 0, 0)),
+        ("crop_x", 48, (8, 0, -16, 0)),
+    ],
+)
+def test_live_preview_updates_roi_center_and_width_without_height_change(
+    demo_core,
+    opm_config_factory,
+    live_mode,
+    field,
+    value,
+    offset,
+):
+    """Read back the native camera ROI after a change at constant crop height."""
+    from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
+
+    for label, device, state in (
+        ("OPM-live-mode", "DStateDevice", live_mode),
+        ("ImageCameraCrop", "DStateDevice", "32"),
+        ("Laser", "DStateDevice", "488nm"),
+    ):
+        demo_core.loadDevice(label, "DemoCamera", device)
+        demo_core.initializeDevice(label)
+        demo_core.defineStateLabel(label, 0, state)
+    demo_core.loadDevice("ImageGalvoMirrorRange", "DemoCamera", "DStage")
+    demo_core.initializeDevice("ImageGalvoMirrorRange")
+    demo_core.setPosition("ImageGalvoMirrorRange", 32 * demo_core.getPixelSizeUm())
+
+    controller = object.__new__(OPMAppController)
+    controller.config = opm_config_factory(mode="projection")
+    controller.config["acq_config"]["camera_roi"].update(
+        center_x=128, center_y=128, crop_x=64, crop_y=32
+    )
+    controller.mmc = demo_core
+    controller.opm_nidaq = MockOPMNIDAQ()
+    controller.debug = MagicMock()
+    controller.warning = MagicMock()
+    controller._update_live_state_once()
+    before = demo_core.getROI()
+
+    controller.config["acq_config"]["camera_roi"][field] = value
+    controller._update_live_state_once()
+
+    expected = tuple(a + b for a, b in zip(before, offset, strict=True))
+    assert tuple(demo_core.getROI()) == expected
+    assert expected[-1] == before[-1]
+
+
 def test_projection_settings_identify_stage_explorer_blending_session() -> None:
     """Keep one mosaic only while projection and camera settings are compatible."""
     mmc = MagicMock()
