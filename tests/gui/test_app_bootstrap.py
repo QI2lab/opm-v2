@@ -142,11 +142,15 @@ def test_inactive_crop_edit_does_not_retile_stage_explorer() -> None:
     controller.refresh_stage_explorer_footprint.assert_not_called()
 
 
-def test_live_state_update_ignores_reentrant_camera_crop_callback() -> None:
+def test_live_state_update_ignores_reentrant_camera_crop_callback(
+    workspace_tmp_path, opm_config_factory
+) -> None:
     """Do not recursively reconfigure Live while changing the camera ROI."""
-    controller = object.__new__(OPMAppController)
+    path = opm_config_factory.write(
+        opm_config_factory(mode="projection"), workspace_tmp_path / "live.json"
+    )
+    controller = OPMAppController(path, exec_app=False)
     controller.debug = MagicMock()
-    controller._updating_live_state = False
     controller._update_live_state_once = MagicMock(
         side_effect=lambda *_args: controller.update_live_state(
             "ImageCameraCrop", "Label"
@@ -1005,23 +1009,21 @@ def test_stage_explorer_canvas_double_click_moves_and_snaps_demo_hardware(
     ],
 )
 def test_stage_explorer_arms_projection_from_mm_config_groups(
-    preset, states, simultaneous
+    preset, states, simultaneous, workspace_tmp_path, opm_config_factory
 ) -> None:
     """Program projection preview from live MM properties, not OPM channels."""
-    controller = object.__new__(OPMAppController)
-    controller.config = {
-        "Camera": {"camera_id": "Camera"},
-        "OPM": {"channel_ids": ["405nm", "488nm", "561nm", "637nm", "730nm"]},
-        "acq_config": {
-            "DAQ": {"laser_blanking": True},
-            "camera_roi": {
-                "center_x": 1151,
-                "center_y": 1151,
-                "crop_x": 1900,
-                "crop_y": 386,
+    config = opm_config_factory(
+        mode="projection",
+        camera_shape=(1900, 386),
+        updates={
+            "Camera": {"camera_id": "Camera"},
+            "acq_config": {
+                "camera_roi": {"center_x": 1151, "center_y": 1151},
             },
         },
-    }
+    )
+    path = opm_config_factory.write(config, workspace_tmp_path / "live.json")
+    controller = OPMAppController(path, exec_app=False)
     controller.debug = MagicMock()
     controller.warning = MagicMock()
     controller.mmc = MagicMock()

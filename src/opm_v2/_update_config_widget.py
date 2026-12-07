@@ -491,6 +491,7 @@ class OPMSettingsV2(QWidget):
         """Build each laser row with the shared control and persistence helpers."""
         daq = self.config["acq_config"]["DAQ"]
         self.layout_channels = QVBoxLayout()
+        self._channel_checkboxes: list[QCheckBox] = []
         for index, (name, label) in enumerate(
             (
                 ("405", "405nm"),
@@ -509,6 +510,7 @@ class OPMSettingsV2(QWidget):
             )
             state = QCheckBox()
             state.setChecked(daq["channel_states"][index])
+            self._channel_checkboxes.append(state)
             slider.valueChanged.connect(power.setValue)
             power.valueChanged.connect(partial(self._sync_power_slider, power, slider))
             update = partial(self._update_channel_state, index, state, power, exposure)
@@ -941,28 +943,19 @@ class OPMSettingsV2(QWidget):
             self.cmbx_laser_blanking.currentText() == "on"
             or self.cmbx_fluidics_mode.currentText() != "none"
         )
-        if "DAQ" in self.widgets:
-            simultaneous = is_simultaneous(self.cmbx_laser_mode.currentText())
-            channel_boxes = [
-                self.chx_405_state,
-                self.chx_488_state,
-                self.chx_561_state,
-                self.chx_638_state,
-                self.chx_705_state,
-            ]
-            pair = (
-                simultaneous_channel_indices(
-                    config["OPM"]["channel_ids"], self.cmbx_laser_mode.currentText()
-                )
-                if simultaneous
-                else ()
-            )
-            for index, checkbox in enumerate(channel_boxes):
-                checkbox.setEnabled(not simultaneous)
-                if simultaneous:
-                    with QSignalBlocker(checkbox):
-                        checkbox.setChecked(index in pair)
-                    config["acq_config"]["DAQ"]["channel_states"][index] = index in pair
+        laser_mode = self.cmbx_laser_mode.currentText()
+        simultaneous = is_simultaneous(laser_mode)
+        pair = (
+            simultaneous_channel_indices(config["OPM"]["channel_ids"], laser_mode)
+            if simultaneous
+            else ()
+        )
+        for index, checkbox in enumerate(self._channel_checkboxes):
+            checkbox.setEnabled(not simultaneous)
+            if simultaneous:
+                with QSignalBlocker(checkbox):
+                    checkbox.setChecked(index in pair)
+                config["acq_config"]["DAQ"]["channel_states"][index] = index in pair
 
         if self._write_config():
             self.settings_changed.emit(self.value())

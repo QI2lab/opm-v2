@@ -1919,7 +1919,7 @@ class OPMAppController:
         self, device_name: str | None = None, property_name: str | None = None
     ) -> None:
         """Apply one non-reentrant live camera and DAQ configuration update."""
-        if getattr(self, "_updating_live_state", False):
+        if self._updating_live_state:
             self.debug(
                 "LIVE STATE SKIPPED",
                 "A camera/DAQ configuration update is already in progress.",

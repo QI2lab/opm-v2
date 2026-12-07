@@ -34,25 +34,38 @@ def test_simultaneous_selector_preserves_powers_and_exposures(
     settings = OPMSettingsV2(path)
     qtbot.addWidget(settings)
     assert settings.cmbx_laser_mode.currentText() == "interleaved"
-    settings.cmbx_laser_mode.setCurrentText(mode)
+    with qtbot.waitSignal(settings.settings_changed) as changed:
+        settings.cmbx_laser_mode.setCurrentText(mode)
     saved = json.loads(path.read_text())["acq_config"]["DAQ"]
     assert saved["laser_mode"] == mode
     assert saved["channel_states"] == [i in pair for i in range(5)]
+    assert changed.args[0]["acq_config"]["DAQ"] == saved
     assert saved["channel_powers"] == config["acq_config"]["DAQ"]["channel_powers"]
     assert (
         saved["channel_exposures_ms"]
         == config["acq_config"]["DAQ"]["channel_exposures_ms"]
     )
-    assert not settings.chx_405_state.isEnabled()
-    assert settings.chx_488_state.isChecked() == (1 in pair)
-    assert settings.chx_561_state.isChecked() == (2 in pair)
-    assert settings.chx_638_state.isChecked() == (3 in pair)
+    boxes = [
+        settings.chx_405_state,
+        settings.chx_488_state,
+        settings.chx_561_state,
+        settings.chx_638_state,
+        settings.chx_705_state,
+    ]
+    assert not any(box.isEnabled() for box in boxes)
+    assert [box.isChecked() for box in boxes] == [i in pair for i in range(5)]
     reopened = OPMSettingsV2(path)
     qtbot.addWidget(reopened)
     assert reopened.cmbx_laser_mode.currentText() == mode
-    reopened.cmbx_laser_mode.setCurrentText("interleaved")
+    with qtbot.waitSignal(reopened.settings_changed):
+        reopened.cmbx_laser_mode.setCurrentText("interleaved")
     assert reopened.chx_405_state.isEnabled()
     assert reopened.chx_488_state.isEnabled()
+    with qtbot.waitSignal(reopened.settings_changed):
+        reopened.chx_405_state.click()
+    assert json.loads(path.read_text())["acq_config"]["DAQ"]["channel_states"] == [
+        i == 0 or i in pair for i in range(5)
+    ]
 
 
 @pytest.mark.parametrize("name", ["488 + 637", "561 + 637", "488 + 561"])
