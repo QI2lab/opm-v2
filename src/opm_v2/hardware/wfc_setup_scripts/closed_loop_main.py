@@ -1,11 +1,6 @@
 """Run the wavefront-sensor closed-loop setup.
 
-Required modules :
--os
--matplotlib
--PySide2
--sys
--time.
+The WaveKit SDK is loaded only by the standalone entry point.
 """
 
 import ctypes
@@ -15,6 +10,11 @@ import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from qtpy import QtCore, QtWidgets, uic
+from qtpy.QtCore import QIODevice, Qt
+
+wkpy = None
 
 WAVEKIT_PYTHON_ROOT = Path(r"C:\Users\qi2lab\Documents\github\wavekit_python")
 WAVEKIT_PACKAGE_DIR = WAVEKIT_PYTHON_ROOT / "wavekit_py"
@@ -75,13 +75,6 @@ def setup_wavekit_paths() -> None:
     os.environ["PATH"] = str(WAVEKIT_DLL_DIR) + os.pathsep + os.environ["PATH"]
 
 
-setup_wavekit_paths()
-
-# from matplotlib.backends.backend_qt6agg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
-from PyQt5 import QtCore, QtWidgets, uic
-from PyQt5.QtCore import QIODevice, Qt
-
 exp_ms = 8000
 include_curvature = False
 include_tilt = False
@@ -98,9 +91,6 @@ else:
 output_file_path = Path(r"F:\Alignment\20260708") / Path(
     output_prefix + "_closed_loop_output.wcs"
 )
-
-import io_thirdparty_load_library as wavekit_library
-import wavekit_py as wkpy
 
 
 def load_wavekit_dll():
@@ -127,9 +117,6 @@ def load_wavekit_dll():
         )
     finally:
         os.chdir(current_dir)
-
-
-wavekit_library.load_dll = load_wavekit_dll
 
 
 def print_wavekit_diagnostics() -> None:
@@ -571,13 +558,19 @@ class Interface(QtWidgets.QMainWindow):
 
         self.repaint()
 
-    def main(self) -> None:
-        """Display the main window."""
-        # self.show()
+
+def main() -> None:
+    """Load the vendor runtime and launch the standalone calibration GUI."""
+    global wkpy
+    setup_wavekit_paths()
+    import io_thirdparty_load_library as wavekit_library
+    import wavekit_py as wkpy
+
+    wavekit_library.load_dll = load_wavekit_dll
+    app = QtWidgets.QApplication(sys.argv)
+    _interface = Interface()
+    app.exec()
 
 
 if __name__ == "__main__":
-    app = QtWidgets.QApplication(sys.argv)
-    interface = Interface()
-    interface.main()
-    app.exec()
+    main()
