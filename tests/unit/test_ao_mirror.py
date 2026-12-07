@@ -1,13 +1,16 @@
 """Test adaptive-optics mirror behavior with its in-memory backend."""
 
+import importlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from tests._hardware_mocks import WaveKitDriver
 
-from opm_v2.hardware.AOMirror import AOMirror
+from opm_v2.hardware.AOMirror import AOMirror, DM_voltage_to_map, plotDM
 
 
 @pytest.mark.parametrize("simulate", [True, False])
@@ -167,3 +170,210 @@ def test_optimized_correction_restores_its_original_reference(reference):
     assert mirror.apply_optimized_voltage()
     assert mirror._reference_state == reference
     np.testing.assert_allclose(mirror.current_coeffs, coefficients)
+
+
+def test_position_count_and_saved_arrays_round_trip(tmp_path):
+    mirror = AOMirror(simulate=True, n_modes=4)
+    mirror.n_positions = 0
+    assert mirror.n_positions == 1
+    mirror.n_positions = 3
+    assert mirror.positions_modal_array.shape == (3, 4)
+    assert mirror.positions_voltage_array.shape == (3, mirror.n_actuators)
+    mirror.set_modal_coefficients([0.1, 0.2, -0.1, -0.2])
+    mirror.update_positions_array(2)
+    np.testing.assert_allclose(
+        mirror.deltas, mirror.current_voltage - mirror.system_flat_voltage
+    )
+    voltages = mirror.positions_voltage_array.copy()
+    coefficients = mirror.positions_modal_array.copy()
+    mirror.output_path = tmp_path
+    mirror.save_positions_array()
+    mirror.n_positions = 3
+    mirror.load_positions_array()
+    np.testing.assert_array_equal(mirror.positions_voltage_array, voltages)
+    np.testing.assert_array_equal(mirror.positions_modal_array, coefficients)
+
+
+def test_failed_position_restore_returns_false_and_keeps_voltage():
+    mirror = AOMirror(simulate=True)
+    before = mirror.current_voltage.copy()
+    assert mirror.apply_positions_array(100) is False
+    np.testing.assert_array_equal(mirror.current_voltage, before)
+
+
+@pytest.fixture
+def physical_mirror(monkeypatch):
+    module = importlib.import_module("opm_v2.hardware.AOMirror")
+    mirror = AOMirror(simulate=True, n_modes=4)
+    state = SimpleNamespace(
+        coefficients=mirror.current_coeffs.copy(),
+        voltage=mirror.current_voltage.copy(),
+    )
+
+    def set_coefficients(coef_array, index_array):
+        np.testing.assert_array_equal(index_array, mirror._mode_indices)
+        state.coefficients = np.asarray(coef_array, dtype=np.float32).copy()
+
+    mirror.modal_coeff = MagicMock()
+    mirror.modal_coeff.set_coefs_values.side_effect = set_coefficients
+    mirror.modal_coeff.get_coefs_values.side_effect = lambda: (state.coefficients,)
+    mirror.wfc = MagicMock()
+    mirror.wfc.get_current_positions.side_effect = lambda: state.voltage.copy()
+    mirror.wfc.move_to_absolute_positions.side_effect = lambda value: setattr(
+        state, "voltage", value.copy()
+    )
+    mirror.corr_data_manager = MagicMock()
+
+    def coefficient_voltages(**kwargs):
+        delta = np.zeros(mirror.n_actuators, dtype=np.float32)
+        delta[:4] = state.coefficients * 0.01
+        return delta
+
+    mirror.corr_data_manager.compute_delta_command_from_delta_slopes.side_effect = (
+        coefficient_voltages
+    )
+    monkeypatch.setattr(module, "wkpy", SimpleNamespace(HasoSlopes=MagicMock()))
+    mirror.simulate = False
+    mirror._wait_after_move = False
+    yield mirror, state, module
+    mirror.simulate = True
+
+
+def test_physical_modal_conversion_applies_and_verifies_device_readback(
+    physical_mirror,
+):
+    mirror, state, module = physical_mirror
+    assert mirror.set_modal_coefficients([0.1, -0.2, 0.3, -0.4])
+    np.testing.assert_allclose(mirror.current_coeffs, state.coefficients)
+    np.testing.assert_allclose(mirror.current_voltage, state.voltage)
+    mirror.wfc.move_to_absolute_positions.assert_called_once()
+    module.wkpy.HasoSlopes.assert_called_once_with(
+        modalcoef=mirror.modal_coeff,
+        config_file_path=str(mirror._haso_config_file_path),
+    )
+    before = state.coefficients.copy()
+    mirror.wfc.move_to_absolute_positions.side_effect = OSError("USB disconnected")
+    assert mirror.set_modal_coefficients([0.5] * 4) is False
+    np.testing.assert_array_equal(mirror.current_coeffs, before)
+
+
+def test_voltage_file_and_phase_use_vendor_results(physical_mirror, tmp_path):
+    mirror, _state, module = physical_mirror
+    saved_voltage = np.full(mirror.n_actuators, 0.05, dtype=np.float32)
+    mirror.wfc.get_positions_from_file.return_value = saved_voltage
+    assert mirror.apply_wfc_voltage_file(tmp_path / "state.txt") is False
+    mirror.wfc.get_positions_from_file.assert_not_called()
+    assert mirror.apply_wfc_voltage_file(tmp_path / "state.wcs")
+    np.testing.assert_array_equal(mirror.current_voltage, saved_voltage)
+    np.testing.assert_array_equal(mirror.current_coeffs, np.zeros(4))
+    phase = MagicMock()
+    phase.get_statistics.return_value = (0.1, 0.4, 0.3, -0.1)
+    data = np.arange(9).reshape(3, 3)
+    phase.get_data.return_value = (data, None)
+    module.wkpy.Phase = MagicMock(return_value=phase)
+    result = mirror.get_current_phase()
+    assert {k: v for k, v in result.items() if k != "phase"} == {
+        "rms": 0.1,
+        "pv": 0.4,
+        "max": 0.3,
+        "min": -0.1,
+    }
+    np.testing.assert_array_equal(result["phase"], data)
+    module.wkpy.Phase.assert_called_once_with(modalcoeff=mirror.modal_coeff, filter=[])
+
+
+def test_actuator_map_and_plot_preserve_all_positions_and_close_figure(tmp_path):
+    import matplotlib.pyplot as plt
+
+    voltages = np.arange(52) / 100
+    mapped = DM_voltage_to_map(voltages)
+    assert mapped.shape == (8, 8) and np.isnan(mapped).sum() == 12
+    np.testing.assert_array_equal(mapped.T[np.isfinite(mapped.T)], voltages)
+    before = plt.get_fignums()
+    try:
+        plotDM(voltages, save_dir_path=tmp_path)
+        assert (tmp_path / "mirror_positions.png").stat().st_size > 0
+        assert plt.get_fignums() == before
+    finally:
+        for figure in set(plt.get_fignums()) - set(before):
+            plt.close(figure)
+
+
+@pytest.mark.parametrize("flat_file", [None, "flat.wcs"])
+def test_physical_mirror_initialization_and_state_save_use_the_sdk(
+    monkeypatch, tmp_path, flat_file
+):
+    module = importlib.import_module("opm_v2.hardware.AOMirror")
+    driver = WaveKitDriver()
+    monkeypatch.setattr(module, "wkpy", driver)
+    mirror = AOMirror(
+        wfc_config_file_path=tmp_path / "mirror.dat",
+        haso_config_file_path=tmp_path / "sensor.dat",
+        interaction_matrix_file_path=tmp_path / "interaction.aoc",
+        system_flat_file_path=tmp_path / flat_file if flat_file else None,
+        output_path=tmp_path,
+        n_positions=2,
+        wait_after_move=True,
+        mirror_settle_ms=0,
+    )
+    assert AOMirror.instance() is mirror
+    assert mirror._wfc_connected and not mirror.simulate
+    np.testing.assert_allclose(mirror.current_voltage, 0.1 if flat_file else 0)
+    assert len(mirror.mode_names) == 32
+    driver.CorrDataManager.return_value.compute_command_matrix.assert_called_once()
+    assert mirror.set_modal_coefficients(np.full(32, 0.2))
+    mirror.save_current_state("physical")
+    driver.WavefrontCorrector.return_value.save_current_positions_to_file.assert_called_once_with(
+        str(tmp_path / "physical_wfc_voltage.wcs")
+    )
+    state = json.loads((tmp_path / "physical_aoMirror_state.json").read_text())
+    np.testing.assert_allclose(state["current_state"]["mode_amplitudes"], 0.2)
+    mirror.disconnect()
+    driver.WavefrontCorrector.return_value.disconnect.assert_called_once()
+
+
+def test_mirror_sdk_failure_does_not_publish_an_incomplete_singleton(monkeypatch):
+    module = importlib.import_module("opm_v2.hardware.AOMirror")
+    monkeypatch.setattr(module, "wkpy", None)
+    with pytest.raises(RuntimeError, match="wavekit_py is unavailable"):
+        AOMirror(simulate=False)
+    with pytest.raises(RuntimeError, match="initialized before instance"):
+        AOMirror.instance()
+
+
+def test_failed_initial_flat_disconnects_and_does_not_publish_the_mirror(
+    monkeypatch, tmp_path
+):
+    module = importlib.import_module("opm_v2.hardware.AOMirror")
+    driver = WaveKitDriver()
+    driver.WavefrontCorrector.return_value.move_to_absolute_positions.side_effect = (
+        OSError("USB disconnected")
+    )
+    monkeypatch.setattr(module, "wkpy", driver)
+    with pytest.raises(RuntimeError, match="initial system-flat"):
+        AOMirror(
+            wfc_config_file_path=tmp_path / "mirror.dat",
+            haso_config_file_path=tmp_path / "sensor.dat",
+            interaction_matrix_file_path=tmp_path / "interaction.aoc",
+        )
+    with pytest.raises(RuntimeError, match="initialized before instance"):
+        AOMirror.instance()
+    driver.WavefrontCorrector.return_value.disconnect.assert_called_once()
+
+
+def test_rejected_saved_coefficients_cannot_report_a_successful_restore():
+    mirror = AOMirror(simulate=True, n_modes=4)
+    before = mirror.current_voltage.copy()
+    mirror.positions_modal_array[0] = [100] * 4
+    assert mirror.apply_positions_array(0) is False
+    np.testing.assert_array_equal(mirror.current_voltage, before)
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["apply_system_flat_voltage", "apply_factory_flat_voltage", "apply_zeros_voltage"],
+)
+def test_flat_restore_reports_a_rejected_device_command(physical_mirror, method):
+    mirror, _, _ = physical_mirror
+    mirror.wfc.move_to_absolute_positions.side_effect = OSError("USB disconnected")
+    assert getattr(mirror, method)() is False

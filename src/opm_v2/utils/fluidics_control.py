@@ -119,26 +119,10 @@ def run_fluidic_program(
             valve_position = lookup_valve(source_name)
             mvp_unit = valve_position[0]
             valve_number = valve_position[1]
-            if mvp_unit == 0:
-                mvp_controller.changePort(valve_ID=0, port_ID=valve_number)
-                mvp_controller.changePort(valve_ID=1, port_ID=0)
-                mvp_controller.changePort(valve_ID=2, port_ID=0)
-                mvp_controller.changePort(valve_ID=3, port_ID=0)
-            elif mvp_unit == 1:
-                mvp_controller.changePort(valve_ID=0, port_ID=0)
-                mvp_controller.changePort(valve_ID=1, port_ID=valve_number)
-                mvp_controller.changePort(valve_ID=2, port_ID=0)
-                mvp_controller.changePort(valve_ID=3, port_ID=0)
-            elif mvp_unit == 2:
-                mvp_controller.changePort(valve_ID=0, port_ID=0)
-                mvp_controller.changePort(valve_ID=1, port_ID=0)
-                mvp_controller.changePort(valve_ID=2, port_ID=valve_number)
-                mvp_controller.changePort(valve_ID=3, port_ID=0)
-            elif mvp_unit == 3:
-                mvp_controller.changePort(valve_ID=0, port_ID=0)
-                mvp_controller.changePort(valve_ID=1, port_ID=0)
-                mvp_controller.changePort(valve_ID=2, port_ID=0)
-                mvp_controller.changePort(valve_ID=3, port_ID=valve_number)
+            for unit in range(4):
+                mvp_controller.changePort(
+                    valve_ID=unit, port_ID=valve_number if unit == mvp_unit else 0
+                )
             time.sleep(3)
 
             print("MVP unit: " + str(mvp_unit) + "; Valve #: " + str(valve_number))
@@ -146,22 +130,18 @@ def run_fluidic_program(
             # convert ml/min rate to pump rate
             # this is hardcoded to the ASU fluidic setup
             # please check for your own setup
-            pump_rate = -1.0
-
-            if np.round((pump_amount_ml / pump_time_min), 2) == 1:
-                pump_rate = 48.0
-            elif np.round((pump_amount_ml / pump_time_min), 2) == 0.50:
-                pump_rate = 11.0
-            elif np.round((pump_amount_ml / pump_time_min), 2) == 0.40:
-                pump_rate = 10.0
-            elif np.round((pump_amount_ml / pump_time_min), 2) == 0.36:
-                pump_rate = 9.5
-            elif np.round((pump_amount_ml / pump_time_min), 2) == 0.33:
-                pump_rate = 9.0
-            elif np.round((pump_amount_ml / pump_time_min), 2) == 0.22:
-                pump_rate = 5.0
-            elif np.round((pump_amount_ml / pump_time_min), 2) == 0.2:
-                pump_rate = 4.0
+            calibrated_speeds = {
+                1.0: 48.0,
+                0.5: 11.0,
+                0.4: 10.0,
+                0.36: 9.5,
+                0.33: 9.0,
+                0.22: 5.0,
+                0.2: 4.0,
+            }
+            pump_rate = calibrated_speeds.get(
+                np.round(pump_amount_ml / pump_time_min, 2), -1.0
+            )
 
             print("Pump setting: " + str(pump_rate))
 

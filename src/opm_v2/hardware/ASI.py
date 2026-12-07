@@ -27,15 +27,14 @@ def check_if_busy(mmcore_stage: CMMCorePlus) -> None:
     mmcore_stage.setProperty("TigerCommHub", "OnlySendSerialCommandOnChange", "No")
 
     # check to make sure Tiger is not busy
-    ready = "B"
-    while ready != "N":
-        command = "STATUS"
-        mmcore_stage.setProperty("TigerCommHub", "SerialCommand", command)
-        ready = mmcore_stage.getProperty("TigerCommHub", "SerialResponse")
-        time.sleep(0.010)
-
-    # turn off 'transmit repeated commands' for Tiger
-    mmcore_stage.setProperty("TigerCommHub", "OnlySendSerialCommandOnChange", "Yes")
+    try:
+        ready = "B"
+        while ready != "N":
+            mmcore_stage.setProperty("TigerCommHub", "SerialCommand", "STATUS")
+            ready = mmcore_stage.getProperty("TigerCommHub", "SerialResponse")
+            time.sleep(0.010)
+    finally:
+        mmcore_stage.setProperty("TigerCommHub", "OnlySendSerialCommandOnChange", "Yes")
 
 
 def set_joystick_mode(
@@ -138,8 +137,6 @@ def set_1d_stage_scan_area(
     scan_axis_end_mm : float
         Scan end coordinate in millimeters.
     """
-    scan_axis_start_mm = scan_axis_start_mm
-    scan_axis_end_mm = scan_axis_end_mm
     command = (
         "1SCANR X=" + str(scan_axis_start_mm) + " Y=" + str(scan_axis_end_mm) + " R=10"
     )

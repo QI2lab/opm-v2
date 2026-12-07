@@ -151,8 +151,6 @@ class AOMirror:
         global _instance_mirror
         if _instance_mirror is not None:
             raise RuntimeError("AOMirror is already initialized; use instance()")
-        _instance_mirror = self
-
         self.simulate = simulate
         self._haso_config_file_path = haso_config_file_path
         self._wfc_config_file_path = wfc_config_file_path
@@ -192,6 +190,7 @@ class AOMirror:
             self.mode_names = [f"Zernike {index + 1}" for index in range(self._n_modes)]
             self.apply_system_flat_voltage()
             self.update_optimized_array()
+            _instance_mirror = self
             return
 
         if wkpy is None:
@@ -309,7 +308,9 @@ class AOMirror:
         self.positions_modal_array = np.zeros((self._n_positions, self._n_modes))
 
         # Start mirror at system flat voltage
-        self.apply_system_flat_voltage()
+        if not self.apply_system_flat_voltage():
+            self.disconnect()
+            raise RuntimeError("Failed to apply initial system-flat mirror correction")
         self.update_optimized_array()
 
         print(f"system_flat_voltage: {self.system_flat_voltage}")
@@ -348,6 +349,7 @@ class AOMirror:
             "Vert. 9th Asm.",  # 30
             "Oblq. 9th Asm.",  # 31
         ]
+        _instance_mirror = self
 
     @property
     def output_path(self) -> str | Path:
@@ -716,68 +718,53 @@ class AOMirror:
     # Methods for applying saved mirror states
     # -------------------------------------------------#
 
-    def apply_factory_flat_voltage(self) -> bool:
-        """Apply factory-flat mirror voltages.
-
-        Returns
-        -------
-        bool
-            Whether the requested state was applied and verified.
-        """
+    def _apply_flat_voltage(self, state: str, voltage: NDArray) -> bool:
+        """Apply a zero-coefficient reference and verify its actuator readback."""
+        old_voltage = self.current_voltage.copy()
         try:
-            _old_voltage = self.current_voltage.copy()
-            self.set_reference_state("factory_flat")
-            self.set_modal_coefficients(np.zeros(self._n_modes))
-            self._update_current_state()
-            success = self._verify_current_voltage(self.factory_flat_voltage)
-        except Exception as e:
-            print(f"Exception occurred in setting FACTORY FLAT state:\n {e}")
-            self.set_mirror_voltage(_old_voltage)
-            success = False
+            self.set_reference_state(state)
+            return self.set_modal_coefficients(
+                np.zeros(self._n_modes)
+            ) and self._verify_current_voltage(voltage)
+        except Exception as exc:
+            print(f"Exception occurred in setting {state}:\n {exc}")
+            self.set_mirror_voltage(old_voltage)
+            return False
 
-        return success
+    def apply_factory_flat_voltage(self) -> bool:
+        """Apply and verify factory-flat mirror voltages."""
+        return self._apply_flat_voltage("factory_flat", self.factory_flat_voltage)
 
     def apply_zeros_voltage(self) -> bool:
-        """Apply zero volts to every mirror actuator.
+        """Apply and verify zero volts on every actuator."""
+        return self._apply_flat_voltage("zeros_voltage", self.zeros_voltage)
+
+    def apply_correction(self, state: str) -> bool:
+        """Apply a named GUI or optimization starting correction.
+
+        Parameters
+        ----------
+        state : str
+            System flat, last optimized, factory flat, or zeros.
 
         Returns
         -------
         bool
-            Whether the requested state was applied and verified.
+            Whether the correction was applied and verified.
         """
-        try:
-            _old_voltage = self.current_voltage.copy()
-            self.set_reference_state("zeros_voltage")
-            self.set_modal_coefficients(np.zeros(self._n_modes))
-            self._update_current_state()
-            success = self._verify_current_voltage(self.zeros_voltage)
-        except Exception as e:
-            print(f"Exception occurred in setting ZEROS state:\n {e}")
-            self.set_mirror_voltage(_old_voltage)
-            success = False
-
-        return success
+        methods = {
+            "system flat": self.apply_system_flat_voltage,
+            "last optimized": self.apply_optimized_voltage,
+            "factory flat": self.apply_factory_flat_voltage,
+            "zeros": self.apply_zeros_voltage,
+        }
+        if state not in methods:
+            raise ValueError(f"Invalid starting mirror state: {state}")
+        return methods[state]()
 
     def apply_system_flat_voltage(self) -> bool:
-        """Apply system-flat mirror voltages.
-
-        Returns
-        -------
-        bool
-            Whether the requested state was applied and verified.
-        """
-        try:
-            _old_voltage = self.current_voltage.copy()
-            self.set_reference_state("system_flat")
-            self.set_modal_coefficients(np.zeros(self._n_modes))
-            self._update_current_state()
-            success = self._verify_current_voltage(self.system_flat_voltage)
-        except Exception as e:
-            print(f"Exception occurred in setting SYSTEM FLAT state:\n {e}")
-            self.set_mirror_voltage(_old_voltage)
-            success = False
-
-        return success
+        """Apply and verify system-flat mirror voltages."""
+        return self._apply_flat_voltage("system_flat", self.system_flat_voltage)
 
     def apply_optimized_voltage(self, reference_state: str | None = None) -> bool:
         """Apply the last optimized modal coefficients.
@@ -822,12 +809,13 @@ class AOMirror:
         """
         try:
             _old_voltage = self.current_voltage.copy()
-            self.set_modal_coefficients(self.positions_modal_array[idx, :])
-            self._update_current_state()
-            success = self._verify_current_voltage(self.positions_voltage_array[idx])
+            success = self.set_modal_coefficients(
+                self.positions_modal_array[idx, :]
+            ) and self._verify_current_voltage(self.positions_voltage_array[idx])
         except Exception as e:
             print(f"Exception occurred in applying POSITION ARRAY idx={idx}:\n {e}")
             self.set_mirror_voltage(_old_voltage)
+            success = False
 
         return success
 
@@ -1173,3 +1161,5 @@ def plotDM(
         fig.savefig(save_dir_path / Path("mirror_positions.png"))
     if show_fig:
         plt.show()
+    else:
+        plt.close(fig)

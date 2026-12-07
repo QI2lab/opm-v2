@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import warnings
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -28,17 +29,30 @@ import numpy as np
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-try:
-    import PyDAQmx as daqmx
-except (ImportError, NotImplementedError):
-    daqmx = None
-
-# Suppress warning for stopping AO waveform before all samples are sent
-if daqmx is not None:
-    warnings.filterwarnings(
-        "ignore", category=daqmx.DAQmxFunctions.StoppedBeforeDoneWarning
-    )
+daqmx = None
 _instance_daq = None
+
+
+def _load_daqmx() -> None:
+    """Load the NI runtime only when constructing a physical controller.
+
+    Raises
+    ------
+    RuntimeError
+        If PyDAQmx or the NI runtime cannot be loaded.
+    """
+    global daqmx
+    if daqmx is None:
+        try:
+            import PyDAQmx as daqmx
+        except (ImportError, NotImplementedError) as exc:
+            raise RuntimeError(
+                "PyDAQmx could not load the NI-DAQmx runtime. Install NI-DAQmx or "
+                "construct OPMNIDAQ with simulate=True."
+            ) from exc
+        warnings.filterwarnings(
+            "ignore", category=daqmx.DAQmxFunctions.StoppedBeforeDoneWarning
+        )
 
 
 class OPMNIDAQ:
@@ -163,14 +177,10 @@ class OPMNIDAQ:
         global _instance_daq
         if _instance_daq is not None:
             raise RuntimeError("OPMNIDAQ is already initialized; use instance()")
-        _instance_daq = self
-
+        if not simulate:
+            _load_daqmx()
         self.simulate = simulate
-        if not self.simulate and daqmx is None:
-            raise RuntimeError(
-                "PyDAQmx could not load the NI-DAQmx runtime. Install NI-DAQmx or "
-                "construct OPMNIDAQ with simulate=True."
-            )
+        _instance_daq = self
 
         self.scan_type = scan_type
         self.exposure_ms = exposure_ms
@@ -296,10 +306,7 @@ class OPMNIDAQ:
         value : str
             scan type. One of "2d", "mirror", "projection", or "stage
         """
-        if not hasattr(self, "_scan_type") or self._scan_type is None:
-            self._scan_type = value
-        else:
-            self._scan_type = value
+        self._scan_type = value
 
     @property
     def exposure_ms(self) -> float:
@@ -321,10 +328,7 @@ class OPMNIDAQ:
         value : float
             exposure time in units of milliseconds.
         """
-        if not hasattr(self, "_exposure_s") or self._exposure_s is None:
-            self._exposure_s = value / 1000.0
-        else:
-            self._exposure_s = value / 1000.0
+        self._exposure_s = value / 1000.0
 
     @property
     def laser_blanking(self) -> bool:
@@ -346,10 +350,7 @@ class OPMNIDAQ:
         value : bool
             Laser blanking state: Active (True) or Inactive (False)
         """
-        if not hasattr(self, "_laser_blanking") or self._laser_blanking is None:
-            self._laser_blanking = value
-        else:
-            self._laser_blanking = value
+        self._laser_blanking = value
 
     @property
     def image_mirror_calibration(self) -> float:
@@ -371,13 +372,7 @@ class OPMNIDAQ:
         value : float
             Image mirror calibration in V/um
         """
-        if (
-            not hasattr(self, "_image_mirror_calibration")
-            or self._image_mirror_calibration is None
-        ):
-            self._image_mirror_calibration = value
-        else:
-            self._image_mirror_calibration = value
+        self._image_mirror_calibration = value
 
     @property
     def projection_mirror_calibration(self) -> float:
@@ -399,13 +394,7 @@ class OPMNIDAQ:
         value : float
             Projection mirror calibration in V/um
         """
-        if (
-            not hasattr(self, "_projection_mirror_calibration")
-            or self._projection_mirror_calibration is None
-        ):
-            self._projection_mirror_calibration = value
-        else:
-            self._projection_mirror_calibration = value
+        self._projection_mirror_calibration = value
 
     @property
     def image_mirror_step_um(self) -> float:
@@ -429,19 +418,11 @@ class OPMNIDAQ:
         value : float
             Image mirror step size in microns.
         """
-        if (
-            not hasattr(self, "_image_mirror_step_um")
-            or self._image_mirror_step_um is None
-        ):
-            self._image_mirror_step_um = value
-        else:
-            self._image_mirror_step_um = value
+        self._image_mirror_step_um = value
 
         self._image_axis_step_volts = (
             self._image_mirror_step_um * self._image_mirror_calibration
         )
-        # temp = self.image_mirror_range_um.copy()
-        # self.image_mirror_range_um = temp
 
     @property
     def image_mirror_range_um(self) -> float:
@@ -465,13 +446,7 @@ class OPMNIDAQ:
         value : float
             Image mirror sweep in microns.
         """
-        if (
-            not hasattr(self, "_image_mirror_range_um")
-            or self._image_mirror_range_um is None
-        ):
-            self._image_mirror_range_um = value
-        else:
-            self._image_mirror_range_um = value
+        self._image_mirror_range_um = value
 
         # setup image galvo mirror
         self._image_mirror_min_volt = (
@@ -523,10 +498,7 @@ class OPMNIDAQ:
         value : Sequence
             Boolean array of active laser lines.
         """
-        if not hasattr(self, "_channel_states") or self._channel_states is None:
-            self._channel_states = value
-        else:
-            self._channel_states = value
+        self._channel_states = value
 
         self._active_channels_indices = [
             ind
@@ -712,7 +684,7 @@ class OPMNIDAQ:
                     True,
                     1.0,
                     daqmx.DAQmx_Val_GroupByChannel,
-                    np.zeros((1, len(self._address_channel_do)), dtype=np.uint8),
+                    np.zeros((1, self._num_do_channels), dtype=np.uint8),
                     None,
                     None,
                 )
@@ -1131,8 +1103,7 @@ class OPMNIDAQ:
                     None,
                 )
         except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
-            self._programmed = False
-            self._programmed_signature = None
+            self.clear_tasks()
         else:
             self._programmed = True
             self._programmed_signature = self._acquisition_signature()
@@ -1152,7 +1123,7 @@ class OPMNIDAQ:
             # set running flag
             self._running = True
         except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
-            pass
+            self.clear_tasks()
 
     def stop_waveform_playback(self) -> None:
         """Stop any tasks that exist."""
@@ -1160,41 +1131,29 @@ class OPMNIDAQ:
             self._running = False
             return
         if self._running:
-            try:
-                for _task in [self._task_di, self._task_do, self._task_ao]:
-                    if _task:
+            for _task in [self._task_di, self._task_do, self._task_ao]:
+                if _task:
+                    try:
                         _task.StopTask()
-                self._running = False
-            except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
-                pass
+                    except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
+                        self._programmed = False
+                        self._programmed_signature = None
+            self._running = False
 
     def clear_tasks(self) -> None:
         """Stop, Clear and remove task handlers."""
         # if already running, stop playback
         if self._running:
             self.stop_waveform_playback()
-        if self.simulate:
-            self._task_di = None
-            self._task_do = None
-            self._task_ao = None
-            self._running = False
-            self._programmed = False
-            self._programmed_signature = None
-            return
-        try:
-            for task_name in ["_task_di", "_task_do", "_task_ao"]:
-                if hasattr(self, task_name):
-                    task = getattr(self, task_name)
-                    if task is not None:
-                        # task.StopTask()
-                        task.ClearTask()
-                    setattr(self, task_name, None)
-            self._running = False
-            self._programmed = False
-            self._programmed_signature = None
-        except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
-            self._programmed = False
-            self._programmed_signature = None
+        for task_name in ("_task_di", "_task_do", "_task_ao"):
+            task = getattr(self, task_name, None)
+            if task is not None and not self.simulate:
+                with suppress(daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
+                    task.ClearTask()
+            setattr(self, task_name, None)
+        self._running = False
+        self._programmed = False
+        self._programmed_signature = None
 
     def __del__(self) -> None:
         """Set DO to 0s, AO to neutral positions, clear tasks."""

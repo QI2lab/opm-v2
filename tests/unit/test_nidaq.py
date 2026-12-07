@@ -13,6 +13,33 @@ from opm_v2.hardware.mock_nidaq import (
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 
 
+def test_simulation_does_not_load_the_vendor_sdk(monkeypatch):
+    """Exercise waveform playback while importing PyDAQmx is forbidden."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "PyDAQmx", None)
+    daq = MockOPMNIDAQ()
+    daq.set_acquisition_params(scan_type="2d", channel_states=[True] + [False] * 4)
+    daq.generate_waveforms()
+    daq.program_daq_waveforms()
+    daq.start_waveform_playback()
+    assert daq.running()
+    daq.stop_waveform_playback()
+
+
+def test_missing_vendor_sdk_does_not_register_a_partial_controller(monkeypatch):
+    import importlib
+    import sys
+
+    module = importlib.import_module("opm_v2.hardware.OPMNIDAQ")
+    monkeypatch.setattr(module, "daqmx", None)
+    monkeypatch.setitem(sys.modules, "PyDAQmx", None)
+    with pytest.raises(RuntimeError, match="PyDAQmx could not load"):
+        OPMNIDAQ()
+    with pytest.raises(RuntimeError, match="initialized before instance"):
+        OPMNIDAQ.instance()
+
+
 def test_external_alignment_beam_uses_a_blank_stationary_camera_cycle():
     """Run camera timing without enabling an imaging laser or mirror sweep."""
     daq = MockOPMNIDAQ()
@@ -168,6 +195,16 @@ def test_mock_daq_reset_invalidates_tasks_and_blocks_routing_until_ready() -> No
 
     assert daq.running()
     assert all(task.valid and task.running for task in daq.tasks)
+
+
+def test_mock_failures_are_consumed_once_and_digital_reset_is_low():
+    daq = MockOPMNIDAQ()
+    daq.inject_failure("reset_do", RuntimeError("reset failed"))
+    with pytest.raises(RuntimeError, match="reset failed"):
+        daq.reset_do_channels()
+    daq.reset_do_channels()
+    assert not daq.digital_waveform.any()
+    assert not daq.tasks and not daq.running()
 
 
 @pytest.mark.parametrize("scan_type", ["2d", "projection", "mirror", "stage"])

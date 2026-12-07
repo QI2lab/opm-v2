@@ -83,7 +83,6 @@ class APump:
         global _instance_pump
         if _instance_pump is not None:
             raise RuntimeError("APump is already initialized; use instance()")
-        _instance_pump = self
 
         # Define attributes
         self.com_port = parameters.get("pump_com_port", "COM3")
@@ -116,6 +115,7 @@ class APump:
         self.enableRemoteControl(1)
         self.startFlow(self.speed, self.direction)
         self.identification = self.getIdentification()
+        _instance_pump = self
 
     def getIdentification(self) -> str:
         """Read the pump identification string.
@@ -268,7 +268,11 @@ class APump:
                 sign = (
                     " "
                     if self.speed == 0
-                    else ("+" if self.direction == "Forward" else "-")
+                    else (
+                        "+"
+                        if (self.direction == "Forward") != self.flip_flow_direction
+                        else "-"
+                    )
                 )
                 control = "R" if self.remote_enabled else "K"
                 return f"{sign}{self.speed:.2f}{control}"
@@ -327,7 +331,7 @@ class APump:
         devSelect = chr(0x80 | unitNumber)
         self.sendString(devSelect)
 
-        return self.getResponse() == devSelect
+        return self.getResponse() == devSelect.encode("latin-1")
 
     def sendAndAcknowledge(self, string: str) -> None:
         """Send command characters and read each acknowledgement.
@@ -349,7 +353,7 @@ class APump:
         string : str
             Text to write.
         """
-        self.serial.write(string.encode())
+        self.serial.write(string.encode("latin-1"))
 
     def getResponse(self) -> bytes:
         """Read a response byte from the serial connection.
