@@ -546,10 +546,7 @@ def offline_icons(workspace_tmp_path: Path) -> Iterator[None]:
         )
         return svg_file
 
-    with (
-        patch("pymmcore_widgets.control._stage_widget.svg_path", mock_svg_path),
-        patch("superqt.iconify.svg_path", mock_svg_path),
-    ):
+    with patch("superqt.iconify.svg_path", mock_svg_path):
         yield
 
 

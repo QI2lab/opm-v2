@@ -217,7 +217,17 @@ def test_opm_data_handler_round_trips_pixels_and_all_extra_metadata(
             {
                 "path": "0",
                 "coordinateTransformations": [
-                    {"type": "scale", "scale": [1.0, 1.0, 1.5, 0.2, 0.2]}
+                    {"type": "scale", "scale": [1.0, 1.0, 1.5, 0.2, 0.2]},
+                    {
+                        "type": "translation",
+                        "translation": [
+                            0.0,
+                            0.0,
+                            3.0,
+                            position * 20.0,
+                            position * 10.0,
+                        ],
+                    },
                 ],
             }
         ]

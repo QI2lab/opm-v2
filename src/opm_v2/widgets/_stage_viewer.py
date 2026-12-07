@@ -97,7 +97,7 @@ class StageViewer(BaseStageViewer):
             widgets) based on, e.g., the stage position, pixel size, configuration
             affine, etc.  This is a relatively low-level, direct function.
         """
-        row_transform, vispy_transform = _normalize_transform(transform)
+        row_transform, _ = _normalize_transform(transform)
 
         if self._blending_enabled:
             try:
@@ -109,19 +109,7 @@ class StageViewer(BaseStageViewer):
             self._apply_mosaic_updates(updates)
             return
 
-        # add the image to the scene with the transform
-        # texture_format="auto" uses GPUScaledTexture2D so that clim changes
-        # only update a shader uniform instead of re-uploading the texture.
-        frame = Image(
-            img,
-            cmap=self._cmap.to_vispy(),
-            parent=self.view.scene,
-            clim="auto" if self._clims is None else self._clims,
-            texture_format="auto",
-        )
-        # keep the added image on top of the others
-        frame.order = min(child.order for child in self._get_images()) - 1
-        frame.transform = scene.MatrixTransform(matrix=vispy_transform)
+        super().add_image(img, row_transform)
 
     def clear(self) -> None:
         """Clear the scene."""
@@ -130,9 +118,7 @@ class StageViewer(BaseStageViewer):
 
     def _clear_image_visuals(self) -> None:
         """Detach image visuals while retaining non-image scene decorations."""
-        for child in reversed(self.view.scene.children):
-            if isinstance(child, Image):
-                child.parent = None
+        super().clear()
         self._mosaic_visuals.clear()
 
     def _apply_mosaic_updates(

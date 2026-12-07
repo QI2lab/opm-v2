@@ -32,18 +32,20 @@ dependencies = [
     "imageio",
     "localize-psf",
     "matplotlib",
+    "ndv[vispy]",
     "numba",
     "ome-writers[tensorstore]",
     "pymmcore-gui",
     "pymmcore-plus[cli,simulate]",
     "pymmcore-widgets",
-    "pycparser==2.21",
+    "pycparser>=2.21",
     "pydaqmx; sys_platform == 'win32'",
     "pyfirmata2",
-    "pythonnet==3.0.3; sys_platform == 'win32'",
+    "pythonnet>=3.0.3; sys_platform == 'win32'",
     "pyserial",
     "scipy",
     "shapely",
+    "useq-schema",
     "zarr",
 ]
 [tool.hatch.metadata]
@@ -53,7 +55,7 @@ allow-direct-references = true
 # "extras" (e.g. for `pip install .[test]`)
 [project.optional-dependencies]
 # add dependencies used for testing here
-test = ["msgpack", "pytest>=8", "pytest-cov>=7", "pytest-qt>=4.4", "ruff==0.16.10"]
+test = ["msgpack", "pytest>=8", "pytest-cov>=7", "pytest-qt>=4.4", "ruff==0.17.6"]
 # add anything else you like to have in your dev environment here
 dev = [
     "ipython",
@@ -63,19 +65,21 @@ dev = [
     "pytest-cov>=7",
     "pytest-qt>=4.4",
     "rich",  # https://github.com/Textualize/rich
-    "prek==0.5.7",
-    "ruff==0.16.10",
+    "prek==0.6.1",
+    "ruff==0.17.6",
 ]
 
 [dependency-groups]
-lint = ["prek==0.5.7", "ruff==0.16.10"]
+lint = ["prek==0.6.1", "ruff==0.17.6"]
 
 [tool.uv.sources]
-localize-psf = { git = "https://github.com/QI2lab/localize-psf", rev = "332f991c6bea64f73738b1478bc70b46f4cc1bc7" }
-pymmcore-plus = { git = "https://github.com/pymmcore-plus/pymmcore-plus", rev = "70d330d57c97d5936e4aa8efefcab6bb161c0030" }
-pymmcore-gui = { git = "https://github.com/pymmcore-plus/pymmcore-gui", rev = "0cf73c58e287559d9d1e0b85f99824f8afd95d19" }
-pymmcore-widgets = { git = "https://github.com/pymmcore-plus/pymmcore-widgets", rev = "d61a158cb9bfc5da316f2d6cb74ea8c24206d3e4" }
-ome-writers = { git = "https://github.com/pymmcore-plus/ome-writers", rev = "bac0f391eeadc1083b70cbafb2e5efd3e7075df9" }
+localize-psf = { git = "https://github.com/QI2lab/localize-psf", rev = "b771a3ffcfe583750544d8c372bdc812f81dde7d" }
+ndv = { git = "https://github.com/pyapp-kit/ndv", rev = "7cfb38bdb4bc2ca61cdcf14363bd9740cdc8d529" }
+pymmcore-plus = { git = "https://github.com/pymmcore-plus/pymmcore-plus", rev = "430dda178cb39d13f9a7a8172c89e55b42145070" }
+pymmcore-gui = { git = "https://github.com/pymmcore-plus/pymmcore-gui", rev = "6729b9a08dc0d1ae9ac5a5d2e462552334f74c8b" }
+pymmcore-widgets = { git = "https://github.com/pymmcore-plus/pymmcore-widgets", rev = "7081a593f3431594448f1a5e9f0f9dd4b7477c22" }
+ome-writers = { git = "https://github.com/pymmcore-plus/ome-writers", rev = "3f4e14332a44b6970d69c5fb555325dfbb35ceb6" }
+useq-schema = { git = "https://github.com/pymmcore-plus/useq-schema", rev = "f35fc7a5ea7c4729cda712556c271a5195b17d3d" }
 
 [project.urls]
 homepage = "https://github.com/qi2lab/opm-v2"

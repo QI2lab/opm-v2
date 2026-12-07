@@ -389,19 +389,14 @@ class OpmDataHandler:
             raise RuntimeError(
                 "Tile replacement requires the TensorStore OME-Zarr backend"
             )
-        # Complete every write from the failed attempt before issuing
-        # replacement writes to the same array coordinates.
-        while futures:
-            futures.pop(0).result()
-
         chunk_buffers = getattr(backend, "_chunk_buffers", None)
         if chunk_buffers:
-            # A camera timeout can leave part of a temporal chunk in memory.
-            # Those frames belong to the failed pass and must not later be
-            # flushed over the restarted tile.  Complete chunks are already on
-            # disk and are replaced as the retry traverses them again.
-            for chunk_buffer in chunk_buffers:
-                chunk_buffer.flush_all_partial()
+            # Use the writer's flush path, retaining its buffers for subsequent
+            # appends and live views. Wait after flushing: it queues new writes.
+            backend._finalize_chunk_buffers()
+            backend._chunk_buffers = chunk_buffers
+        while futures:
+            futures.pop().result()
 
         metadata_slots: dict[tuple[int, tuple[int, ...]], int] = {}
         retry_positions = {self._storage_route(event)[0] for event in events}
@@ -651,16 +646,6 @@ class OpmDataHandler:
     def close(self) -> None:
         """Flush and close the active ome-writers stream."""
         if self._stream is not None:
-            backend = self._stream._backend
-            # TensorStore waits for futures before the base backend flushes
-            # partial buffered chunks.  Flush them first so cancellation and
-            # non-divisible time series cannot leave a write running after the
-            # arrays are released.
-            if getattr(backend, "_chunk_buffers", None):
-                backend._finalize_chunk_buffers()
-                futures = getattr(backend, "_futures", None)
-                while futures:
-                    futures.pop().result()
             self._stream.close()
             self._stream = None
 
