@@ -1,156 +1,73 @@
-# OPM DAQ program trace and publication figures
+# DAQ programs
 
-This trace distinguishes the four user-facing acquisition modes from the four
-low-level NI-DAQ programs. The figures are generated from the production
-`OPMNIDAQ.generate_waveforms()` implementation, using simulated hardware and a
-representative three-color acquisition.
+OPM acquisition modes select one of four NI-DAQ programs.
 
 ## Mode map
 
-| User-facing path | Event plan | Low-level DAQ program | Acquired axes |
+| GUI mode | DAQ program | Acquired axes |
+| --- | --- | --- |
+| Standard live | `2d` | Continuous preview |
+| Projection live | `projection` | Continuous preview |
+| Timelapse | `2d`, with separate mirror moves | `p, z, t, c` |
+| Mirror | `mirror`; `2d` for zero scan range | `t, p, z, c` interleaved; otherwise `t, p, c, z` |
+| Projection | `projection` | `t, p, c` |
+| Stage | `stage` with ASI/PLC camera triggering | `t, p, z, c` |
+| Sensorless AO | Independently selected `2d` or `projection` | Metric images |
+
+Acquisition planning lives in
+[setup_events.py](../../src/opm_v2/engine/setup_events.py); live-mode handling
+lives in [_app.py](../../src/opm_v2/_app.py).
+
+## Waveforms and triggers
+
+Let `C` be the exposure-channel count (a simultaneous laser pair counts as one),
+`R` the image-mirror scan range, `Δx` the scan step,
+`Z = max(1, round(R / Δx))`, `t_exp` the exposure in seconds, and
+`f_s = 10 kHz` the internal analog-output sample rate.
+
+| Program | Digital laser output | Analog mirror output | Timing |
 | --- | --- | --- | --- |
-| Standard live | Update DAQ directly from the live-mode property | `2d` | Continuous preview, one active laser |
-| Projection live | Update DAQ directly from the live-mode property | `projection` | Continuous preview, one active laser |
-| Timelapse | For each stage position and static image-galvo plane: `Mirror-Move`, `DAQ`, then time/channel image events | `2d` | `p, z, t, c` |
-| Mirror | One `DAQ` action per prepared sequence; interleaved acquisitions are ordered plane then channel | `mirror`; `2d` when scan range is zero | `t, p, z, c` when interleaved; `t, p, c, z` otherwise |
-| Projection | One DAQ sweep is retriggered for each channel exposure | `projection` | `t, p, c` |
-| Stage | For every physical tile: prepare the DAQ and stage controller, then acquire while the stage moves continuously at constant speed | `stage` plus the external ASI/PLC program | `t, p, z, c` |
-| Sensorless AO | AO selects its own acquisition path independently of the main imaging mode | `2d` or `projection` | Metric images, not main acquisition axes |
+| `2d` | `2C` samples, interleaved in channel order. | Both galvos hold neutral. | Camera EXPOSURE OUT edges clock the digital task. |
+| `mirror` | `2CZ` samples; channel pattern repeats at each plane. | Image galvo steps through centered plane positions; projection galvo holds neutral. Final sample returns to the first plane. | Camera-edge-derived PFI2 clocks digital and analog tasks. Plane advances after the last channel's falling edge. |
+| `projection` | `2C` samples. | Image galvo sweeps across its configured range; projection galvo sweeps in reverse. Each ramp has `floor(t_exp * f_s) + 1` samples, including reset. | Each rising camera edge retriggers a finite, internally clocked analog sweep. |
+| `stage` | `2C` samples, repeated during motion. | Both galvos hold neutral. | ASI/PLC starts the camera and continuous stage motion. Camera edges clock lasers; planned speed is `Δx / (C * t_exp)`. |
 
-The GUI dispatches the four acquisition planners in
-[`OPMEventBuilder.build()`](../../src/opm_v2/engine/setup_events.py#L3950).
-Live Standard and Projection map to `2d` and `projection` in
-[`OPMAppController.live_mode_callback()`](../../src/opm_v2/_app.py#L1923).
-The canonical DAQ action validates these four low-level modes in
-[`create_daq_event()`](../../src/opm_v2/engine/opm_custom_events.py#L459).
+With blanking enabled, each laser turns off between its exposures and the final
+digital sample is low. With blanking disabled, enabled lasers stay high
+throughout the cycle.
 
-## Exact DAQ programs
+The image-galvo projection ramp is centered on its configured neutral voltage.
+The projection-galvo ramp is centered on 0 V, including its reset, regardless of
+its neutral setting. In mirror mode, plane centers span `(Z - 1) * Δx`.
 
-Let `C` be the number of enabled lasers, `R` the image-mirror scan range,
-`Δx` the requested scan step, `Z = max(1, round(R / Δx))`, `t_exp` the camera
-exposure, and `f_s = 10 kHz` the internal AO sample rate.
+[OPMNIDAQ.py](../../src/opm_v2/hardware/OPMNIDAQ.py) generates waveforms and
+routes tasks. The [engine](../../src/opm_v2/engine/opm_engine.py) stops existing
+tasks, configures the next program, and starts playback. Stage motion starts
+after the camera sequence is armed.
 
-| Program | Digital output | Analog output | Clocking and trigger behavior |
-| --- | --- | --- | --- |
-| `2d` | `2C` samples. Enabled lasers are high in channel order on alternating camera edges; the final sample is low when blanking is enabled. | Both galvos remain at their configured neutral voltages. | Camera EXPOSURE OUT is change-detected on both edges. It clocks the laser DO task. |
-| `mirror` | `2CZ` samples, with the same interleaved channel pattern repeated at every plane. | The image galvo steps through `Z` plane centers symmetric about neutral; the projection galvo remains neutral. The last sample returns the image galvo to the first plane. | The camera edge-derived PFI2 signal clocks both DO and AO continuously. The image galvo advances after the falling edge of the last channel at each plane. |
-| `projection` | `2C` samples, identical laser sequencing to `2d`. | During every exposure, ao0 ramps from `Vimg,neutral − R·kimg/2` to `Vimg,neutral + R·kimg/2`, while ao1 ramps from `+R·kproj/2` to `−R·kproj/2`. A final sample resets both ramps to their first values. `N_AO = floor(t_exp f_s) + 1`. | Every rising camera edge starts a finite internally clocked AO task. The AO task is retriggerable, so each channel gets a complete sweep. |
-| `stage` | `2C` samples, repeated while the stage moves continuously. Channels are interleaved across successive exposures. | Both galvos remain at neutral. | The ASI stage/PLC starts the camera and moves the stage at constant speed. Camera EXPOSURE OUT still controls the laser digital output. The planned stage velocity is `Δx / (C t_exp)`, so the stage advances one plane spacing every `C` exposures. Exposure time and scan speed are chosen so motion during an exposure does not produce visible blur. |
+## Camera timing
 
-The waveform formulas and arrays are implemented in
-[`OPMNIDAQ.generate_waveforms()`](../../src/opm_v2/hardware/OPMNIDAQ.py#L718),
-and the NI task routing is implemented in
-[`OPMNIDAQ.program_daq_waveforms()`](../../src/opm_v2/hardware/OPMNIDAQ.py#L924).
-At runtime, a DAQ custom action stops and clears existing tasks, selects the
-program, regenerates and programs it in
-[`OPMEngineV2.setup_event()`](../../src/opm_v2/engine/opm_engine.py#L1171), then
-starts playback in [`OPMEngineV2.exec_event()`](../../src/opm_v2/engine/opm_engine.py#L1474).
-For stage scans, ASI motion starts only after the camera sequence is armed in
-[`OPMEngineV2.post_sequence_started()`](../../src/opm_v2/engine/opm_engine.py#L1288).
+The timing figures use ORCA-Fusion BT Fast Scan behavior. Global EXPOSURE OUT
+covers the interval when all sensor lines expose simultaneously; ROI height and
+exposure determine its duration. With laser blanking enabled, illuminated stage
+travel equals scan speed times that pulse duration. Camera timing follows the
+[Hamamatsu manual](https://www.hamamatsu.com/content/dam/hamamatsu-photonics/sites/static/sys/en/manual/C15440-20UP,-20UP01_IM_En.pdf).
+The stage-position trace is schematic; the stage controller produces the motion.
 
-### Camera timing used in the waveform figure
+## Figures
 
-The timing panels assume an ORCA-Fusion BT in Fast Scan mode. Mirror Sweep and
-Stage scan use a 512-line region with a requested exposure of 12 ms; Projection
-uses the full 2304-line sensor with a requested exposure of 150 ms. The
-[Hamamatsu instruction manual](https://www.hamamatsu.com/content/dam/hamamatsu-photonics/sites/static/sys/en/manual/C15440-20UP,-20UP01_IM_En.pdf)
-specifies a 4.867647 µs line time and rounds the requested exposure up to the
-nearest supported interval. For Mirror Sweep and Stage scan, this gives:
+- [Waveforms](figures/opm_daq_waveforms.svg): laser, camera, and galvo timing.
+- [Mode map](figures/opm_mode_map.svg): acquisition sequences.
+- [Mirror routing](figures/opm_daq_routing_mirror_sweep.svg): stepped galvo output.
+- [Projection routing](figures/opm_daq_routing_projection.svg): retriggered sweeps.
+- [Stage routing](figures/opm_daq_routing_stage_scan.svg): ASI/PLC camera triggering.
 
-- actual frame period: 12.0018 ms;
-- 512-line readout interval: 2.4922 ms;
-- global EXPOSURE OUT high time: 9.5095 ms; and
-- EXPOSURE OUT low time between frames: 2.4922 ms.
+SVG and PDF versions are tracked. Regenerate them and 600 dpi PNG exports from
+the repository root:
 
-For Projection, this gives:
-
-- actual frame period: 150.0044 ms;
-- 2304-line readout interval: 11.2151 ms;
-- global EXPOSURE OUT high time: 138.7894 ms; and
-- EXPOSURE OUT low time between frames: 11.2151 ms.
-
-The camera manual defines global EXPOSURE OUT as the interval when all sensor
-lines expose simultaneously. For the illustrated 0.4 µm spacing across three
-channels, the stage speed is 11.11 µm/s. The laser is therefore on during only
-0.106 µm of stage travel per frame, rather than across the full 0.133 µm frame
-pitch.
-
-## Implementation observations
-
-- The projection-galvo sweep is centered on `0 V`, not on the configured
-  `projection_mirror_neutral_v`; the final reset likewise returns to the
-  zero-centered sweep start. This follows the current production code exactly.
-- For mirror scans, `R` is treated as the total sampled footprint, while the
-  centers of `Z` planes span `(Z − 1)Δx`.
-- With laser blanking disabled, each enabled laser line remains high for the
-  complete programmed cycle; enabled lasers are therefore simultaneous rather
-  than sequential.
-- The plotted stage position is a schematic constant-speed trajectory. Images are
-  acquired throughout the motion, with channels interleaved at exposure
-  times. The timing panel repeats the three-channel sequence four times and marks
-  every 0.4 µm of travel. Each 12 ms frame advances 0.133 µm, but the 9.51 ms
-  global-exposure pulse limits illuminated travel to 0.106 µm. Camera
-  exposure output, digital laser, and analog galvo traces follow the production
-  timing program.
-
-## Figure files
-
-- `figures/opm_daq_waveforms.{svg,pdf,png}` — the mirror-sweep, projection, and
-  stage-scan timing programs, including three-color laser sequencing and both
-  galvos.
-- `figures/opm_mode_map.{svg,pdf,png}` — Mirror Sweep, Projection, and Stage scan
-  acquisition sequences and DAQ behavior.
-- `figures/opm_daq_routing_mirror_sweep.{svg,pdf,png}` — camera timing routed to
-  the digital laser control and analog mirror-position outputs.
-- `figures/opm_daq_routing_projection.{svg,pdf,png}` — camera timing routed to
-  the digital laser control and analog mirror-sweep outputs.
-- `figures/opm_daq_routing_stage_scan.{svg,pdf,png}` — ASI/PLC camera triggering,
-  digital laser control, and analog outputs that hold the mirrors steady.
-
-SVG and PDF are editable vector outputs. PNG files are exported at 600 dpi. The
-Okabe–Ito palette remains distinguishable under common color-vision deficiencies,
-and text stays editable in SVG/PDF.
-
-Regenerate every output from the repository root:
-
-```powershell
-.venv/Scripts/python.exe docs/daq_programs/generate_figures.py
+```bash
+uv run python docs/daq_programs/generate_figures.py
 ```
 
-The generator asserts the expected production array shapes and reset states
-before writing any figures.
-
-## Draft manuscript captions
-
-**Figure 1 — OPM acquisition timing.** Camera exposure, laser illumination,
-mirror position, and stage position for Mirror Sweep, Projection, and Stage scan.
-The Mirror Sweep example uses three laser colors, a 4 µm range, 1 µm plane
-spacing, a 512-line region, and a 12 ms exposure. Projection uses the full
-2304-line sensor and a 150 ms exposure; its global EXPOSURE OUT signal is high
-for 138.79 ms and low for 11.22 ms. The Stage scan example shows four repeated
-three-channel groups during constant-speed motion. All three channel exposures
-occur within each 0.4 µm of travel. With a 512-line region and 12 ms exposure,
-the global EXPOSURE OUT signal is high for 9.51 ms and low for 2.49 ms, limiting
-illuminated stage travel to 0.106 µm per frame. The stage-position trace is
-illustrative because the stage controller, rather than the DAQ, produces this
-motion.
-
-**Figure 2 — Mapping acquisition modes to DAQ behavior.** Mirror Sweep,
-Projection, and Stage scan use distinct acquisition sequences. In Stage scan, the
-stage moves continuously at constant speed while channels are interleaved across
-successive exposures.
-
-**Figure 3 — Mirror Sweep signal routing.** The camera exposure signal enters the
-digital input at PFI0. The resulting timing signal controls the digital laser
-output and the analog mirror-position output. The imaging mirror steps between
-planes while the projection mirror remains steady.
-
-**Figure 4 — Projection signal routing.** The camera exposure signal enters the
-digital input at PFI0. It controls the digital laser output and starts one analog
-mirror sweep during each camera exposure.
-
-**Figure 5 — Stage scan signal routing.** The stage controller starts the camera
-and moves the stage continuously at constant speed. Short camera exposures sample
-interleaved channels throughout the motion without visible motion blur.
-The camera exposure signal enters the digital input at PFI0 and controls the
-digital laser output, while the analog outputs hold both mirrors steady.
+The generator uses simulated hardware and checks production waveform shapes and
+reset states before writing figures.
