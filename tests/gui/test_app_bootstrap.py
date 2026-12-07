@@ -466,6 +466,21 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
             assert plane.slope_x == pytest.approx(0.01, abs=2e-5)
             assert plane.slope_y == pytest.approx(-0.02, abs=2e-5)
 
+            calibration_button = next(
+                explorer.toolBar().widgetForAction(action)
+                for action in explorer.toolBar().actions()
+                if action.text() == "Coverslip"
+            )
+            clear = next(
+                action
+                for action in calibration_button.menu().actions()
+                if action.text() == "Clear selected ROI plane"
+            )
+            clear.trigger()
+            assert roi not in _coverslip_planes_by_roi(explorer)
+            assert explorer._opm_coverslip_points == []
+            _coverslip_planes_by_roi(explorer)[roi] = plane
+
         mda_widget = controller.mda_widget
         mda_widget.tab_wdg.setChecked(mda_widget.grid_plan, True)
         replace_button = MagicMock(name="replace_button")

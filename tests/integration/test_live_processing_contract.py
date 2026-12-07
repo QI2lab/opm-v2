@@ -238,6 +238,7 @@ def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
     started_records = _read_json_lines(log_path)
     assert [record["event"] for record in started_records] == ["started"]
     assert manifest_path.exists()
+    assert handler._publisher.terminal_event is None
 
     if terminal_event == "completed":
         handler.frameReady(
@@ -256,6 +257,7 @@ def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
 
     records = _read_json_lines(log_path)
     assert [record["event"] for record in records] == ["started", terminal_event]
+    assert handler._publisher.terminal_event == terminal_event
     assert {record["acquisition_id"] for record in records} == {"test-acquisition-id"}
     assert all("timestamp" in record for record in records)
     assert not any("tile" in record["event"] for record in records)

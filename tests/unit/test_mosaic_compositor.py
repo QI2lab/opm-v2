@@ -26,6 +26,7 @@ def _only_chunk(updates: dict) -> np.ndarray:
 def test_single_tile_is_not_attenuated_by_feather_weights() -> None:
     """Validate single tile is not attenuated by feather weights."""
     compositor = MosaicCompositor(chunk_size=32, overlap=(50, 50))
+    assert compositor.overlap == (50, 50)
     image = np.arange(24, dtype=np.uint16).reshape(4, 6)
 
     result = _only_chunk(compositor.add_image(image, _transform()))
