@@ -1824,51 +1824,19 @@ def get_image_center(image: NDArray, threshold: float) -> tuple[int, int]:
 
 
 def get_cropped_image(
-    image: NDArray, crop_size: int, center: tuple[int, int]
+    image: NDArray, crop_size: int, center: tuple[int, int] | None
 ) -> NDArray:
-    """
-    Extract a square region from an image centered at a given point.
-
-    Parameters
-    ----------
-    image : NDArray
-        Input 2D or 3D image.
-    crop_size : int
-        Half-width of the cropping region.
-    center : Tuple[int, int]
-        Center coordinates (x, y) of the crop.
-
-    Returns
-    -------
-    cropped_image : NDArray
-        Cropped region from the input image.
-    """
+    """Crop the final Y/X axes using an (x, y) center and half-width."""
     if center is None:
         center = get_image_center(image, threshold=1000)
 
-    # TODO: Validate Cropping, is it x,y or y,x
-    if len(image.shape) == 3:
-        x_min, x_max = (
-            max(center[0] - crop_size, 0),
-            min(center[0] + crop_size, image.shape[2]),
-        )
-        y_min, y_max = (
-            max(center[1] - crop_size, 0),
-            min(center[1] + crop_size, image.shape[1]),
-        )
-        cropped_image = image[:, y_min:y_max, x_min:x_max]
-    else:
-        x_min, x_max = (
-            max(center[0] - crop_size, 0),
-            min(center[0] + crop_size, image.shape[1]),
-        )
-        y_min, y_max = (
-            max(center[1] - crop_size, 0),
-            min(center[1] + crop_size, image.shape[0]),
-        )
-        cropped_image = image[y_min:y_max, x_min:x_max]
-
-    return cropped_image
+    height, width = image.shape[-2:]
+    x, y = center
+    return image[
+        ...,
+        max(y - crop_size, 0) : min(y + crop_size, height),
+        max(x - crop_size, 0) : min(x + crop_size, width),
+    ]
 
 
 # -------------------------------------------------#
