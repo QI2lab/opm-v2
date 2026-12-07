@@ -31,6 +31,9 @@ def test_pump_status_tracks_commands_and_remote_control(monkeypatch, simulate, f
         assert serial.closed
         assert b"\x9e" in serial.writes
         assert b"\xff" in serial.writes
+        assert [command for command in serial.commands if command in ("K>", "K<")] == (
+            ["K<", "K<", "K>"] if flip else ["K>", "K>", "K<"]
+        )
         assert serial.commands[-1] == "SK"
 
 

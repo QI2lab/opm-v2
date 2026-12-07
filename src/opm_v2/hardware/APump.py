@@ -195,16 +195,8 @@ class APump:
         forward : bool
             ``True`` for forward flow and ``False`` for reverse flow.
         """
-        if self.flip_flow_direction:
-            if forward:
-                self.sendBuffered(self.pump_ID, "K<")
-            else:
-                self.sendBuffered(self.pump_ID, "K>")
-        else:
-            if forward:
-                self.sendBuffered(self.pump_ID, "K>")
-            else:
-                self.sendBuffered(self.pump_ID, "K<")
+        direction = "K>" if forward != self.flip_flow_direction else "K<"
+        self.sendBuffered(self.pump_ID, direction)
         self.direction = "Forward" if forward else "Reverse"
 
     def setSpeed(self, rotation_speed: float) -> None:
@@ -341,8 +333,8 @@ class APump:
         string : str
             Command text.
         """
-        for i in range(0, len(string)):
-            self.sendString(string[i])
+        for char in string:
+            self.sendString(char)
             self.getResponse()
 
     def sendString(self, string: str) -> None:
