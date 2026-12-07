@@ -1,16 +1,18 @@
 """Exercise AO initialization through acquisition planning and engine dispatch."""
 
-import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 from pymmcore_plus.mda import MDAEngine
+from tests._hardware_mocks import make_mock_engine
 from useq import MDASequence
 
-from opm_v2.engine.opm_custom_events import create_ao_optimize_event
-from opm_v2.engine.opm_engine import OPMEngineV2
+from opm_v2.engine.opm_custom_events import (
+    create_ao_grid_event,
+    create_ao_optimize_event,
+)
 from opm_v2.engine.setup_events import annotate_ao_positions
 from opm_v2.utils.ao_policy import PREVIOUS_AO
 
@@ -31,6 +33,40 @@ def _mirror():
     )
 
 
+@pytest.mark.parametrize("daq_mode", ["2d", "projection"])
+def test_ao_events_share_camera_and_illumination_settings(opm_config_factory, daq_mode):
+    config = opm_config_factory(
+        mode="mirror",
+        camera_shape=(32, 16),
+        updates={
+            "OPM": {"pixel_size_um": 0.5},
+            "acq_config": {
+                "camera_roi": {"center_x": 80, "center_y": 100},
+                "AO": {
+                    "daq_mode": daq_mode,
+                    "image_mirror_range_um": 10,
+                    "exposure_ms": 23,
+                    "active_channel_id": "637nm",
+                    "active_channel_power": 37,
+                },
+            },
+        },
+    )
+    optimization = create_ao_optimize_event(config).action.data
+    grid = create_ao_grid_event(config).action.data
+    assert (
+        optimization["Camera"]
+        == grid["Camera"]
+        == {
+            "exposure_ms": 23,
+            "camera_crop": [64, 92, 32, 16] if daq_mode == "2d" else [64, 90, 32, 20],
+        }
+    )
+    assert optimization["AO"] == grid["AO"]["ao_dict"]
+    assert optimization["AO"]["channel_states"] == [False, False, False, True, False]
+    assert optimization["AO"]["channel_powers"] == [0, 0, 0, 37, 0]
+
+
 def test_alignment_refocus_event_reaches_engine(opm_config_factory):
     """Forward the alignment-only interval and configured O3 device through dispatch."""
     config = opm_config_factory(mode="2d")
@@ -41,9 +77,7 @@ def test_alignment_refocus_event_reaches_engine(opm_config_factory):
         alignment_refocus_every_n_modes=3,
     )
     config["O2O3-autofocus"]["O3_stage_name"] = "Alignment O3"
-    engine = object.__new__(OPMEngineV2)
-    engine.AOMirror = _mirror()
-    engine.simulate_hardware = False
+    engine = make_mock_engine(mirror=_mirror(), config=config, simulate_hardware=False)
     with patch(
         "opm_v2.engine.opm_engine.run_ao_optimization", return_value=True
     ) as optimize:
@@ -87,12 +121,7 @@ def test_engine_resets_chain_at_each_sequence_and_does_not_publish_failure(
         },
     )
     mirror = _mirror()
-    core = MagicMock()
-    engine = object.__new__(OPMEngineV2)
-    engine._mmcore_ref = weakref.ref(core)
-    engine._config = config
-    engine.AOMirror = mirror
-    engine.simulate_hardware = True
+    engine = make_mock_engine(mirror=mirror, config=config)
     engine._capture_stage_speeds = MagicMock()
     engine._apply_stage_move_speeds = MagicMock()
     starts = []
@@ -153,9 +182,7 @@ def test_per_position_dispatch_uses_matching_history(opm_config_factory, policy)
         },
     )
     mirror = _mirror()
-    engine = object.__new__(OPMEngineV2)
-    engine.AOMirror = mirror
-    engine.simulate_hardware = False
+    engine = make_mock_engine(mirror=mirror, config=config, simulate_hardware=False)
     starts = []
 
     def optimize(**kwargs):

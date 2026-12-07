@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import json
-import weakref
 from pathlib import Path
-from threading import Event as ThreadEvent
 from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
 from pymmcore_plus.core._sequencing import SequencedEvent
 from pymmcore_plus.mda import MDAEngine, SkipEvent
+from tests._hardware_mocks import make_mock_engine
 from useq import CustomAction, MDAEvent, MDASequence
 
 from opm_v2.engine.opm_custom_events import (
@@ -33,38 +32,8 @@ from opm_v2.engine.opm_engine import (
 from opm_v2.utils.sensorless_ao import AOGridResult
 
 
-def _isolated_engine() -> OPMEngineV2:
-    """Create only the state needed by simulation-only dispatch methods.
-
-    Returns
-    -------
-    OPMEngineV2
-        Uninitialized engine instance with isolated simulated state.
-    """
-    engine = object.__new__(OPMEngineV2)
-    engine.simulate_hardware = True
-    engine.AOMirror = MagicMock()
-    engine.AOMirror.current_coeffs = np.zeros(2)
-    engine.AOMirror.optimized_reference_state = "system_flat"
-    engine.simulated_asi_state = {}
-    engine.simulated_asi_transitions = []
-    engine.simulated_custom_actions = []
-    engine.simulated_stage_move_speeds = []
-    engine.start_asi_scan_after_camera_sequence = False
-    engine._stage_speeds_before_sequence = {}
-    engine._is_stage_explorer_preview = False
-    engine._stage_move_count = 0
-    engine._pending_stage_scan_progress = None
-    engine._previous_ao_grid_result = None
-    engine._previous_ao_grid_key = None
-    engine._safe_stop_requested = ThreadEvent()
-    engine._tile_setup_events = {}
-    engine._tile_retry_prepare = None
-    return engine
-
-
 def test_engine_reloads_configuration_without_replacing_device_state(tmp_path):
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine._config_path = tmp_path / "settings.json"
     engine._config_path.write_text(json.dumps({"OPM": {"value": 2}}))
     mirror = engine.AOMirror
@@ -75,15 +44,14 @@ def test_engine_reloads_configuration_without_replacing_device_state(tmp_path):
 
 @pytest.mark.parametrize("busy", [False, True, RuntimeError("serial disconnected")])
 def test_teardown_only_halts_a_stage_known_to_be_moving(busy):
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
-    engine._mmc = MagicMock()
-    engine._mmcore_ref = weakref.ref(engine._mmc)
-    engine._mmc.getXYStageDevice.return_value = "XY"
+    mmcore = engine.mmcore
+    mmcore.getXYStageDevice.return_value = "XY"
     if isinstance(busy, Exception):
-        engine._mmc.deviceBusy.side_effect = busy
+        mmcore.deviceBusy.side_effect = busy
     else:
-        engine._mmc.deviceBusy.return_value = busy
+        mmcore.deviceBusy.return_value = busy
     engine._halt_xy_stage = MagicMock()
     engine._halt_xy_stage_if_busy("stop")
     assert engine._halt_xy_stage.call_count == (1 if busy is True else 0)
@@ -91,7 +59,7 @@ def test_teardown_only_halts_a_stage_known_to_be_moving(busy):
 
 def test_autofocus_setup_delegates_standard_fields_to_mda_engine() -> None:
     """Let MDAEngine apply autofocus camera fields before custom execution."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.opmDAQ = MagicMock()
     event = create_o2o3_autofocus_event(
         exposure_ms=10,
@@ -112,8 +80,7 @@ def test_autofocus_setup_delegates_standard_fields_to_mda_engine() -> None:
 def test_sequence_drains_last_frame_arriving_as_camera_stops(frame_count):
     """Reproduce the final-frame race without changing acquisition sequencing."""
     core = MagicMock()
-    engine = _isolated_engine()
-    MDAEngine.__init__(engine, core)
+    engine = make_mock_engine(core=core)
     events = tuple(MDAEvent(index={"z": i}, exposure=1) for i in range(frame_count))
     event = SequencedEvent(events=events)
     frames = list(range(frame_count - 1))
@@ -149,8 +116,7 @@ def test_sequence_drains_last_frame_arriving_as_camera_stops(frame_count):
 @pytest.mark.parametrize("received", [0, 13])
 def test_real_camera_reader_rejects_genuinely_incomplete_sequence(received):
     core = MagicMock()
-    engine = _isolated_engine()
-    MDAEngine.__init__(engine, core)
+    engine = make_mock_engine(core=core)
     event = SequencedEvent(events=tuple(MDAEvent(index={"z": i}) for i in range(14)))
     frames = list(range(received))
     core.getNumberOfCameraChannels.return_value = 1
@@ -173,8 +139,7 @@ def test_real_camera_reader_rejects_genuinely_incomplete_sequence(received):
 
 def test_camera_reader_honors_cancellation_before_consuming_next_frame():
     core = MagicMock()
-    engine = _isolated_engine()
-    MDAEngine.__init__(engine, core)
+    engine = make_mock_engine(core=core)
     event = SequencedEvent(events=(MDAEvent(), MDAEvent()))
     core.isSequenceRunning.return_value = True
     core.getRemainingImageCount.return_value = 2
@@ -196,7 +161,7 @@ def test_camera_reader_honors_cancellation_before_consuming_next_frame():
 
 def test_sequenced_timeout_restarts_complete_tile_once() -> None:
     """Retry a failed hardware tile while preserving generator payload order."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     image_events = tuple(
         MDAEvent(index={"p": 2, "z": plane, "c": 0}) for plane in range(2)
     )
@@ -236,7 +201,7 @@ def test_sequenced_timeout_restarts_complete_tile_once() -> None:
 
 def test_repeated_sequenced_timeout_propagates_after_one_retry() -> None:
     """Bound recovery to one complete tile restart."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     image_event = MDAEvent(index={"p": 0, "z": 0, "c": 0})
     event = SequencedEvent(events=(image_event,))
     engine._tile_retry_prepare = MagicMock()
@@ -265,7 +230,7 @@ def test_repeated_sequenced_timeout_propagates_after_one_retry() -> None:
 
 def test_missing_frame_sentinel_triggers_complete_tile_retry() -> None:
     """Treat upstream missing-frame placeholders as a failed atomic tile."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     image_events = tuple(
         MDAEvent(index={"p": 3, "z": plane, "c": 0}) for plane in range(2)
     )
@@ -304,7 +269,7 @@ def test_missing_frame_sentinel_triggers_complete_tile_retry() -> None:
 
 def test_repeated_incomplete_hardware_tile_aborts_after_retry() -> None:
     """Propagate a repeated short tile instead of advancing the MDA."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     image_events = tuple(
         MDAEvent(index={"p": 3, "z": plane, "c": 0}) for plane in range(2)
     )
@@ -338,7 +303,7 @@ def test_repeated_incomplete_hardware_tile_aborts_after_retry() -> None:
 
 def test_incomplete_sequence_without_retry_propagates_immediately() -> None:
     """Never let an incomplete sequence return normally without retry support."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     image_events = tuple(
         MDAEvent(index={"p": 4, "z": plane, "c": 0}) for plane in range(2)
     )
@@ -360,12 +325,11 @@ def test_incomplete_sequence_without_retry_propagates_immediately() -> None:
 
 def test_camera_recovery_snap_clears_buffer_when_snap_fails() -> None:
     """Leave no stale frames behind when the direct recovery snap fails."""
-    engine = _isolated_engine()
-    mmcore = MagicMock()
+    engine = make_mock_engine()
+    mmcore = engine.mmcore
     mmcore.isSequenceRunning.return_value = False
     mmcore.hasProperty.return_value = False
     mmcore.snapImage.side_effect = RuntimeError("camera snap failed")
-    engine._mmcore_ref = weakref.ref(mmcore)
     engine._config = {"Camera": {"camera_id": "Camera"}}
 
     with pytest.raises(RuntimeError, match="camera snap failed"):
@@ -377,9 +341,8 @@ def test_camera_recovery_snap_clears_buffer_when_snap_fails() -> None:
 
 def test_tile_restart_replays_full_hardware_startup_order() -> None:
     """Reset DAQ/camera, return to origin, and re-arm the original sequence."""
-    engine = _isolated_engine()
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    engine = make_mock_engine()
+    mmcore = engine.mmcore
     engine._config = {"Camera": {"camera_id": "Camera"}}
     engine.opmDAQ = MagicMock()
     engine._prepare_xy_for_point_move = MagicMock()
@@ -428,9 +391,8 @@ def test_tile_restart_replays_full_hardware_startup_order() -> None:
 
 def test_safe_stop_waits_for_and_skips_next_software_command() -> None:
     """Leave camera events alone, then cancel before the next custom command."""
-    engine = _isolated_engine()
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    engine = make_mock_engine()
+    mmcore = engine.mmcore
     image_event = MDAEvent(index={"p": 0})
 
     assert engine.request_safe_stop()
@@ -468,7 +430,7 @@ def test_stage_move_uses_standard_mda_position_fields() -> None:
 
 def test_asi_setup_waits_for_post_camera_sequence_hook() -> None:
     """Verify ASI coordinates hardware only after camera sequencing has started."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     event = create_asi_scan_setup_event(start_mm=1.0, end_mm=2.0, speed_mm_s=0.5)
 
     engine.setup_event(event)
@@ -491,7 +453,7 @@ def test_asi_setup_waits_for_post_camera_sequence_hook() -> None:
 
 def test_stage_scan_logs_planned_progress_only_after_scan_starts() -> None:
     """Report physical position and Z progress at the ASI start boundary."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     event = create_asi_scan_setup_event(
         start_mm=1.0,
         end_mm=2.0,
@@ -563,8 +525,7 @@ def test_asi_progress_matches_command_precision_without_mutating_plan(
 
 def test_stage_scan_does_not_log_when_driver_rejects_start() -> None:
     """Do not report a scan start before Micro-Manager accepts the command."""
-    engine = object.__new__(OPMEngineV2)
-    engine.simulate_hardware = False
+    engine = make_mock_engine(simulate_hardware=False)
     engine.start_asi_scan_after_camera_sequence = True
     engine._pending_stage_scan_progress = {
         "time_index": 0,
@@ -577,8 +538,7 @@ def test_stage_scan_does_not_log_when_driver_rejects_start() -> None:
         "y_um": 0.0,
         "z_um": 0.0,
     }
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.setProperty.side_effect = RuntimeError("driver rejected scan start")
 
@@ -593,11 +553,8 @@ def test_stage_scan_does_not_log_when_driver_rejects_start() -> None:
 
 def test_asi_hardware_setup_preserves_millimetre_position_precision() -> None:
     """Send sub-0.01 mm stage coordinates to the ASI adapter unchanged."""
-    engine = object.__new__(OPMEngineV2)
-    engine.simulate_hardware = False
-    engine._safe_stop_requested = ThreadEvent()
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    engine = make_mock_engine(simulate_hardware=False)
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.getProperty.side_effect = lambda _device, prop: {
         "MotorSpeedX-S(mm/s)": "0.0067",
@@ -638,7 +595,7 @@ def test_asi_hardware_setup_preserves_millimetre_position_precision() -> None:
 
 def test_ao_grid_engine_passes_previous_z_coarse_grid_result() -> None:
     """Bridge completed coarse-grid coefficients to the next logical Z event."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
     z0_coefficients = np.asarray([[1.0, 2.0], [3.0, 4.0]])
     z1_coefficients = np.asarray([[1.5, 2.5], [3.5, 4.5]])
@@ -709,7 +666,7 @@ def test_ao_grid_engine_passes_previous_z_coarse_grid_result() -> None:
 
 def test_ao_grid_engine_rejects_missing_previous_z_result() -> None:
     """Never silently reset a later-Z grid when its predecessor is unavailable."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
     event = MDAEvent(
         action=CustomAction(
@@ -740,7 +697,7 @@ def test_ao_grid_engine_rejects_missing_previous_z_result() -> None:
 
 def test_ao_grid_engine_applies_global_position_correction() -> None:
     """Apply the mapped mirror state for the exact acquisition position index."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
     engine.AOMirror = MagicMock()
     engine.AOMirror.apply_positions_array.return_value = True
@@ -759,7 +716,7 @@ def test_ao_grid_engine_applies_global_position_correction() -> None:
 
 def test_ao_grid_engine_stops_when_position_correction_fails() -> None:
     """Do not proceed to imaging after a requested mirror state is rejected."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
     engine.AOMirror = MagicMock()
     engine.AOMirror.apply_positions_array.return_value = False
@@ -776,9 +733,8 @@ def test_ao_grid_engine_stops_when_position_correction_fails() -> None:
 
 def test_preview_stage_move_speed_override_is_restored() -> None:
     """Apply Explorer sequence speeds and restore captured normal values."""
-    engine = _isolated_engine()
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    engine = make_mock_engine()
+    mmcore = engine.mmcore
     engine._config = {"OPM": {"stage_move_speed": 0.05, "circular_buffer_mb": 64}}
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.hasProperty.return_value = True
@@ -834,9 +790,8 @@ def test_preview_stage_move_speed_override_is_restored() -> None:
 
 def test_saved_acquisition_restores_pre_sequence_manual_speeds() -> None:
     """Do not leave Stage Explorer at the slow acquisition move speed."""
-    engine = _isolated_engine()
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    engine = make_mock_engine()
+    mmcore = engine.mmcore
     engine._config = {"OPM": {"stage_move_speed": 0.05, "circular_buffer_mb": 64}}
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.hasProperty.return_value = True
@@ -873,9 +828,8 @@ def test_saved_acquisition_restores_pre_sequence_manual_speeds() -> None:
 
 def test_stage_move_speed_is_clamped_to_adapter_limits() -> None:
     """Never send an accelerated speed above the device property's limit."""
-    engine = _isolated_engine()
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    engine = make_mock_engine()
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.hasProperty.return_value = True
     mmcore.isPropertyReadOnly.return_value = False
@@ -903,9 +857,8 @@ def test_stage_move_speed_is_clamped_to_adapter_limits() -> None:
 
 def test_rejected_stage_speed_keeps_current_adapter_value() -> None:
     """Treat an optional speed override rejection as non-fatal."""
-    engine = _isolated_engine()
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    engine = make_mock_engine()
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.hasProperty.return_value = True
     mmcore.isPropertyReadOnly.return_value = False
@@ -921,10 +874,9 @@ def test_rejected_stage_speed_keeps_current_adapter_value() -> None:
 
 def test_explorer_teardown_returns_xy_before_restoring_normal_speed() -> None:
     """Allow the upstream XY return at 4x speed before restoring speed/timeout."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     engine._config = {
         "NIDAQ": {"image_mirror_neutral_v": 0.0},
         "Camera": {"camera_id": "Camera"},
@@ -963,7 +915,7 @@ def test_explorer_teardown_returns_xy_before_restoring_normal_speed() -> None:
 
 def test_explorer_short_return_keeps_accelerated_preview_speed() -> None:
     """Keep the 4x preview speed until even a short return move completes."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine._is_stage_explorer_preview = True
     engine._stage_move_count = 1
     engine._initial_state = {"xy_position": (10.0, 20.0)}
@@ -972,8 +924,7 @@ def test_explorer_short_return_keeps_accelerated_preview_speed() -> None:
         "MotorSpeedY-S(mm/s)": "0.08",
     }
     engine._config = {"OPM": {"stage_move_speed": 0.05}}
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.getXYPosition.return_value = (0.0, 0.0)
     mmcore.getDeviceTimeoutMs.return_value = 5000
@@ -995,12 +946,11 @@ def test_explorer_short_return_keeps_accelerated_preview_speed() -> None:
 
 def test_stage_speed_restore_uses_configured_fallback_without_readback() -> None:
     """Use the configured move speed only when no pre-sequence speed was read."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine._is_stage_explorer_preview = False
     engine._stage_speeds_before_sequence = {}
     engine._config = {"OPM": {"stage_move_speed": 0.05}}
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.hasProperty.return_value = True
 
@@ -1034,12 +984,11 @@ def test_stage_move_selects_speed_and_timeout_from_motion_context(
     expected_timeout_ms: int,
 ) -> None:
     """Use normal tile motion and accelerate initial or non-adjacent moves."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
     engine._stage_move_count = move_count
     engine._config = {"OPM": {"stage_move_speed": 0.05}}
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.getFocusDevice.return_value = "ZStage"
     mmcore.getXYPosition.side_effect = [
@@ -1080,9 +1029,8 @@ def test_stage_move_selects_speed_and_timeout_from_motion_context(
 
 def test_stage_move_timeout_covers_estimated_slow_move_duration() -> None:
     """Do not cap a very long distance-derived move at two minutes."""
-    engine = _isolated_engine()
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    engine = make_mock_engine()
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.getDeviceTimeoutMs.return_value = 5000
 
@@ -1101,10 +1049,9 @@ def test_stage_move_timeout_covers_estimated_slow_move_duration() -> None:
 
 def test_scan_state_cleanup_does_not_conflate_physical_busy() -> None:
     """Stop the ASI scan state machine without polling point-move Busy."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.hasProperty.return_value = True
     mmcore.getProperty.side_effect = ["Running", "Idle"]
@@ -1118,10 +1065,9 @@ def test_scan_state_cleanup_does_not_conflate_physical_busy() -> None:
 
 def test_xy_timeout_restores_an_existing_device_override() -> None:
     """Preserve a pre-existing XY-specific timeout instead of changing Core."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.hasDeviceTimeout.return_value = True
     mmcore.getDeviceTimeoutMs.return_value = 15_000
@@ -1139,11 +1085,10 @@ def test_xy_timeout_restores_an_existing_device_override() -> None:
 
 def test_failed_initial_move_halts_stage_before_teardown() -> None:
     """Stop and confirm idle before propagating a failed startup move."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
     engine._config = {"OPM": {"stage_move_speed": 0.05}}
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.getFocusDevice.return_value = "ZStage"
     mmcore.getXYPosition.return_value = (0.0, 0.0)
@@ -1186,7 +1131,7 @@ def test_failed_initial_move_halts_stage_before_teardown() -> None:
 
 def test_saved_teardown_uses_4x_speed_for_large_return_then_restores() -> None:
     """Accelerate the return-to-start command and restore normal XY speed."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
     engine._initial_state = {"xy_position": (1000.0, 0.0)}
     engine._config = {
@@ -1199,8 +1144,7 @@ def test_saved_teardown_uses_4x_speed_for_large_return_then_restores() -> None:
     engine.AOMirror = MagicMock()
     engine.AOMirror.output_path = None
     engine._post_teardown = None
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.getXYPosition.return_value = (0.0, 0.0)
     mmcore.getDeviceTimeoutMs.return_value = 5000
@@ -1245,10 +1189,9 @@ def test_saved_teardown_uses_4x_speed_for_large_return_then_restores() -> None:
 @pytest.mark.parametrize("save_error", [False, True])
 def test_saved_acquisition_teardown_uses_extended_return_timeout(save_error) -> None:
     """Extend the timeout for the upstream return after a saved acquisition."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine.simulate_hardware = False
-    mmcore = MagicMock()
-    engine._mmcore_ref = weakref.ref(mmcore)
+    mmcore = engine.mmcore
     engine._config = {
         "NIDAQ": {"image_mirror_neutral_v": 0.0},
         "Camera": {"camera_id": "Camera"},
@@ -1288,7 +1231,7 @@ def test_ao_position_sidecars_are_mode_neutral_and_always_saved(
     ao_mode: str,
 ) -> None:
     """Record deformable-mirror arrays even when optimization is disabled."""
-    engine = _isolated_engine()
+    engine = make_mock_engine()
     engine._config = {"acq_config": {"AO": {"ao_mode": ao_mode}}}
     engine.AOMirror = MagicMock()
     engine.AOMirror.output_path = Path("acquisition")

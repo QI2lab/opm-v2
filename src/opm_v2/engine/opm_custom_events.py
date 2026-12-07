@@ -69,25 +69,28 @@ def _camera_crop_from_center(
     ]
 
 
-def _ao_camera_crop(config: dict) -> tuple[int, int, int, int]:
-    """Resolve the AO ROI from the camera settings and scan mode."""
+def _ao_camera_payload(config: dict) -> dict:
+    """Resolve the AO exposure and ROI from the camera settings and scan mode."""
     acq_config = config["acq_config"]
     ao_config = acq_config["AO"]
-    camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
-    camera_center_y = int(acq_config["camera_roi"]["center_y"])
-    camera_center_x = int(acq_config["camera_roi"]["center_x"])
-
-    daq_mode = str(ao_config["daq_mode"])
-    if "2d" in daq_mode:
-        camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
-    elif "projection" in daq_mode:
+    roi = acq_config["camera_roi"]
+    daq_mode = ao_config["daq_mode"]
+    if daq_mode == "2d":
+        camera_crop_y = int(roi["crop_y"])
+    elif daq_mode == "projection":
         camera_crop_y = int(
-            acq_config["AO"]["image_mirror_range_um"] / config["OPM"]["pixel_size_um"]
+            ao_config["image_mirror_range_um"] / config["OPM"]["pixel_size_um"]
         )
     else:
         raise ValueError(f"Unknown AO daq mode: {daq_mode}")
 
-    return camera_center_x, camera_center_y, camera_crop_x, camera_crop_y
+    return {
+        "exposure_ms": int(ao_config["exposure_ms"]),
+        "camera_crop": _camera_crop_from_center(
+            [int(roi["center_x"]), int(roi["center_y"])],
+            [int(roi["crop_x"]), camera_crop_y],
+        ),
+    }
 
 
 def _ao_channel_settings(config: dict) -> tuple[list[bool], list[float]]:
@@ -97,10 +100,10 @@ def _ao_channel_settings(config: dict) -> tuple[list[bool], list[float]]:
     active_channel_id = ao_config["active_channel_id"]
 
     channel_states = [channel_id == active_channel_id for channel_id in channel_ids]
-    channel_powers = [0.0] * len(channel_ids)
-    for index, is_active in enumerate(channel_states):
-        if is_active:
-            channel_powers[index] = float(ao_config["active_channel_power"])
+    channel_powers = [
+        float(ao_config["active_channel_power"]) if active else 0.0
+        for active in channel_states
+    ]
 
     if sum(channel_powers) == 0:
         raise ValueError("All AO laser powers are set to 0.")
@@ -189,21 +192,12 @@ def create_ao_optimize_event(
     MDAEvent
         AO optimization event.
     """
-    ao_config = config["acq_config"]["AO"]
-    camera_center_x, camera_center_y, camera_crop_x, camera_crop_y = _ao_camera_crop(
-        config
-    )
+    camera = _ao_camera_payload(config)
     return _custom_event(
         ACTION_AO_OPTIMIZE,
         {
             "AO": _ao_payload(config, output_dir_path),
-            "Camera": {
-                "exposure_ms": int(ao_config["exposure_ms"]),
-                "camera_crop": _camera_crop_from_center(
-                    [camera_center_x, camera_center_y],
-                    [camera_crop_x, camera_crop_y],
-                ),
-            },
+            "Camera": camera,
         },
     )
 
@@ -227,9 +221,7 @@ def create_ao_grid_event(
         AO grid event.
     """
     ao_config = config["acq_config"]["AO"]
-    camera_center_x, camera_center_y, camera_crop_x, camera_crop_y = _ao_camera_crop(
-        config
-    )
+    camera = _ao_camera_payload(config)
     ao_payload = _ao_payload(config, output_dir_path)
     return _custom_event(
         ACTION_AO_GRID,
@@ -245,13 +237,7 @@ def create_ao_grid_event(
                 "time_idx": 0,
                 "ao_dict": ao_payload,
             },
-            "Camera": {
-                "exposure_ms": int(ao_config["exposure_ms"]),
-                "camera_crop": _camera_crop_from_center(
-                    [camera_center_x, camera_center_y],
-                    [camera_crop_x, camera_crop_y],
-                ),
-            },
+            "Camera": camera,
         },
     )
 

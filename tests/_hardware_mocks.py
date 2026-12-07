@@ -3,10 +3,37 @@
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from pymmcore_plus import CMMCorePlus
+
+
+def make_mock_engine(*, core=None, mirror=None, config=None, simulate_hardware=True):
+    """Initialize the real engine with mocked device interfaces."""
+    from opm_v2.engine.opm_engine import OPMEngineV2
+    from opm_v2.hardware.AOMirror import AOMirror
+    from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
+
+    if core is None:
+        core = MagicMock()
+    if mirror is None:
+        mirror = MagicMock(
+            current_coeffs=np.zeros(2), optimized_reference_state="system_flat"
+        )
+    with (
+        patch.object(OPMNIDAQ, "instance", return_value=MagicMock()),
+        patch.object(AOMirror, "instance", return_value=mirror),
+    ):
+        engine = OPMEngineV2(
+            core,
+            Path("unused.json"),
+            config=config if config is not None else {},
+            simulate_hardware=simulate_hardware,
+        )
+    # MDAEngine keeps a weak reference; the test owns the mocked core.
+    engine._test_core = core
+    return engine
 
 
 class DemoCore(CMMCorePlus):

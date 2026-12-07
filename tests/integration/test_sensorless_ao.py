@@ -3,20 +3,18 @@
 from __future__ import annotations
 
 import json
-import weakref
-from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, call
 
 import numpy as np
 import pytest
+from tests._hardware_mocks import make_mock_engine
 
 from opm_v2.engine.opm_custom_events import (
     create_ao_grid_event,
     create_ao_optimize_event,
 )
-from opm_v2.engine.opm_engine import OPMEngineV2
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.utils import sensorless_ao
 from opm_v2.utils.position_tools import ao_grid_positions, tile_footprints_um
@@ -31,12 +29,12 @@ def test_stop_during_ao_dispatch_cancels_without_completing_history(
     """Deliver the GUI stop event to AO and cancel MDA after clean AO exit."""
     config = opm_config_factory(mode="projection")
     core = MagicMock()
-    engine = object.__new__(OPMEngineV2)
-    engine._mmcore_ref = weakref.ref(core)
-    engine._config = config
-    engine.AOMirror = AOMirror(simulate=True)
-    engine.simulate_hardware = False
-    engine._safe_stop_requested = Event()
+    engine = make_mock_engine(
+        core=core,
+        mirror=AOMirror(simulate=True),
+        config=config,
+        simulate_hardware=False,
+    )
     history = MagicMock()
     history.initializer.return_value = {}
     monkeypatch.setattr(engine, "_ao_history", lambda _: history)

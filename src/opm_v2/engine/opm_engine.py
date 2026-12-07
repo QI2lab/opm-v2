@@ -202,8 +202,7 @@ class OPMEngineV2(MDAEngine):
         bool
             True when the STOP event is set.
         """
-        event = getattr(self, "_safe_stop_requested", None)
-        return event is not None and event.is_set()
+        return self._safe_stop_requested.is_set()
 
     def request_safe_stop(self) -> bool:
         """Request cancellation at the next software-controlled event boundary.
@@ -467,7 +466,7 @@ class OPMEngineV2(MDAEngine):
         AOCorrectionHistory
             Fixed acquisition seed and successfully completed corrections.
         """
-        if getattr(self, "_ao_corrections", None) is None:
+        if self._ao_corrections is None:
             self._ao_corrections = AOCorrectionHistory(self.AOMirror, settings)
         return self._ao_corrections
 
@@ -647,12 +646,7 @@ class OPMEngineV2(MDAEngine):
             speed_x_mm_s,
             speed_y_mm_s,
         )
-        is_initial_move = getattr(self, "_stage_move_count", 0) == 0
-        exceeds_normal_timeout = (
-            estimated_duration_s + STAGE_MOVE_TIMEOUT_MARGIN_S
-            >= original_timeout_ms / 1000.0
-        )
-        if is_initial_move or exceeds_normal_timeout:
+        if self._is_large_stage_move(estimated_duration_s, original_timeout_ms):
             estimated_timeout_ms = (
                 LARGE_STAGE_MOVE_TIMEOUT_MS
                 if not np.isfinite(estimated_duration_s)
@@ -679,9 +673,7 @@ class OPMEngineV2(MDAEngine):
         bool
             Whether the move is initial or exceeds the normal timeout budget.
         """
-        is_initial_move = (
-            include_initial_move and getattr(self, "_stage_move_count", 0) == 0
-        )
+        is_initial_move = include_initial_move and self._stage_move_count == 0
         exceeds_normal_timeout = (
             estimated_duration_s + STAGE_MOVE_TIMEOUT_MARGIN_S >= timeout_ms / 1000.0
         )
@@ -695,8 +687,7 @@ class OPMEngineV2(MDAEngine):
         int
             Distance-derived XY-stage timeout in milliseconds.
         """
-        initial_state = getattr(self, "_initial_state", None) or {}
-        target_xy = initial_state.get("xy_position")
+        target_xy = self._initial_state.get("xy_position")
         xy_stage = self.mmcore.getXYStageDevice()
         if not xy_stage or target_xy is None:
             return self._xy_stage_timeout_ms()
@@ -1083,7 +1074,7 @@ class OPMEngineV2(MDAEngine):
                 f"current=({current_x:.2f}, {current_y:.2f}) um, "
                 f"target=({target_x:.2f}, {target_y:.2f}) um"
             )
-        self._stage_move_count = getattr(self, "_stage_move_count", 0) + 1
+        self._stage_move_count += 1
 
     def _setup_stage_scan(self, data_dict: dict) -> None:
         """Program ASI scan timing and arm the camera for its start pulse."""
@@ -1239,13 +1230,7 @@ class OPMEngineV2(MDAEngine):
 
     def _remember_tile_setup_event(self, event: MDAEvent) -> None:
         """Retain the successful software setup needed to restart one tile."""
-        if not hasattr(self, "_tile_setup_events"):
-            # Supports narrowly constructed engine instances used by hardware
-            # adapter tests without weakening normal __init__ state.
-            self._tile_setup_events = {}
         action = event.action
-        if not isinstance(action, CustomAction):
-            return
         if action.name == ACTION_STAGE_MOVE:
             self._tile_setup_events = {ACTION_STAGE_MOVE: event.model_copy(deep=True)}
         elif action.name == ACTION_DAQ:
@@ -1275,7 +1260,7 @@ class OPMEngineV2(MDAEngine):
 
     def _log_stage_scan_started(self) -> None:
         """Report planned progress after the physical stage scan has started."""
-        progress = getattr(self, "_pending_stage_scan_progress", None)
+        progress = self._pending_stage_scan_progress
         self._pending_stage_scan_progress = None
         if not progress:
             return
@@ -1434,13 +1419,13 @@ class OPMEngineV2(MDAEngine):
                     ):
                         expected_key = (time_idx, z_idx - 1)
                         if (
-                            getattr(self, "_previous_ao_grid_key", None) != expected_key
-                            or getattr(self, "_previous_ao_grid_result", None) is None
+                            self._previous_ao_grid_key != expected_key
+                            or self._previous_ao_grid_result is None
                         ):
                             raise RuntimeError(
                                 "Cannot initialize AO grid from previous Z level: "
                                 f"expected completed grid {expected_key}, received "
-                                f"{getattr(self, '_previous_ao_grid_key', None)}"
+                                f"{self._previous_ao_grid_key}"
                             )
                         previous_result = self._previous_ao_grid_result
 
@@ -1510,7 +1495,7 @@ class OPMEngineV2(MDAEngine):
             return ()
         if isinstance(event, SequencedEvent):
             if (
-                getattr(self, "_tile_retry_prepare", None) is not None
+                self._tile_retry_prepare is not None
                 and ACTION_STAGE_MOVE in self._tile_setup_events
                 and ACTION_DAQ in self._tile_setup_events
             ):
