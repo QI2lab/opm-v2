@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from useq import CustomAction, MDAEvent
+from useq import AbsolutePosition, GridFromEdges, MDAEvent, MDASequence
 
 from opm_v2.engine.setup_events import (
     apply_timepoint_timing,
-    clone_event,
-    iter_planned_image_events,
+    get_sequence_plans,
     resolve_ao_spatial_geometry,
 )
 
@@ -71,74 +70,29 @@ def test_literal_position_ao_geometry_uses_declared_full_footprint_fallback() ->
     assert geometry["coordinate_frame"] == "depth_normalized_laboratory_scan_x_stage_y"
 
 
-@pytest.mark.parametrize(
-    ("axis_order", "expected_indices"),
-    [
-        (
-            ("c", "z"),
-            [
-                {"c": 0, "z": 0},
-                {"c": 0, "z": 1},
-                {"c": 0, "z": 2},
-                {"c": 1, "z": 0},
-                {"c": 1, "z": 1},
-                {"c": 1, "z": 2},
-            ],
-        ),
-        (
-            ("z", "c"),
-            [
-                {"c": 0, "z": 0},
-                {"c": 1, "z": 0},
-                {"c": 0, "z": 1},
-                {"c": 1, "z": 1},
-                {"c": 0, "z": 2},
-                {"c": 1, "z": 2},
-            ],
-        ),
-    ],
-)
-def test_planned_image_events_follow_useq_axis_order(
-    axis_order: tuple[str, ...], expected_indices: list[dict[str, int]]
-) -> None:
-    """Verify that the native useq iterator determines camera-frame ordering.
-
-    Parameters
-    ----------
-    axis_order : tuple[str, ...]
-        Requested outer-to-inner useq axis order.
-    expected_indices : list[dict[str, int]]
-        Camera indices expected in delivery order.
-    """
-    events = list(iter_planned_image_events({"c": 2, "z": 3}, axis_order))
-
-    assert [dict(event.index) for event in events] == expected_indices
-    assert all(not isinstance(event.action, CustomAction) for event in events)
-    assert all(event.channel is None for event in events)
-    assert all(event.x_pos is None and event.z_pos is None for event in events)
-
-
-def test_planned_image_events_preserve_useq_time_scheduling() -> None:
-    """Verify useq supplies time indices, intervals, and timer reset semantics."""
-    events = list(
-        iter_planned_image_events({"t": 3, "c": 2}, ("t", "c"), time_interval_s=2.5)
+def test_sequence_plans_preserve_exported_regions_and_native_timing() -> None:
+    grid = GridFromEdges(left=10, right=20, top=30, bottom=40)
+    region = AbsolutePosition(z=7, sequence=MDASequence(grid_plan=grid))
+    sequence = MDASequence(
+        stage_positions=[region],
+        time_plan={"interval": 2.5, "loops": 3},
+        z_plan={"range": 4, "step": 2},
     )
 
-    assert [event.min_start_time for event in events] == [0.0, 0.0, 2.5, 2.5, 5.0, 5.0]
-    assert [event.reset_event_timer for event in events] == [
-        True,
-        False,
-        False,
-        False,
-        False,
-        False,
-    ]
+    plans = get_sequence_plans(sequence)
 
+    assert plans["grid"] is None
+    assert plans["positions"][0]["z"] == 7
+    assert plans["positions"][0]["sequence"]["grid_plan"] == grid.model_dump(
+        mode="json"
+    )
+    assert plans["time"]["interval"] == 2.5
+    assert plans["time"]["loops"] == 3
+    assert plans["z"]["range"] == 4
+    assert plans["z"]["step"] == 2
 
-def test_planned_image_events_reject_incomplete_axis_order() -> None:
-    """Verify inconsistent planning inputs fail before event generation."""
-    with pytest.raises(ValueError, match="every planned axis"):
-        list(iter_planned_image_events({"c": 2, "z": 3}, ("c",)))
+    with pytest.raises(ValueError, match="top-level MDA grid cannot be combined"):
+        get_sequence_plans(sequence.model_copy(update={"grid_plan": grid}))
 
 
 def test_apply_timepoint_timing_only_updates_first_timepoint_event() -> None:
@@ -157,16 +111,3 @@ def test_apply_timepoint_timing_only_updates_first_timepoint_event() -> None:
     assert events[1].min_start_time == 2.5
     assert events[1].reset_event_timer is True
     assert events[2].min_start_time is None
-
-
-def test_clone_event_deep_copies_custom_action_data() -> None:
-    """Verify mutating one scheduled custom action cannot alter its template."""
-    template = MDAEvent(
-        action=CustomAction(name="DAQ", data={"DAQ": {"channel_states": [True]}})
-    )
-
-    cloned = clone_event(template)
-    cloned.action.data["DAQ"]["channel_states"][0] = False
-
-    assert template.action.data["DAQ"]["channel_states"] == [True]
-    assert cloned.action.data["DAQ"]["channel_states"] == [False]
