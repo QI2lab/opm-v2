@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 os.environ.setdefault("PYTEST_RUNNING", "1")
@@ -19,7 +19,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 import tensorstore as ts
-from pymmcore_plus import CMMCorePlus
 from useq import AbsolutePosition, CustomAction, GridFromEdges, MDAEvent, MDASequence
 
 from opm_v2.hardware.AOMirror import AOMirror
@@ -29,6 +28,10 @@ from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.PicardShutter import PicardShutter
 from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
+from tests._hardware_mocks import DemoCore
+
+if TYPE_CHECKING:
+    from pymmcore_plus import CMMCorePlus
 
 PROJECT_ROOT = Path(__file__).parents[1]
 TEST_RUN_ID = uuid.uuid4().hex[:6]
@@ -559,7 +562,7 @@ def demo_core() -> Iterator[CMMCorePlus]:
     CMMCorePlus
         Process-wide core instance loaded with Micro-Manager demo hardware.
     """
-    core = CMMCorePlus()
+    core = DemoCore()
     core.loadSystemConfiguration()
     try:
         yield core

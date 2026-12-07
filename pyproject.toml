@@ -102,8 +102,7 @@ pythonpath = ["."]
 filterwarnings = ["error"]
 markers = [
     "unit: isolated logic using pure inputs, mocks, or in-memory hardware",
-    "gui: Qt widgets, application bootstrap, and Stage Explorer behavior",
-    "integration: MMCore composition, event builders, storage, drivers, and scripts",
+    "integration: Qt widgets, MMCore composition, acquisitions, storage, and scripts",
 ]
 
 [tool.ruff]
@@ -151,6 +150,7 @@ exclude_lines = [
 
 [tool.coverage.run]
 source = ["opm_v2"]
+branch = true
 
 # https://github.com/mgedmin/check-manifest#configuration
 # add files that you want check-manifest to explicitly ignore here

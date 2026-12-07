@@ -1,13 +1,12 @@
-# Test suite
+# Tests
 
-The suite is separated by execution boundary:
+| Directory | Scope |
+| --- | --- |
+| `unit/` | Isolated logic with values, mocks, or in-memory hardware. |
+| `gui/` | Qt integration: widgets, application startup, and Stage Explorer. |
+| `integration/` | MMCore demo devices, acquisitions, storage, drivers, and CLI tools. |
 
-- `unit/`: isolated logic tested with pure values, mocks, or in-memory hardware.
-- `gui/`: Qt widgets, application bootstrap, and Stage Explorer behavior.
-- `integration/`: MMCore demo devices, complete event builders, storage, packaged
-  drivers, and command-line workflows.
-
-Run a category without importing the others:
+Run categories separately to isolate native MMCore and Qt state:
 
 ```powershell
 uv run pytest tests/unit
@@ -15,20 +14,16 @@ uv run pytest tests/gui
 uv run pytest tests/integration
 ```
 
-The equivalent markers are `unit`, `gui`, and `integration`. Windows CI runs all
-three categories in separate processes and accumulates their coverage. This
-keeps native MMCore and Qt initialization isolated from other test collections.
+The two markers are `unit` and `integration`; Qt tests use `integration`.
+`uv run pytest` runs all tests together. Windows CI isolates the Qt integration
+tests in their own process and combines coverage.
 
-The GUI acquisition scenarios run the production instrument engine with hardware
-sequencing enabled. `tests/_simulated_opm.py` supplies device-property readbacks,
-mirror-dependent camera images, and simulated external controllers. The tests
-execute the real AO probes, metrics, fits, correction policies, and result
-persistence; they also verify that stage scanning starts after the camera is
-armed and that every acquired image reaches its indexed storage location.
-The native Micro-Manager demo camera supplies the sequenced acquisition frames.
+GUI acquisition integration tests run the production engine with hardware
+sequencing enabled. [_simulated_opm.py](_simulated_opm.py) supplies external-device
+I/O and voltage-dependent optical feedback; the native Micro-Manager demo camera
+supplies sequenced frames. Tests execute AO probes, metrics, fits, and persistence,
+and check camera/stage ordering and indexed image storage.
 
-The full suite can also be collected in one process:
-
-```powershell
-uv run pytest
-```
+The test harness rejects instrument configurations and unmocked serial, Firmata,
+NI, Picard, and mirror connections. Device tests replace these transport and SDK
+boundaries while exercising the production control logic.
