@@ -1,10 +1,11 @@
-"""Test AO mirror commands, persistence, and initialization migration."""
+"""Test AO mirror commands and correction-settings persistence."""
 
 import json
 
 import numpy as np
 import pytest
 from pymmcore_gui._qt.QtCore import Qt
+from useq import MDASequence
 
 from opm_v2._app import launch_opm_app
 from opm_v2._update_config_widget import OPMSettingsV2
@@ -30,12 +31,15 @@ def ao_app(
             exec_app=False,
             simulate_hardware=True,
         )
-    qtbot.addWidget(window)
-    try:
-        qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
-        yield window.opm_controller, path
-    finally:
-        window.close()
+
+    def shutdown(window):
+        controller = window.opm_controller
+        controller.request_shutdown()
+        qtbot.waitUntil(lambda: controller._shutdown_complete, timeout=30000)
+
+    qtbot.addWidget(window, before_close_func=shutdown)
+    qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
+    return window.opm_controller, path
 
 
 @pytest.mark.parametrize(
@@ -99,7 +103,6 @@ def test_gui_mirror_selection_applies_correction(ao_app, qtbot, selection, refer
         controller.opm_engine._config,
     ):
         assert snapshot["acq_config"]["AO"]["starting_correction"] == selection
-        assert snapshot["acq_config"]["AO"]["mirror_state"] == selection
 
     # Other settings must not reset the correction currently on the mirror.
     assert mirror.set_modal_coefficients(optimized_coefficients + 0.2)
@@ -127,15 +130,36 @@ def test_gui_reports_rejected_mirror_correction(ao_app, qtbot, caplog):
     assert "AO MIRROR STATE UPDATED" not in caplog.text
 
 
+def test_stop_button_requests_the_real_engine_safe_stop(ao_app, qtbot):
+    controller, _ = ao_app
+    settings = controller.opm_settings_widget
+    engine = controller.opm_engine
+    controller._opm_acquisition_active = True
+    settings.set_acquisition_running(True)
+    assert not engine._safe_stop_requested.is_set()
+    qtbot.mouseClick(settings.stop_button, Qt.MouseButton.LeftButton)
+    assert engine._safe_stop_requested.is_set()
+    assert not settings.stop_button.isEnabled()
+    assert "waiting for safe point" in settings.stop_button.text()
+    controller.request_opm_stop()
+    assert engine._safe_stop_requested.is_set()
+    controller.mmc.mda.events.sequenceFinished.emit(MDASequence())
+    assert not engine._safe_stop_requested.is_set()
+    assert settings.run_button.isEnabled()
+    assert not settings.stop_button.isEnabled()
+    controller.request_opm_stop()
+    assert settings.run_button.isEnabled()
+
+
 @pytest.mark.parametrize(
     "mode,starting,expected",
     [
-        ("at xyz positions", "system flat", USE_START),
-        ("at xyz positions", "last optimized", PREVIOUS_AO),
+        ("at xyz position", "system flat", USE_START),
+        ("at xyz position", "last optimized", PREVIOUS_AO),
         ("grid at start", "system flat", PREVIOUS_Z),
     ],
 )
-def test_correction_controls_migrate_and_persist(
+def test_correction_controls_restore_and_persist(
     qtbot,
     workspace_tmp_path,
     opm_config_factory,
@@ -143,20 +167,19 @@ def test_correction_controls_migrate_and_persist(
     starting,
     expected,
 ):
-    """Load old configs and persist both correction policies in the settings widget."""
+    """Restore explicit policies and persist edits to both correction controls."""
     config = opm_config_factory(
         mode="projection",
         updates={
             "acq_config": {
                 "AO": {
                     "ao_mode": mode,
-                    "mirror_state": starting,
+                    "starting_correction": starting,
+                    "sequential_correction": expected,
                 }
             }
         },
     )
-    config["acq_config"]["AO"].pop("starting_correction", None)
-    config["acq_config"]["AO"].pop("sequential_correction", None)
     path = workspace_tmp_path / "ao-controls.json"
     path.write_text(json.dumps(config))
     widget = OPMSettingsV2(path)

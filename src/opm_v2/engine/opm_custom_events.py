@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from useq import CustomAction, MDAEvent
 
-from opm_v2.utils.ao_o3_stack import METRIC_NAME as O3_STACK_METRIC
-from opm_v2.utils.laser_modes import is_simultaneous, normalize_laser_mode
+from opm_v2.utils.laser_modes import is_simultaneous
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -37,49 +35,8 @@ TILE_RETRY_ATTEMPT_METADATA_KEY = "opm_tile_retry_attempt"
 VALID_DAQ_MODES = {"2d", "projection", "mirror", "stage"}
 
 
-def _positive_integer(value: object, name: str) -> int:
-    """Normalize an integral numeric configuration value.
-
-    Parameters
-    ----------
-    value : object
-        Configuration value to normalize.
-    name : str
-        Setting name included in validation errors.
-
-    Returns
-    -------
-    int
-        Positive integer value.
-
-    Raises
-    ------
-    ValueError
-        If the value is not finite, integral, and positive.
-    """
-    numeric_value = float(value)
-    if (
-        not isfinite(numeric_value)
-        or not numeric_value.is_integer()
-        or numeric_value < 1
-    ):
-        raise ValueError(f"{name} must be a positive integer; received {value!r}")
-    return int(numeric_value)
-
-
 def _as_list(value: Any) -> list | None:
-    """Convert an array-like value to a JSON-friendly list.
-
-    Parameters
-    ----------
-    value : Any
-        Value to convert.
-
-    Returns
-    -------
-    list or None
-        Converted list, or ``None`` when the input is ``None``.
-    """
+    """Convert an optional sequence or NumPy array to a JSON list."""
     if value is None:
         return None
     if hasattr(value, "tolist"):
@@ -92,22 +49,7 @@ def _custom_event(
     data: Mapping[str, Any],
     **event_fields: Any,
 ) -> MDAEvent:
-    """Create a custom MDA event with a consistent action payload.
-
-    Parameters
-    ----------
-    name : str
-        Custom action name.
-    data : Mapping[str, Any]
-        Action payload.
-    **event_fields : Any
-        Additional fields passed to the acquisition event.
-
-    Returns
-    -------
-    MDAEvent
-        Custom-action event.
-    """
+    """Wrap an OPM payload in a useq custom action."""
     return MDAEvent(
         action=CustomAction(name=name, data=dict(data)),
         **event_fields,
@@ -118,20 +60,7 @@ def _camera_crop_from_center(
     camera_center: Sequence[float],
     camera_crop: Sequence[float],
 ) -> list[int]:
-    """Convert center and crop values to Micro-Manager ROI coordinates.
-
-    Parameters
-    ----------
-    camera_center : Sequence[float]
-        ROI center in pixels as X and Y.
-    camera_crop : Sequence[float]
-        ROI width and height in pixels.
-
-    Returns
-    -------
-    list[int]
-        ROI as X, Y, width, and height.
-    """
+    """Convert camera center and crop dimensions to an integer ROI."""
     return [
         int(camera_center[0] - camera_crop[0] // 2),
         int(camera_center[1] - camera_crop[1] // 2),
@@ -141,23 +70,7 @@ def _camera_crop_from_center(
 
 
 def _ao_camera_crop(config: dict) -> tuple[int, int, int, int]:
-    """Read AO camera center and crop values from configuration.
-
-    Parameters
-    ----------
-    config : dict
-        OPM configuration.
-
-    Returns
-    -------
-    tuple[int, int, int, int]
-        Center X, center Y, crop width, and crop height.
-
-    Raises
-    ------
-    ValueError
-        If the configured AO acquisition mode is unsupported.
-    """
+    """Resolve the AO ROI from the camera settings and scan mode."""
     acq_config = config["acq_config"]
     ao_config = acq_config["AO"]
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
@@ -165,8 +78,6 @@ def _ao_camera_crop(config: dict) -> tuple[int, int, int, int]:
     camera_center_x = int(acq_config["camera_roi"]["center_x"])
 
     daq_mode = str(ao_config["daq_mode"])
-    if ao_config.get("metric") == O3_STACK_METRIC:
-        daq_mode = "2d"
     if "2d" in daq_mode:
         camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
     elif "projection" in daq_mode:
@@ -180,27 +91,9 @@ def _ao_camera_crop(config: dict) -> tuple[int, int, int, int]:
 
 
 def _ao_channel_settings(config: dict) -> tuple[list[bool], list[float]]:
-    """Read AO channel states and powers from configuration.
-
-    Parameters
-    ----------
-    config : dict
-        OPM configuration.
-
-    Returns
-    -------
-    tuple[list[bool], list[float]]
-        Channel-enabled flags and laser powers.
-
-    Raises
-    ------
-    ValueError
-        If every configured AO laser power is zero.
-    """
+    """Select the AO laser and its configured power."""
     ao_config = config["acq_config"]["AO"]
     channel_ids = config["OPM"]["channel_ids"]
-    if ao_config.get("metric") == O3_STACK_METRIC:
-        return [False] * len(channel_ids), [0.0] * len(channel_ids)
     active_channel_id = ao_config["active_channel_id"]
 
     channel_states = [channel_id == active_channel_id for channel_id in channel_ids]
@@ -216,64 +109,34 @@ def _ao_channel_settings(config: dict) -> tuple[list[bool], list[float]]:
 
 
 def _ao_payload(config: dict, output_dir_path: Path | None = None) -> dict:
-    """Build the payload shared by AO optimization and grid events.
-
-    Parameters
-    ----------
-    config : dict
-        OPM configuration.
-    output_dir_path : Path or None
-        AO result directory.
-
-    Returns
-    -------
-    dict
-        AO custom-action payload.
-    """
-    from opm_v2.utils.ao_policy import correction_settings
-
+    """Build the shared AO optimization and grid settings."""
     ao_config = config["acq_config"]["AO"]
-    policies = correction_settings(ao_config)
     channel_states, channel_powers = _ao_channel_settings(config)
     return {
         "channel_states": channel_states,
         "channel_powers": channel_powers,
-        "mirror_state": policies["starting_correction"],
-        **policies,
-        "metric_acceptance": str(ao_config["metric_acceptance"]),
-        "daq_mode": "2d"
-        if ao_config["metric"] == O3_STACK_METRIC
-        else str(ao_config["daq_mode"]),
-        "o3_stack_settings": {
-            "range_um": float(ao_config.get("o3_stack_range_um", 4.0)),
-            "step_um": float(ao_config.get("o3_stack_step_um", 0.5)),
-            "tilt_deg": float(ao_config.get("o3_tilt_deg", 30.0)),
-            "pixel_size_um": float(ao_config.get("o3_pixel_size_um", 0.115)),
-            "stage_name": config.get("O2O3-autofocus", {}).get(
-                "O3_stage_name", "MCL NanoDrive Z Stage"
-            ),
-        },
-        "exposure_ms": float(ao_config["exposure_ms"]),
-        "modal_delta": float(ao_config["mode_delta"]),
-        "metric_precision": int(ao_config["metric_precision"]),
-        "num_averaged_frames": int(ao_config["num_averaged_frames"]),
+        "starting_correction": ao_config["starting_correction"],
+        "sequential_correction": ao_config["sequential_correction"],
+        "metric_acceptance": ao_config["metric_acceptance"],
+        "daq_mode": ao_config["daq_mode"],
+        "alignment_stage_name": config["O2O3-autofocus"]["O3_stage_name"],
+        "exposure_ms": ao_config["exposure_ms"],
+        "modal_delta": ao_config["mode_delta"],
+        "metric_precision": ao_config["metric_precision"],
+        "num_averaged_frames": ao_config["num_averaged_frames"],
         "alignment_refocus_every_n_modes": (
-            int(ao_config.get("alignment_refocus_every_n_modes", 0))
-            if ao_config.get("ao_mode") == "optimize now"
-            and ao_config.get("daq_mode") == "2d"
-            and ao_config["metric"] != O3_STACK_METRIC
+            ao_config["alignment_refocus_every_n_modes"]
+            if ao_config["ao_mode"] == "optimize now" and ao_config["daq_mode"] == "2d"
             else 0
         ),
-        "modal_alpha": float(ao_config["mode_alpha"]),
-        "iterations": int(ao_config["num_iterations"]),
-        "num_mode_samples": int(ao_config["num_mode_samples"]),
-        "metric": str(ao_config["metric"]),
-        "modes_to_optimize": str(ao_config["modes_to_optimize"]),
+        "modal_alpha": ao_config["mode_alpha"],
+        "iterations": ao_config["num_iterations"],
+        "num_mode_samples": ao_config["num_mode_samples"],
+        "metric": ao_config["metric"],
+        "modes_to_optimize": ao_config["modes_to_optimize"],
         "image_mirror_range_um": ao_config["image_mirror_range_um"],
-        "lightsheet_mode": "off"
-        if ao_config["metric"] == O3_STACK_METRIC
-        else str(ao_config["lightsheet_mode"]),
-        "readout_ms": float(ao_config["readout_ms"]),
+        "lightsheet_mode": ao_config["lightsheet_mode"],
+        "readout_ms": ao_config["readout_ms"],
         "apply_existing": False,
         "pos_idx": 0,
         "scan_idx": 0,
@@ -373,14 +236,8 @@ def create_ao_grid_event(
         {
             "AO": {
                 "stage_positions": None,
-                # Older GUI snapshots serialized QSpinBox values as integral
-                # JSON floats.  Normalize the event payload at its boundary.
-                "num_scan_positions": _positive_integer(
-                    ao_config["num_scan_positions"], "num_scan_positions"
-                ),
-                "num_tile_positions": _positive_integer(
-                    ao_config["num_tile_positions"], "num_tile_positions"
-                ),
+                "num_scan_positions": ao_config["num_scan_positions"],
+                "num_tile_positions": ao_config["num_tile_positions"],
                 "output_path": output_dir_path,
                 "apply_ao_map": False,
                 "pos_idx": 0,
@@ -404,10 +261,6 @@ def create_ao_mirror_update_event(
     mirror_positions: Sequence[float] | None = None,
 ) -> MDAEvent | None:
     """Create an event to apply a known AO mirror state.
-
-    ``modal_coeffs`` is preserved for compatibility with the current engine.
-    ``positions`` is included when supplied so future engine logic can apply
-    actuator positions directly without changing the event schema again.
 
     Parameters
     ----------
@@ -558,7 +411,7 @@ def create_daq_event(
                 "channel_states": channel_states,
                 "channel_powers": channel_powers,
                 "interleaved": bool(interleaved) and not is_simultaneous(laser_mode),
-                "laser_mode": normalize_laser_mode(laser_mode),
+                "laser_mode": laser_mode,
                 "blanking": bool(laser_blanking),
                 "image_mirror_range_um": image_mirror_range_um,
                 "image_mirror_step_um": image_mirror_step_um,

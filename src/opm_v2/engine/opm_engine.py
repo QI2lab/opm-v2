@@ -1,26 +1,6 @@
-"""Implement the OPM pymmcore-plus MDA engine.
-
-This version keeps the original hardware behavior but shares custom-action
-constants with ``opm_custom_events`` so event factories and engine dispatch
-stay synchronized.
-
-Change Log:
-2025-02-07: New version that includes all possible modes
-2025/09/05: Synchronized opm_config options and A.O.
-"""
+"""Coordinate OPM hardware with the pymmcore-plus acquisition engine."""
 
 from __future__ import annotations
-
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
-    from pathlib import Path
-
-    from numpy.typing import NDArray
-    from pymmcore_plus import CMMCorePlus
-    from pymmcore_plus.metadata import FrameMetaV1, SummaryMetaV1
-
 
 import json
 import logging
@@ -30,6 +10,7 @@ from copy import deepcopy
 from math import ceil
 from threading import Event as ThreadEvent
 from time import monotonic, sleep
+from typing import TYPE_CHECKING
 
 import numpy as np
 from pymmcore_plus.core import DeviceProperty
@@ -72,6 +53,14 @@ from opm_v2.utils.sensorless_ao import (
     run_ao_grid_mapping,
     run_ao_optimization,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+    from numpy.typing import NDArray
+    from pymmcore_plus import CMMCorePlus
+    from pymmcore_plus.metadata import FrameMetaV1, SummaryMetaV1
 
 logging.getLogger("pymmcore-plus")
 
@@ -906,430 +895,347 @@ class OPMEngineV2(MDAEngine):
         self._stage_speeds_before_sequence = {}
 
     def setup_event(self, event: MDAEvent) -> None:
-        """Prepare state of system (hardware, etc.) for `event`.
-
-        This method is called before each event in the sequence. It is
-        responsible for preparing the state of the system for the event.
-        The engine should be in a state where it can call `exec_event`
-        without any additional preparation.
-
-        Parameters
-        ----------
-        event : MDAEvent
-            Event whose hardware state should be prepared.
-
-        Raises
-        ------
-        SkipEvent
-            When a cooperative STOP is honored before a custom software command.
-        RuntimeError
-            If a completed stage move remains outside the target tolerance.
-        ValueError
-            If an OPM stage-move action omits standard MDAEvent XYZ positions.
-        """
-        if isinstance(event.action, CustomAction):
-            action_name = event.action.name
-            if self._safe_stop_requested.is_set():
-                self._safe_stop_requested.clear()
-                info(
-                    "OPM STOPPING AT SAFE POINT",
-                    f"Skipping software command: {action_name}",
-                    "Starting normal hardware teardown",
-                )
-                self.mmcore.mda.cancel()
-                raise SkipEvent(
-                    num_frames=0,
-                    reason=f"OPM STOP before software command {action_name!r}",
-                )
-            data_dict = event.action.data
-            if action_name == ACTION_O2O3_AUTOFOCUS:
-                # Stop DAQ playback
-                if self.opmDAQ.running():
-                    self.opmDAQ.stop_waveform_playback()
-                self.opmDAQ.reset_ao_channels()
-                # Standard MDA fields own camera exposure, ROI, trigger
-                # properties, and the system wait for this custom action.
-                super().setup_event(event)
-
-            elif action_name == ACTION_STAGE_MOVE:
-                # The standard pymmcore-plus engine owns XYZ positioning and
-                # waitForSystem. OPM only prepares ASI scan state, speed, and
-                # the XY-specific timeout around that standard setup.
-                stage_data = data_dict["Stage"]
-                stage_move_speed = float(self._config["OPM"]["stage_move_speed"])
-                normal_stage_move_speed_x = float(
-                    stage_data.get("move_speed_x_mm_s", stage_move_speed)
-                )
-                normal_stage_move_speed_y = float(
-                    stage_data.get("move_speed_y_mm_s", stage_move_speed)
-                )
-                if event.x_pos is None or event.y_pos is None or event.z_pos is None:
-                    raise ValueError(
-                        "Stage-Move events require standard MDAEvent XYZ positions"
-                    )
-                target_x = float(event.x_pos)
-                target_y = float(event.y_pos)
-                target_z = float(event.z_pos)
-
-                # ScanState and physical-axis Busy are independent in the ASI
-                # adapter.  End the scan state machine, then wait for actual
-                # motion to stop before measuring distance or issuing a point move.
-                self._prepare_xy_for_point_move()
-                current_x, current_y = self.mmcore.getXYPosition()
-                current_z = float(self.mmcore.getZPosition())
-                debug(
-                    "XYZ STAGE MOVE",
-                    f"focus device: {self.mmcore.getFocusDevice()}",
-                    f"current: ({current_x:.4f}, {current_y:.4f}, {current_z:.4f}) um",
-                    f"target: ({target_x:.4f}, {target_y:.4f}, {target_z:.4f}) um",
-                )
-                normal_timeout_ms = self._xy_stage_timeout_ms()
-                normal_duration_s = self._xy_move_duration_s(
-                    current_x,
-                    current_y,
-                    target_x,
-                    target_y,
-                    normal_stage_move_speed_x,
-                    normal_stage_move_speed_y,
-                )
-                is_large_move = self._is_large_stage_move(
-                    normal_duration_s, normal_timeout_ms
-                )
-                speed_multiplier = (
-                    LARGE_STAGE_MOVE_SPEED_MULTIPLIER if is_large_move else 1.0
-                )
-                requested_speed_x = normal_stage_move_speed_x * speed_multiplier
-                requested_speed_y = normal_stage_move_speed_y * speed_multiplier
-
-                accepted_speeds = self._apply_stage_move_speeds(
-                    {
-                        "move_speed_x_mm_s": requested_speed_x,
-                        "move_speed_y_mm_s": requested_speed_y,
-                    }
-                )
-                stage_move_speed_x = accepted_speeds.get("x", requested_speed_x)
-                stage_move_speed_y = accepted_speeds.get("y", requested_speed_y)
-                move_timeout_ms, estimated_duration_s = self._stage_move_timeout_ms(
-                    current_x,
-                    current_y,
-                    target_x,
-                    target_y,
-                    stage_move_speed_x,
-                    stage_move_speed_y,
-                )
-                if move_timeout_ms != normal_timeout_ms:
-                    debug(
-                        "XY STAGE MOVE TIMEOUT",
-                        f"move: ({current_x:.2f}, {current_y:.2f}) -> "
-                        f"({target_x:.2f}, {target_y:.2f}) um",
-                        f"estimated duration: {estimated_duration_s:.2f} s",
-                        f"timeout: {normal_timeout_ms} -> {move_timeout_ms} ms",
-                    )
-                if is_large_move:
-                    info(
-                        "OPM LARGE STAGE MOVE",
-                        f"target: ({target_x:.2f}, {target_y:.2f}) um",
-                        "4x speed: "
-                        f"({stage_move_speed_x:g}, {stage_move_speed_y:g}) mm/s",
-                        f"estimated duration: {estimated_duration_s:.2f} s",
-                        f"timeout: {move_timeout_ms} ms",
-                    )
-
-                try:
-                    with self._temporary_xy_stage_timeout(move_timeout_ms):
-                        super().setup_event(event)
-                except Exception:
-                    self._halt_xy_stage(
-                        f"point move to ({target_x:.2f}, {target_y:.2f}) um"
-                    )
-                    raise
-                current_x, current_y = self.mmcore.getXYPosition()
-                if not (
-                    np.isclose(current_x, target_x, rtol=0.0, atol=1.0)
-                    and np.isclose(current_y, target_y, rtol=0.0, atol=1.0)
-                ):
-                    raise RuntimeError(
-                        "Stage stopped outside the target tolerance: "
-                        f"current=({current_x:.2f}, {current_y:.2f}) um, "
-                        f"target=({target_x:.2f}, {target_y:.2f}) um"
-                    )
-                self._stage_move_count = getattr(self, "_stage_move_count", 0) + 1
-
-            elif action_name == ACTION_ASI_SETUP_SCAN:
-                stage_scan_progress = data_dict.get("StageScan")
-                if self.simulate_hardware:
-                    previous_scan_state = self.simulated_asi_state.get("scan_state")
-                    self.simulated_asi_state = {
-                        "scan_axis_start_mm": float(
-                            data_dict["ASI"]["scan_axis_start_mm"]
-                        ),
-                        "scan_axis_end_mm": float(data_dict["ASI"]["scan_axis_end_mm"]),
-                        "scan_axis_speed_mm_s": float(
-                            data_dict["ASI"]["scan_axis_speed_mm_s"]
-                        ),
-                        "scan_state": "Idle",
-                    }
-                    if previous_scan_state != "Idle":
-                        self.simulated_asi_transitions.append("Idle")
-                    self._pending_stage_scan_progress = (
-                        dict(stage_scan_progress)
-                        if isinstance(stage_scan_progress, Mapping)
-                        else None
-                    )
-                    self.start_asi_scan_after_camera_sequence = True
-                    self._remember_tile_setup_event(event)
-                    return
-                # --------------------------------------------------------#
-                # Setup PLC controller for TTL output to stage sync signal
-                plcName = self._config["PLC"]["name"]  # 'PLogic:E:36'
-                propPosition = self._config["PLC"]["position"]  # 'PointerPosition'
-                propCellConfig = self._config["PLC"]["cellconfig"]  # 'EditCellConfig'
-                addrOutputBNC1 = int(
-                    self._config["PLC"]["pin"]
-                )  # 33 BNC1 on the PLC front panel
-                addrStageSync = int(
-                    self._config["PLC"]["signalid"]
-                )  # 46 TTL5 on Tiger backplane = stage sync signal
-                self.mmcore.setProperty(plcName, propPosition, addrOutputBNC1)
-                self.mmcore.setProperty(plcName, propCellConfig, addrStageSync)
-
-                # --------------------------------------------------------#
-                # Set stage speed, scan axis (x) and tile axis (y)
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(),
-                    "MotorSpeedX-S(mm/s)",
-                    np.round(data_dict["ASI"]["scan_axis_speed_mm_s"], 4),
-                )
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(),
-                    "MotorSpeedY-S(mm/s)",
-                    self._config["OPM"]["stage_move_speed"],
-                )
-
-                # --------------------------------------------------------#
-                # Set scan axis to true 1D scan with no backlash
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(), "ScanPattern", "Raster"
-                )
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(), "ScanSlowAxis", "Null (1D scan)"
-                )
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(), "ScanFastAxis", "1st axis"
-                )
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(), "ScanSettlingTime(ms)", 3000
-                )
-
-                # --------------------------------------------------------#
-                # Set scan axis start/end positions
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(),
-                    "ScanFastAxisStartPosition(mm)",
-                    np.round(data_dict["ASI"]["scan_axis_start_mm"], 6),
-                )
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(),
-                    "ScanFastAxisStopPosition(mm)",
-                    np.round(data_dict["ASI"]["scan_axis_end_mm"], 6),
-                )
-
-                # --------------------------------------------------------#
-                # Set the scan state
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(), "ScanState", "Idle"
-                )
-
-                if DEBUGGING:
-                    actual_speed_x = float(
-                        self.mmcore.getProperty(
-                            self.mmcore.getXYStageDevice(), "MotorSpeedX-S(mm/s)"
-                        )
-                    )
-                    scanaxis_start = self.mmcore.getProperty(
-                        self.mmcore.getXYStageDevice(), "ScanFastAxisStartPosition(mm)"
-                    )
-                    scanaxis_stop = self.mmcore.getProperty(
-                        self.mmcore.getXYStageDevice(), "ScanFastAxisStopPosition(mm)"
-                    )
-                    scan_settling_ms = self.mmcore.getProperty(
-                        self.mmcore.getXYStageDevice(), "ScanSettlingTime(ms)"
-                    )
-                    scanaxis_speed = np.round(
-                        data_dict["ASI"]["scan_axis_speed_mm_s"], 4
-                    )
-                    validate_speed = actual_speed_x == scanaxis_speed
-                    debug(
-                        "SCAN POSITIONS",
-                        f"start: {scanaxis_start}",
-                        f"end: {scanaxis_stop}",
-                        f"scan settling time: {scan_settling_ms}",
-                        f"actual speed: {actual_speed_x}",
-                        f"requested speed: {scanaxis_speed}",
-                        f"stage speeds match: {validate_speed}",
-                    )
-
-                # Match the working main-branch order: program DAQ, ROI, and
-                # exposure first, then arm the camera for the ASI start pulse.
-                self.configure_stage_camera_trigger()
-                self._pending_stage_scan_progress = (
-                    dict(stage_scan_progress)
-                    if isinstance(stage_scan_progress, Mapping)
-                    else None
-                )
-                self.start_asi_scan_after_camera_sequence = True
-
-            elif action_name == ACTION_AO_OPTIMIZE:
-                # --------------------------------------------------------#
-                # apply optimized mirror position
-                if data_dict["AO"]["apply_existing"]:
-                    pass
-
-                # --------------------------------------------------------#
-                # Set hardware state to run adaptive optics
-                else:
-                    # Clear DAQ tasks to re-program
-                    self.opmDAQ.clear_tasks()
-                    self.configure_camera(data_dict)
-                    # Set laser powers
-                    self.configure_lasers(data_dict, setting="AO")
-
-            elif action_name == ACTION_AO_GRID:
-                # --------------------------------------------------------#
-                # apply optimized position
-                if data_dict["AO"]["apply_ao_map"]:
-                    debug("AO GRID", "Applying existing mirror position.")
-                    pass
-
-                # --------------------------------------------------------#
-                # run adaptive optics over a grid of positions.
-                else:
-                    # Clear DAQ tasks to re-program
-                    self.opmDAQ.clear_tasks()
-                    self.configure_camera(data_dict)
-
-                    # Set laser powers
-                    self.configure_lasers(data_dict, setting="AO_grid")
-
-                    # Set ASI stage speed for moves
-                    stage_move_speed = self._config["OPM"]["stage_move_speed"]
-                    xy_stage = self.mmcore.getXYStageDevice()
-                    if self.mmcore.hasProperty(xy_stage, "MotorSpeedX-S(mm/s)"):
-                        self.mmcore.setProperty(
-                            xy_stage, "MotorSpeedX-S(mm/s)", stage_move_speed
-                        )
-                    if self.mmcore.hasProperty(xy_stage, "MotorSpeedY-S(mm/s)"):
-                        self.mmcore.setProperty(
-                            xy_stage, "MotorSpeedY-S(mm/s)", stage_move_speed
-                        )
-
-            elif action_name == ACTION_DAQ:
-                # --------------------------------------------------------#
-                # Update daq waveform values and setup daq for playback
-                self.opmDAQ.stop_waveform_playback()
-                self.opmDAQ.clear_tasks()
-
-                exposure_ms = np.round(
-                    float(self.configure_lasers(data_dict, setting="DAQ")), 2
-                )
-
-                if str(data_dict["DAQ"]["mode"]) == "stage":
-                    self.opmDAQ.set_acquisition_params(
-                        scan_type="stage",
-                        channel_states=data_dict["DAQ"]["channel_states"],
-                        laser_blanking=bool(data_dict["DAQ"]["blanking"]),
-                        exposure_ms=exposure_ms,
-                        simultaneous=is_simultaneous(
-                            data_dict["DAQ"].get("laser_mode")
-                        ),
-                    )
-                elif str(data_dict["DAQ"]["mode"]) == "projection":
-                    self.opmDAQ.set_acquisition_params(
-                        scan_type="projection",
-                        channel_states=data_dict["DAQ"]["channel_states"],
-                        image_mirror_range_um=float(
-                            data_dict["DAQ"]["image_mirror_range_um"]
-                        ),
-                        laser_blanking=bool(data_dict["DAQ"]["blanking"]),
-                        exposure_ms=exposure_ms,
-                        simultaneous=is_simultaneous(
-                            data_dict["DAQ"].get("laser_mode")
-                        ),
-                    )
-                    # # Setup camera in progressive scan mode
-                    # self.mmcore.setProperty(
-                    #     str(self._config["Camera"]["camera_id"]),
-                    #     "SENSOR MODE",
-                    #     "PROGRESSIVE",
-                    # )
-                elif str(data_dict["DAQ"]["mode"]) == "mirror":
-                    self.opmDAQ.set_acquisition_params(
-                        scan_type="mirror",
-                        channel_states=data_dict["DAQ"]["channel_states"],
-                        image_mirror_step_um=float(
-                            data_dict["DAQ"]["image_mirror_step_um"]
-                        ),
-                        image_mirror_range_um=float(
-                            data_dict["DAQ"]["image_mirror_range_um"]
-                        ),
-                        laser_blanking=bool(data_dict["DAQ"]["blanking"]),
-                        exposure_ms=exposure_ms,
-                        simultaneous=is_simultaneous(
-                            data_dict["DAQ"].get("laser_mode")
-                        ),
-                    )
-                elif str(data_dict["DAQ"]["mode"]) == "2d":
-                    self.opmDAQ.set_acquisition_params(
-                        scan_type="2d",
-                        channel_states=data_dict["DAQ"]["channel_states"],
-                        laser_blanking=bool(data_dict["DAQ"]["blanking"]),
-                        exposure_ms=exposure_ms,
-                        simultaneous=is_simultaneous(
-                            data_dict["DAQ"].get("laser_mode")
-                        ),
-                    )
-                self.opmDAQ.generate_waveforms()
-                self.opmDAQ.program_daq_waveforms()
-
-                # --------------------------------------------------------#
-                # Setup camera properties
-                self.configure_camera(data_dict, setting="DAQ")
-
-                self.mmcore.setProperty(
-                    str(self._config["Camera"]["camera_id"]), "Exposure", exposure_ms
-                )
-                self.mmcore.waitForDevice(str(self._config["Camera"]["camera_id"]))
-
-                # Wait for MM core
-                self.mmcore.waitForSystem()
-
-                debug(
-                    "CAMERA EXPOSURES",
-                    f"actual: {np.round(self.mmcore.getExposure(), 2)}",
-                    f"requested: {exposure_ms}",
-                )
-
-            elif action_name == ACTION_MIRROR_MOVE:
-                # --------------------------------------------------------#
-                # Update daq waveform values and setup daq for playback
-                self.opmDAQ.stop_waveform_playback()
-                self.opmDAQ.clear_tasks()
-
-                # Modify the image neutral position
-                self.opmDAQ.set_mirror_neutral_position(
-                    image_mirror_v=float(data_dict["DAQ"]["image_mirror_v"])
-                )
-
-                self.opmDAQ.set_acquisition_params(scan_type="2d")
-                debug(
-                    "IMAGE MIRROR MOVE",
-                    f"image mirror voltage: {data_dict['DAQ']['image_mirror_v']}",
-                )
-                self.opmDAQ.generate_waveforms()
-                self.opmDAQ.program_daq_waveforms()
-            self._remember_tile_setup_event(event)
-        else:
+        """Prepare an OPM action or delegate a camera event to the upstream engine."""
+        if not isinstance(event.action, CustomAction):
             super().setup_event(event)
+            return
+
+        action_name = event.action.name
+        if self._safe_stop_requested.is_set():
+            self._safe_stop_requested.clear()
+            info(
+                "OPM STOPPING AT SAFE POINT",
+                f"Skipping software command: {action_name}",
+                "Starting normal hardware teardown",
+            )
+            self.mmcore.mda.cancel()
+            raise SkipEvent(
+                num_frames=0,
+                reason=f"OPM STOP before software command {action_name!r}",
+            )
+        data_dict = event.action.data
+        if action_name == ACTION_O2O3_AUTOFOCUS:
+            # Stop DAQ playback
+            if self.opmDAQ.running():
+                self.opmDAQ.stop_waveform_playback()
+            self.opmDAQ.reset_ao_channels()
+            # Standard MDA fields own camera exposure, ROI, trigger
+            # properties, and the system wait for this custom action.
+            super().setup_event(event)
+
+        elif action_name == ACTION_STAGE_MOVE:
+            # The standard pymmcore-plus engine owns XYZ positioning and
+            # waitForSystem. OPM only prepares ASI scan state, speed, and
+            # the XY-specific timeout around that standard setup.
+            self._setup_stage_move(event, data_dict)
+
+        elif action_name == ACTION_ASI_SETUP_SCAN:
+            self._setup_stage_scan(data_dict)
+
+        elif action_name == ACTION_AO_OPTIMIZE:
+            # apply optimized mirror position
+            if not data_dict["AO"]["apply_existing"]:
+                # Clear DAQ tasks to re-program
+                self.opmDAQ.clear_tasks()
+                self.configure_camera(data_dict)
+                # Set laser powers
+                self.configure_lasers(data_dict, setting="AO")
+
+        elif action_name == ACTION_AO_GRID:
+            # apply optimized position
+            if data_dict["AO"]["apply_ao_map"]:
+                debug("AO GRID", "Applying existing mirror position.")
+
+            # run adaptive optics over a grid of positions.
+            else:
+                # Clear DAQ tasks to re-program
+                self.opmDAQ.clear_tasks()
+                self.configure_camera(data_dict)
+
+                # Set laser powers
+                self.configure_lasers(data_dict, setting="AO_grid")
+
+                # Set ASI stage speed for moves
+                stage_move_speed = self._config["OPM"]["stage_move_speed"]
+                xy_stage = self.mmcore.getXYStageDevice()
+                if self.mmcore.hasProperty(xy_stage, "MotorSpeedX-S(mm/s)"):
+                    self.mmcore.setProperty(
+                        xy_stage, "MotorSpeedX-S(mm/s)", stage_move_speed
+                    )
+                if self.mmcore.hasProperty(xy_stage, "MotorSpeedY-S(mm/s)"):
+                    self.mmcore.setProperty(
+                        xy_stage, "MotorSpeedY-S(mm/s)", stage_move_speed
+                    )
+
+        elif action_name == ACTION_DAQ:
+            # Update daq waveform values and setup daq for playback
+            self._setup_daq(data_dict)
+
+        elif action_name == ACTION_MIRROR_MOVE:
+            # Update daq waveform values and setup daq for playback
+            self.opmDAQ.stop_waveform_playback()
+            self.opmDAQ.clear_tasks()
+
+            # Modify the image neutral position
+            self.opmDAQ.set_mirror_neutral_position(
+                image_mirror_v=float(data_dict["DAQ"]["image_mirror_v"])
+            )
+
+            self.opmDAQ.set_acquisition_params(scan_type="2d")
+            debug(
+                "IMAGE MIRROR MOVE",
+                f"image mirror voltage: {data_dict['DAQ']['image_mirror_v']}",
+            )
+            self.opmDAQ.generate_waveforms()
+            self.opmDAQ.program_daq_waveforms()
+        self._remember_tile_setup_event(event)
+
+    def _setup_stage_move(self, event: MDAEvent, data_dict: dict) -> None:
+        """Move through the upstream engine with ASI speed, timeout, and readback handling."""
+        stage_data = data_dict["Stage"]
+        stage_move_speed = float(self._config["OPM"]["stage_move_speed"])
+        normal_stage_move_speed_x = float(
+            stage_data.get("move_speed_x_mm_s", stage_move_speed)
+        )
+        normal_stage_move_speed_y = float(
+            stage_data.get("move_speed_y_mm_s", stage_move_speed)
+        )
+        if event.x_pos is None or event.y_pos is None or event.z_pos is None:
+            raise ValueError(
+                "Stage-Move events require standard MDAEvent XYZ positions"
+            )
+        target_x = float(event.x_pos)
+        target_y = float(event.y_pos)
+        target_z = float(event.z_pos)
+
+        # ScanState and physical-axis Busy are independent in the ASI
+        # adapter.  End the scan state machine, then wait for actual
+        # motion to stop before measuring distance or issuing a point move.
+        self._prepare_xy_for_point_move()
+        current_x, current_y = self.mmcore.getXYPosition()
+        current_z = float(self.mmcore.getZPosition())
+        debug(
+            "XYZ STAGE MOVE",
+            f"focus device: {self.mmcore.getFocusDevice()}",
+            f"current: ({current_x:.4f}, {current_y:.4f}, {current_z:.4f}) um",
+            f"target: ({target_x:.4f}, {target_y:.4f}, {target_z:.4f}) um",
+        )
+        normal_timeout_ms = self._xy_stage_timeout_ms()
+        normal_duration_s = self._xy_move_duration_s(
+            current_x,
+            current_y,
+            target_x,
+            target_y,
+            normal_stage_move_speed_x,
+            normal_stage_move_speed_y,
+        )
+        is_large_move = self._is_large_stage_move(normal_duration_s, normal_timeout_ms)
+        speed_multiplier = LARGE_STAGE_MOVE_SPEED_MULTIPLIER if is_large_move else 1.0
+        requested_speed_x = normal_stage_move_speed_x * speed_multiplier
+        requested_speed_y = normal_stage_move_speed_y * speed_multiplier
+
+        accepted_speeds = self._apply_stage_move_speeds(
+            {
+                "move_speed_x_mm_s": requested_speed_x,
+                "move_speed_y_mm_s": requested_speed_y,
+            }
+        )
+        stage_move_speed_x = accepted_speeds.get("x", requested_speed_x)
+        stage_move_speed_y = accepted_speeds.get("y", requested_speed_y)
+        move_timeout_ms, estimated_duration_s = self._stage_move_timeout_ms(
+            current_x,
+            current_y,
+            target_x,
+            target_y,
+            stage_move_speed_x,
+            stage_move_speed_y,
+        )
+        if move_timeout_ms != normal_timeout_ms:
+            debug(
+                "XY STAGE MOVE TIMEOUT",
+                f"move: ({current_x:.2f}, {current_y:.2f}) -> "
+                f"({target_x:.2f}, {target_y:.2f}) um",
+                f"estimated duration: {estimated_duration_s:.2f} s",
+                f"timeout: {normal_timeout_ms} -> {move_timeout_ms} ms",
+            )
+        if is_large_move:
+            info(
+                "OPM LARGE STAGE MOVE",
+                f"target: ({target_x:.2f}, {target_y:.2f}) um",
+                f"4x speed: ({stage_move_speed_x:g}, {stage_move_speed_y:g}) mm/s",
+                f"estimated duration: {estimated_duration_s:.2f} s",
+                f"timeout: {move_timeout_ms} ms",
+            )
+
+        try:
+            with self._temporary_xy_stage_timeout(move_timeout_ms):
+                super().setup_event(event)
+        except Exception:
+            self._halt_xy_stage(f"point move to ({target_x:.2f}, {target_y:.2f}) um")
+            raise
+        current_x, current_y = self.mmcore.getXYPosition()
+        if not (
+            np.isclose(current_x, target_x, rtol=0.0, atol=1.0)
+            and np.isclose(current_y, target_y, rtol=0.0, atol=1.0)
+        ):
+            raise RuntimeError(
+                "Stage stopped outside the target tolerance: "
+                f"current=({current_x:.2f}, {current_y:.2f}) um, "
+                f"target=({target_x:.2f}, {target_y:.2f}) um"
+            )
+        self._stage_move_count = getattr(self, "_stage_move_count", 0) + 1
+
+    def _setup_stage_scan(self, data_dict: dict) -> None:
+        """Program ASI scan timing and arm the camera for its start pulse."""
+        stage_scan_progress = data_dict.get("StageScan")
+        if self.simulate_hardware:
+            previous_scan_state = self.simulated_asi_state.get("scan_state")
+            self.simulated_asi_state = {
+                "scan_axis_start_mm": float(data_dict["ASI"]["scan_axis_start_mm"]),
+                "scan_axis_end_mm": float(data_dict["ASI"]["scan_axis_end_mm"]),
+                "scan_axis_speed_mm_s": float(data_dict["ASI"]["scan_axis_speed_mm_s"]),
+                "scan_state": "Idle",
+            }
+            if previous_scan_state != "Idle":
+                self.simulated_asi_transitions.append("Idle")
+            self._pending_stage_scan_progress = (
+                dict(stage_scan_progress)
+                if isinstance(stage_scan_progress, Mapping)
+                else None
+            )
+            self.start_asi_scan_after_camera_sequence = True
+            return
+        # Setup PLC controller for TTL output to stage sync signal
+        plcName = self._config["PLC"]["name"]  # 'PLogic:E:36'
+        propPosition = self._config["PLC"]["position"]  # 'PointerPosition'
+        propCellConfig = self._config["PLC"]["cellconfig"]  # 'EditCellConfig'
+        addrOutputBNC1 = int(
+            self._config["PLC"]["pin"]
+        )  # 33 BNC1 on the PLC front panel
+        addrStageSync = int(
+            self._config["PLC"]["signalid"]
+        )  # 46 TTL5 on Tiger backplane = stage sync signal
+        self.mmcore.setProperty(plcName, propPosition, addrOutputBNC1)
+        self.mmcore.setProperty(plcName, propCellConfig, addrStageSync)
+
+        # Set stage speed, scan axis (x) and tile axis (y)
+        self.mmcore.setProperty(
+            self.mmcore.getXYStageDevice(),
+            "MotorSpeedX-S(mm/s)",
+            np.round(data_dict["ASI"]["scan_axis_speed_mm_s"], 4),
+        )
+        self.mmcore.setProperty(
+            self.mmcore.getXYStageDevice(),
+            "MotorSpeedY-S(mm/s)",
+            self._config["OPM"]["stage_move_speed"],
+        )
+
+        # Set scan axis to true 1D scan with no backlash
+        self.mmcore.setProperty(self.mmcore.getXYStageDevice(), "ScanPattern", "Raster")
+        self.mmcore.setProperty(
+            self.mmcore.getXYStageDevice(), "ScanSlowAxis", "Null (1D scan)"
+        )
+        self.mmcore.setProperty(
+            self.mmcore.getXYStageDevice(), "ScanFastAxis", "1st axis"
+        )
+        self.mmcore.setProperty(
+            self.mmcore.getXYStageDevice(), "ScanSettlingTime(ms)", 3000
+        )
+
+        # Set scan axis start/end positions
+        self.mmcore.setProperty(
+            self.mmcore.getXYStageDevice(),
+            "ScanFastAxisStartPosition(mm)",
+            np.round(data_dict["ASI"]["scan_axis_start_mm"], 6),
+        )
+        self.mmcore.setProperty(
+            self.mmcore.getXYStageDevice(),
+            "ScanFastAxisStopPosition(mm)",
+            np.round(data_dict["ASI"]["scan_axis_end_mm"], 6),
+        )
+
+        # Set the scan state
+        self.mmcore.setProperty(self.mmcore.getXYStageDevice(), "ScanState", "Idle")
+
+        if DEBUGGING:
+            actual_speed_x = float(
+                self.mmcore.getProperty(
+                    self.mmcore.getXYStageDevice(), "MotorSpeedX-S(mm/s)"
+                )
+            )
+            scanaxis_start = self.mmcore.getProperty(
+                self.mmcore.getXYStageDevice(), "ScanFastAxisStartPosition(mm)"
+            )
+            scanaxis_stop = self.mmcore.getProperty(
+                self.mmcore.getXYStageDevice(), "ScanFastAxisStopPosition(mm)"
+            )
+            scan_settling_ms = self.mmcore.getProperty(
+                self.mmcore.getXYStageDevice(), "ScanSettlingTime(ms)"
+            )
+            scanaxis_speed = np.round(data_dict["ASI"]["scan_axis_speed_mm_s"], 4)
+            validate_speed = actual_speed_x == scanaxis_speed
+            debug(
+                "SCAN POSITIONS",
+                f"start: {scanaxis_start}",
+                f"end: {scanaxis_stop}",
+                f"scan settling time: {scan_settling_ms}",
+                f"actual speed: {actual_speed_x}",
+                f"requested speed: {scanaxis_speed}",
+                f"stage speeds match: {validate_speed}",
+            )
+
+        # Match the working main-branch order: program DAQ, ROI, and
+        # exposure first, then arm the camera for the ASI start pulse.
+        self.configure_stage_camera_trigger()
+        self._pending_stage_scan_progress = (
+            dict(stage_scan_progress)
+            if isinstance(stage_scan_progress, Mapping)
+            else None
+        )
+        self.start_asi_scan_after_camera_sequence = True
+
+    def _setup_daq(self, data_dict: dict) -> None:
+        """Program DAQ waveforms before configuring camera exposure and ROI."""
+        self.opmDAQ.stop_waveform_playback()
+        self.opmDAQ.clear_tasks()
+
+        exposure_ms = np.round(
+            float(self.configure_lasers(data_dict, setting="DAQ")), 2
+        )
+
+        daq = data_dict["DAQ"]
+        mirror_params = {}
+        if daq["mode"] in {"projection", "mirror"}:
+            mirror_params["image_mirror_range_um"] = float(daq["image_mirror_range_um"])
+        if daq["mode"] == "mirror":
+            mirror_params["image_mirror_step_um"] = float(daq["image_mirror_step_um"])
+        self.opmDAQ.set_acquisition_params(
+            scan_type=daq["mode"],
+            channel_states=daq["channel_states"],
+            laser_blanking=bool(daq["blanking"]),
+            exposure_ms=exposure_ms,
+            simultaneous=is_simultaneous(daq.get("laser_mode")),
+            **mirror_params,
+        )
+        self.opmDAQ.generate_waveforms()
+        self.opmDAQ.program_daq_waveforms()
+
+        # Setup camera properties
+        self.configure_camera(data_dict, setting="DAQ")
+
+        self.mmcore.setProperty(
+            str(self._config["Camera"]["camera_id"]), "Exposure", exposure_ms
+        )
+        self.mmcore.waitForDevice(str(self._config["Camera"]["camera_id"]))
+
+        # Wait for MM core
+        self.mmcore.waitForSystem()
+
+        debug(
+            "CAMERA EXPOSURES",
+            f"actual: {np.round(self.mmcore.getExposure(), 2)}",
+            f"requested: {exposure_ms}",
+        )
 
     def _remember_tile_setup_event(self, event: MDAEvent) -> None:
         """Retain the successful software setup needed to restart one tile."""
@@ -1470,13 +1376,13 @@ class OPMEngineV2(MDAEngine):
                         coef_delta_scale=float(data_dict["AO"]["modal_alpha"]),
                         metric_precision=int(data_dict["AO"]["metric_precision"]),
                         modes_to_optimize=data_dict["AO"]["modes_to_optimize"],
-                        starting_mirror_state=str(data_dict["AO"]["mirror_state"]),
+                        starting_mirror_state=data_dict["AO"]["starting_correction"],
                         mode_acceptance=data_dict["AO"]["metric_acceptance"],
                         num_averaged_frames=int(data_dict["AO"]["num_averaged_frames"]),
-                        o3_stack_settings=data_dict["AO"].get("o3_stack_settings"),
-                        alignment_refocus_every_n_modes=data_dict["AO"].get(
-                            "alignment_refocus_every_n_modes", 0
-                        ),
+                        alignment_stage_name=data_dict["AO"]["alignment_stage_name"],
+                        alignment_refocus_every_n_modes=data_dict["AO"][
+                            "alignment_refocus_every_n_modes"
+                        ],
                         pos_idx=pos_idx,
                         save_dir_path=data_dict["AO"]["output_path"],
                         verbose=DEBUGGING,
@@ -1611,58 +1517,6 @@ class OPMEngineV2(MDAEngine):
                 return self._exec_tile_with_retry(event)
             return self._exec_complete_hardware_sequence(event)
         return super().exec_event(event) or ()
-
-    def _exec_single_camera_sequence(
-        self, event: SequencedEvent, t0_ms: float
-    ) -> Iterator[tuple[NDArray, MDAEvent, FrameMetaV1] | None]:
-        """Drain the final camera frame even when acquisition stops during a poll.
-
-        Read running state before buffer occupancy. The camera publishes its
-        last frame before reporting stopped; reversing these reads can mistake
-        that final buffered frame for a missing image.
-        """
-        core = self.mmcore
-        count = 0
-        pause_warned = False
-        timeout = self._initial_timeout(event)
-        frame_timeout = self._frame_timeout(event)
-        deadline = monotonic() + timeout
-        while monotonic() < deadline:
-            running = core.isSequenceRunning()
-            remaining = core.getRemainingImageCount()
-            if remaining:
-                timeout = frame_timeout
-                deadline = monotonic() + timeout
-                image, metadata = core.popNextImageAndMD()
-                signal = yield self._create_seqimg_payload_from_popped(
-                    image,
-                    metadata,
-                    event=event.events[count],
-                    channel=0,
-                    event_t0=t0_ms,
-                    remaining=remaining - 1,
-                )
-                count += 1
-                if signal == "cancel":
-                    core.stopSequenceAcquisition()
-                    return
-                if signal == "pause" and not pause_warned:
-                    pause_warned = True
-                    logging.getLogger("pymmcore-plus").warning(
-                        "MDA: Pause has been requested, but sequenced acquisition "
-                        "cannot yet be paused, only canceled."
-                    )
-            elif running:
-                sleep(0.001)
-            else:
-                break
-        else:
-            self._handle_timeout(timeout)
-
-        if core.isBufferOverflowed():
-            raise MemoryError("Camera circular buffer overflowed during OPM sequence")
-        for _ in range(len(event.events) - count):
-            yield None
 
     def _exec_complete_hardware_sequence(
         self,

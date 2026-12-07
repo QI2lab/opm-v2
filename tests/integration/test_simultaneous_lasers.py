@@ -31,7 +31,6 @@ from opm_v2.handlers.live_acquisition import acquisition_sidecar_paths
 @pytest.mark.parametrize(
     "laser_mode,pair,name",
     [
-        ("simultaneous", (1, 3), "488 + 637"),
         ("simultaneous 488/637", (1, 3), "488 + 637"),
         ("simultaneous 561/637", (2, 3), "561 + 637"),
         ("simultaneous 488/561", (1, 2), "488 + 561"),
@@ -51,9 +50,6 @@ def test_simultaneous_planning_and_engine_powers(
 ):
     """Store one combined channel while driving both lasers at independent powers."""
     first, second = pair
-    canonical_mode = (
-        "simultaneous 488/637" if laser_mode == "simultaneous" else laser_mode
-    )
     config = opm_config_factory(
         mode=mode,
         active_channels=(0, first, second, 4),
@@ -84,7 +80,7 @@ def test_simultaneous_planning_and_engine_powers(
         assert event.metadata["DAQ"]["current_channel"] == name
         assert event.metadata["DAQ"]["channel_states"] == plan["states"]
         assert event.metadata["DAQ"]["laser_powers"] == plan["powers"]
-        assert event.metadata["DAQ"]["laser_mode"] == canonical_mode
+        assert event.metadata["DAQ"]["laser_mode"] == laser_mode
 
     engine = OPMEngineV2(
         demo_core,
@@ -122,7 +118,7 @@ def test_simultaneous_planning_and_engine_powers(
 @pytest.mark.parametrize(
     "laser_mode,pair",
     [
-        ("simultaneous", (1, 3)),
+        ("simultaneous 488/637", (1, 3)),
         ("simultaneous 561/637", (2, 3)),
         ("simultaneous 488/561", (1, 2)),
     ],

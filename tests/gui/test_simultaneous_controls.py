@@ -80,19 +80,3 @@ def test_combined_channel_preset_is_valid_and_does_not_set_powers(demo_core, nam
         demo_core.defineConfig(group, preset, device, prop, value)
     demo_core.setConfig("Channel", name)
     assert demo_core.getProperty("Laser", "Label") == name
-
-
-def test_legacy_simultaneous_setting_migrates(
-    qtbot, workspace_tmp_path, opm_config_factory
-):
-    """Preserve the original pair when opening a legacy GUI configuration."""
-    config = opm_config_factory(mode="mirror")
-    config["acq_config"]["DAQ"]["laser_mode"] = "simultaneous"
-    path = opm_config_factory.write(config, workspace_tmp_path / "legacy.json")
-    widget = OPMSettingsV2(path)
-    qtbot.addWidget(widget)
-    assert widget.cmbx_laser_mode.currentText() == "simultaneous 488/637"
-    assert (
-        json.loads(path.read_text())["acq_config"]["DAQ"]["laser_mode"]
-        == "simultaneous 488/637"
-    )

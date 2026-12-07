@@ -32,9 +32,8 @@ def test_alignment_refocus_gui_roundtrip_and_gating(
     qtbot.addWidget(reopened)
     assert reopened.spbx_alignment_refocus.value() == 4
     for key, value in [
-        ("ao_mode", "at xyz positions"),
+        ("ao_mode", "at xyz position"),
         ("daq_mode", "projection"),
-        ("metric", "gauss_3d_o3"),
     ]:
         modified = json.loads(json.dumps(saved))
         modified["acq_config"]["AO"][key] = value

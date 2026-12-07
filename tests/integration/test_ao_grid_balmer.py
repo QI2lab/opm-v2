@@ -86,7 +86,7 @@ def test_balmer_full_grid_mapping_at_four_depths_without_controller(
         "metric": "DCT",
         "metric_acceptance": "zero",
         "metric_precision": 6,
-        "mirror_state": "system flat",
+        "starting_correction": "system flat",
         "modal_alpha": 0.5,
         "modal_delta": 0.1,
         "modes_to_optimize": "all",

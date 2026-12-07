@@ -28,7 +28,7 @@ from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
         ("stage", setup_stagescan, "pzc"),
     ],
 )
-@pytest.mark.parametrize("ao_mode", ["none", "at xyz positions"])
+@pytest.mark.parametrize("ao_mode", ["none", "at xyz position"])
 def test_opm_modes_repeat_coverslip_corrected_xy_at_sample_depths(
     demo_core,
     workspace_tmp_path,
@@ -90,7 +90,7 @@ def test_opm_modes_repeat_coverslip_corrected_xy_at_sample_depths(
     position_count = handler.index_sizes["p"]
     assert position_count % 2 == 0
     base_count = position_count // 2
-    if ao_mode == "at xyz positions":
+    if ao_mode == "at xyz position":
         ao_payloads = [
             event.action.data["AO"]
             for event in events

@@ -28,6 +28,44 @@ from opm_v2.engine.opm_engine import OPMEngineV2
 from opm_v2.utils.laser_modes import is_simultaneous
 
 
+def _select_combo(qtbot, combo, index):
+    """Select an option through the widget's keyboard event handler."""
+    combo.setFocus()
+    qtbot.keyClick(combo, Qt.Key.Key_Home)
+    for _ in range(index):
+        qtbot.keyClick(combo, Qt.Key.Key_Down)
+
+
+def _edit_number(qtbot, control, value):
+    """Commit typed input through the native spin box editor."""
+    control.setFocus()
+    control.lineEdit().selectAll()
+    qtbot.keyClicks(control.lineEdit(), str(value))
+    qtbot.keyClick(control.lineEdit(), Qt.Key.Key_Return)
+
+
+def test_initial_channel_power_sliders_match_saved_endpoints(
+    qtbot, workspace_tmp_path, opm_config_factory
+):
+    """Opening settings preserves the full slider range and saved laser powers."""
+    config = opm_config_factory(
+        mode="projection",
+        active_channels=(0, 1),
+        channel_powers=(0, 100),
+    )
+    path = opm_config_factory.write(config, workspace_tmp_path / "powers.json")
+    settings = OPMSettingsV2(path)
+    qtbot.addWidget(settings)
+
+    for channel, value in (("405", 0), ("488", 100)):
+        assert getattr(settings, f"sldr_{channel}_power").value() == value
+        assert getattr(settings, f"spbx_{channel}_power").value() == value
+    assert (
+        json.loads(path.read_text())["acq_config"]["DAQ"]["channel_powers"]
+        == (config["acq_config"]["DAQ"]["channel_powers"])
+    )
+
+
 @pytest.mark.parametrize("write_succeeds", [True, False])
 def test_projection_dispatch_commits_displayed_range(
     workspace_tmp_path,
@@ -303,9 +341,8 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
                 "o2o3_mode": "per timepoint",
                 "AO": {
                     "active_channel_id": "561nm",
-                    "channel_id": "561nm",
                     "ao_mode": "once at start",
-                    "mirror_state": "zeros",
+                    "starting_correction": "zeros",
                     "metric": "brightness",
                     "metric_acceptance": "accept all",
                     "modes_to_optimize": "high order first",
@@ -329,7 +366,7 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
     assert settings.cmbx_o2o3_mode.currentText() == "per timepoint"
     assert settings.cmbx_ao_active_channel.currentText() == "561nm"
     assert settings.cmbx_ao_mode.currentText() == "once at start"
-    assert settings.cmbx_ao_mirror.currentText() == "zeros"
+    assert settings.cmbx_ao_starting_correction.currentText() == "zeros"
     assert settings.cmbx_ao_metric.currentText() == "brightness"
     assert settings.cmbx_ao_accept.currentText() == "accept all"
     assert settings.cmbx_ao_modes.currentText() == "high order first"
@@ -423,6 +460,7 @@ def test_every_custom_combo_box_option_persists(
     )
     settings = OPMSettingsV2(config_path)
     qtbot.addWidget(settings)
+    settings.show()
 
     combo_specs = [
         (settings.cmbx_opm_mode, ("acq_config", "opm_mode"), str),
@@ -430,7 +468,6 @@ def test_every_custom_combo_box_option_persists(
         (settings.cmbx_o2o3_mode, ("acq_config", "o2o3_mode"), str),
         (settings.cmbx_fluidics_mode, ("acq_config", "fluidics"), str),
         (settings.cmbx_ao_mode, ("acq_config", "AO", "ao_mode"), str),
-        (settings.cmbx_ao_mirror, ("acq_config", "AO", "mirror_state"), str),
         (
             settings.cmbx_ao_starting_correction,
             ("acq_config", "AO", "starting_correction"),
@@ -476,7 +513,6 @@ def test_every_custom_combo_box_option_persists(
         "cmbx_laser_mode",
         "cmbx_ao_active_channel",
         "cmbx_ao_mode",
-        "cmbx_ao_mirror",
         "cmbx_ao_starting_correction",
         "cmbx_ao_sequential_correction",
         "cmbx_ao_metric",
@@ -487,14 +523,14 @@ def test_every_custom_combo_box_option_persists(
     }
     for combo, config_keys, transform in combo_specs:
         for index, option in enumerate(_combo_items(combo)):
-            combo.setCurrentIndex(index)
+            _select_combo(qtbot, combo, index)
             assert _nested_value(_read_config(config_path), config_keys) == transform(
                 option
             )
 
     settings.cmbx_fluidics_mode.setCurrentText("none")
     for index, option in enumerate(_combo_items(settings.cmbx_laser_blanking)):
-        settings.cmbx_laser_blanking.setCurrentIndex(index)
+        _select_combo(qtbot, settings.cmbx_laser_blanking, index)
         persisted = _read_config(config_path)
         assert persisted["acq_config"]["DAQ"]["laser_blanking"] is (option == "on")
 
@@ -509,6 +545,9 @@ def test_every_custom_numeric_channel_and_boolean_control_persists(
     )
     settings = OPMSettingsV2(config_path)
     qtbot.addWidget(settings)
+    settings.show()
+    settings.cmbx_ao_mode.setCurrentText("optimize now")
+    settings.cmbx_ao_daq_mode.setCurrentText("2d")
 
     numeric_specs = {
         "spbx_active_channel_power": ("acq_config", "AO", "active_channel_power"),
@@ -580,7 +619,7 @@ def test_every_custom_numeric_channel_and_boolean_control_persists(
     for widget_name, config_keys in numeric_specs.items():
         control = getattr(settings, widget_name)
         for value in (control.minimum(), control.maximum()):
-            control.setValue(value)
+            _edit_number(qtbot, control, value)
             scale = control.property("config_scale") or 1.0
             persisted_value = _nested_value(_read_config(config_path), config_keys)
             assert persisted_value == control.value() * scale
@@ -600,8 +639,11 @@ def test_every_custom_numeric_channel_and_boolean_control_persists(
     for channel_index, (slider, power, exposure, checkbox) in enumerate(
         _channel_widgets(settings)
     ):
-        for value in (slider.minimum(), slider.maximum()):
-            slider.setValue(value)
+        for key, value in (
+            (Qt.Key.Key_Home, slider.minimum()),
+            (Qt.Key.Key_End, slider.maximum()),
+        ):
+            qtbot.keyClick(slider, key)
             persisted = _read_config(config_path)["acq_config"]["DAQ"]
             assert power.value() == value
             assert persisted["channel_powers"][channel_index] == value
@@ -610,16 +652,18 @@ def test_every_custom_numeric_channel_and_boolean_control_persists(
             (exposure, "channel_exposures_ms"),
         ):
             for value in (control.minimum(), control.maximum()):
-                control.setValue(value)
+                _edit_number(qtbot, control, value)
                 persisted = _read_config(config_path)["acq_config"]["DAQ"]
                 assert persisted[config_key][channel_index] == control.value()
-        power.setValue(37.25)
+        _edit_number(qtbot, power, 37.25)
         persisted = _read_config(config_path)["acq_config"]["DAQ"]
         assert slider.value() == 37
         assert power.value() == 37.25
         assert persisted["channel_powers"][channel_index] == 37.25
         for checked in (False, True):
-            checkbox.setChecked(checked)
+            qtbot.mouseClick(checkbox, Qt.MouseButton.LeftButton)
+            if checkbox.isChecked() != checked:
+                qtbot.mouseClick(checkbox, Qt.MouseButton.LeftButton)
             persisted = _read_config(config_path)["acq_config"]["DAQ"]
             assert persisted["channel_states"][channel_index] is checked
 
@@ -966,4 +1010,6 @@ def run_custom_gui_selection_reaches_engine_and_tensorstore(
             assert ACTION_AO_OPTIMIZE in actions
     finally:
         demo_core.mda.events.eventStarted.disconnect(started_events.append)
+        window.opm_controller.request_shutdown()
+        qtbot.waitUntil(lambda: window.opm_controller._shutdown_complete, timeout=30000)
         window.close()

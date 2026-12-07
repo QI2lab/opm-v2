@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 import traceback
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING
@@ -23,8 +23,6 @@ from scipy.optimize import curve_fit
 
 from opm_v2.engine.debug_printing import info, warning
 from opm_v2.utils.ao_cancel import AOCancelled, check_ao_stop
-from opm_v2.utils.ao_o3_stack import METRIC_NAME as O3_STACK_METRIC
-from opm_v2.utils.ao_o3_stack import O3StackMetric, O3StackSettings
 from opm_v2.utils.metadata_serialization import json_metadata
 from opm_v2.utils.position_tools import (
     ao_grid_cells,
@@ -415,7 +413,6 @@ def acquire_metric_image(
     opm_nidaq: OPMNIDAQ | None = None,
     *,
     gaussian_prior: GaussianSpotPrior | None = None,
-    o3_sampler: O3StackMetric | None = None,
     stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[NDArray, float]:
     """Acquire images and calculate a consistent adaptive-optics metric.
@@ -434,8 +431,6 @@ def acquire_metric_image(
     gaussian_prior : GaussianSpotPrior or None
         For Gaussian AO, initialize the center from the starting (averaged)
         image once, then reuse it for every frame, probe, and candidate.
-    o3_sampler : O3StackMetric or None
-        Fixed through-focus scan and 3D metric state for this AO run.
     stop_requested : callable or None
         Thread-safe cancellation predicate checked between camera frames.
 
@@ -450,14 +445,6 @@ def acquire_metric_image(
         return _snap_ao_image(mmc, opm_nidaq)
 
     check_ao_stop(stop_requested)
-    if o3_sampler is not None:
-        stack, metric = o3_sampler.acquire(
-            mmc, snap, num_averaged_frames, stop_requested=stop_requested
-        )
-        check_ao_stop(stop_requested)
-        if not np.isfinite(metric):
-            warning("AO O3 STACK INVALID", o3_sampler.diagnostics[-1]["reason"])
-        return stack, metric
     if num_averaged_frames > 1:
         images = [snap() for _ in range(num_averaged_frames)]
         image_stack = np.stack(images, axis=0).astype(np.float32)
@@ -479,28 +466,6 @@ def acquire_metric_image(
 
     check_ao_stop(stop_requested)
     return image, metric
-
-
-def metric_from_fit(a: float, b: float, c: float, delta: float) -> float:
-    """Return the optimal metric based on the delta and quadratic fit.
-
-    Parameters
-    ----------
-    a : float
-        x2 term of quadratic
-    b : float
-        x term of quadratic
-    c : float
-        constant term of quadratic
-    delta : float
-        Optimal delta to evaluate quadratic at
-
-    Returns
-    -------
-    float
-        metric at the given delta and fit parameters
-    """
-    return a * delta**2 + b * delta + c
 
 
 def round_to_sigfigs(x: float, signif_figs: int = DEFAULT_SIGN_FIGS) -> float:
@@ -580,9 +545,6 @@ def _measure_restored_correction(
         "requested_voltage": mirror.last_requested_voltage.copy(),
         "reported_voltage_before": mirror.current_voltage.copy(),
     }
-    sampler = metric_options.get("o3_sampler")
-    if sampler is not None:
-        sampler.context = {**record, "kind": "restoration_verification"}
     image, metric = acquire_metric_image(
         mmc, metric_to_use, num_averaged_frames, opm_nidaq=daq, **metric_options
     )
@@ -612,6 +574,187 @@ def _measure_restored_correction(
     )
 
 
+def _apply_ao_trial(
+    mirror: AOMirror, coefficients: NDArray, retained: NDArray, daq: OPMNIDAQ
+) -> bool:
+    """Apply a trial, restoring the accepted correction on a command error."""
+    try:
+        return mirror.set_modal_coefficients(coefficients)
+    except Exception:
+        _restore_ao_correction(mirror, retained, daq)
+        raise
+
+
+def _measure_ao_trial(
+    mirror: AOMirror,
+    mmc: CMMCorePlus,
+    daq: OPMNIDAQ,
+    coefficients: NDArray,
+    retained: NDArray,
+    metric_to_use: str,
+    num_averaged_frames: int,
+    metric_options: dict[str, Any],
+    *,
+    error_message: str,
+    settle_s: float = 0.0,
+) -> tuple[NDArray, float] | None:
+    """Score an applied probe or candidate with the same recovery path."""
+    if not _apply_ao_trial(mirror, coefficients, retained, daq):
+        return None
+    if settle_s:
+        time.sleep(settle_s)
+    if not daq.running():
+        _restore_ao_correction(mirror, retained, daq)
+        raise ConnectionError("DAQ is not running, check for errors")
+    try:
+        return acquire_metric_image(
+            mmc,
+            metric_to_use,
+            num_averaged_frames,
+            opm_nidaq=daq,
+            **metric_options,
+        )
+    except AOCancelled:
+        _restore_ao_correction(mirror, retained, daq)
+        daq.stop_waveform_playback()
+        raise
+    except Exception as exc:
+        _restore_ao_correction(mirror, retained, daq)
+        raise RuntimeError(error_message) from exc
+
+
+def _measure_ao_baseline(
+    mmc: CMMCorePlus,
+    daq: OPMNIDAQ,
+    metric_to_use: str,
+    num_averaged_frames: int,
+    metric_options: dict[str, Any],
+    precision: int,
+) -> tuple[NDArray, float]:
+    """Measure and validate an initial or later iteration's retained correction."""
+    if not daq.running():
+        raise ConnectionError("DAQ is not running at iteration start")
+    image, metric = acquire_metric_image(
+        mmc,
+        metric_to_use,
+        num_averaged_frames,
+        opm_nidaq=daq,
+        **metric_options,
+    )
+    if not np.isfinite(metric):
+        raise ValueError("Starting AO metric must be finite")
+    return image.copy(), round_to_sigfigs(metric, precision)
+
+
+def _fitted_ao_delta(deltas: NDArray, metrics: Sequence[float], verbose: bool) -> float:
+    """Select a bounded quadratic peak or the best monotonic/convex probe."""
+    changes = np.diff(metrics)
+    if np.all(changes > 0) or np.all(changes < 0):
+        if verbose:
+            print("Metrics increasing/decreasing; using maximum")
+        return float(deltas[np.argmax(metrics)])
+    a, b, c = quadratic_fit(deltas, metrics)
+    if not np.all(np.isfinite([a, b, c])):
+        raise ValueError("AO fit coefficients must be finite")
+    if a >= 0:
+        delta = deltas[np.argmax(metrics)]
+        if verbose:
+            print("Metrics have positive curvature; using maximum")
+    else:
+        delta = -b / (2 * a)
+    if not np.isfinite(delta):
+        raise ValueError("AO fitted delta must be finite")
+    return float(np.clip(delta, deltas.min(), deltas.max()))
+
+
+def _refocus_ao_alignment(
+    mirror: AOMirror,
+    mmc: CMMCorePlus,
+    daq: OPMNIDAQ,
+    coefficients: NDArray,
+    completed_modes: int,
+    *,
+    stage_name: str,
+    records: list[dict],
+    save_dir_path: Path | None,
+    verbose: bool,
+    stop_requested: Callable[[], bool] | None,
+) -> None:
+    """Refocus with the retained correction and persist the completed scan."""
+    from opm_v2.utils.autofocus_remote_unit import manage_O3_focus
+
+    _restore_ao_correction(mirror, coefficients, daq)
+    stage = mmc.getDeviceObject(stage_name)
+    stage.wait()
+    start_um = float(stage.getPosition())
+    best_um = manage_O3_focus(
+        stage_name,
+        verbose=verbose,
+        mmc=mmc,
+        control_shutter=False,
+        stop_requested=stop_requested,
+    )
+    record = {
+        "after_modes": completed_modes,
+        "start_um": start_um,
+        "best_um": float(best_um),
+        "timestamp_unix_s": time.time(),
+        "modal_coefficients": coefficients.tolist(),
+    }
+    records.append(record)
+    if save_dir_path is not None:
+        save_dir_path.mkdir(parents=True, exist_ok=True)
+        journal = zarr.open_group(
+            str(save_dir_path / "ao_alignment_focus.zarr"), mode="a"
+        )
+        journal.create_group(f"after_{completed_modes:06d}").attrs.update(
+            json_metadata(record)
+        )
+    print(
+        f"AO alignment refocus after {completed_modes} modes: {start_um:.3f} -> {best_um:.3f} um"
+    )
+
+
+def _save_and_plot_ao_run(
+    mirror: AOMirror,
+    save_dir_path: Path,
+    starting_coef_delta: float,
+    metadata: dict,
+    arrays: dict[str, Any],
+) -> None:
+    """Save the completed mirror state and results before generating plots."""
+    save_dir_path.mkdir(exist_ok=True)
+    mirror.save_current_state("optimized")
+    mirror.save_positions_array("optimized")
+    step = "Saving AO results"
+    try:
+        save_optimization_results(
+            **{name: np.asarray(values) for name, values in arrays.items()},
+            metadata=metadata,
+            save_dir_path=save_dir_path,
+        )
+        step = "Loading saved AO results"
+        results = load_optimization_results(save_dir_path / "ao_results.zarr")
+        step = "Plotting AO Zernike coefficients (results already saved)"
+        plot_zernike_coeffs(
+            ao_results=results,
+            zernike_mode_names=mode_names,
+            save_dir_path=save_dir_path,
+            show_fig=False,
+            x_range=starting_coef_delta,
+        )
+        step = "Plotting AO metric progress (results already saved)"
+        plot_metric_progress(
+            ao_results=results,
+            zernike_mode_names=mode_names,
+            save_dir_path=save_dir_path,
+            show_fig=False,
+        )
+    except Exception as exc:
+        print(f"{step} failed: {exc}")
+        traceback.print_exc()
+
+
 def run_ao_optimization(
     exposure_ms: float,
     channel_states: tuple[bool],
@@ -635,7 +778,7 @@ def run_ao_optimization(
     save_prefix: str | None = None,
     verbose: bool = True,
     initialization_metadata: dict | None = None,
-    o3_stack_settings: dict | None = None,
+    alignment_stage_name: str = "MCL NanoDrive Z Stage",
     alignment_refocus_every_n_modes: int = 0,
     stop_requested: Callable[[], bool] | None = None,
 ) -> bool:
@@ -676,8 +819,8 @@ def run_ao_optimization(
         Description recorded for an explicit coefficient initializer.
     initialization_metadata : dict or None
         Acquisition policies and logical time, layer, and position identifiers.
-    o3_stack_settings : dict or None
-        O3 scan range, step, angle, remote pixel scale, and stage device.
+    alignment_stage_name : str
+        O3 stage used for periodic alignment autofocus.
     alignment_refocus_every_n_modes : int
         Initial 2D alignment only: refocus O3 between each N attempted modes.
         Zero disables. Uses current illumination without shutter control.
@@ -719,43 +862,23 @@ def run_ao_optimization(
         or alignment_refocus_every_n_modes < 0
     ):
         raise ValueError("Alignment refocus interval must be a nonnegative integer")
-    if alignment_refocus_every_n_modes and (
-        daq_mode != "2d" or metric_to_use == O3_STACK_METRIC
-    ):
-        raise ValueError("Periodic alignment autofocus requires 2D, non-stack AO")
+    if alignment_refocus_every_n_modes and daq_mode != "2d":
+        raise ValueError("Periodic alignment autofocus requires 2D AO")
     if verbose:
         print("\n+++++++++++      RUNNING SENSORLESS AO      +++++++++++\n")
 
-    # ---------------------------------------------#
-    # Create hardware controller instances
-    # ---------------------------------------------#
-
+    if AOMirror is None or OPMNIDAQ is None:
+        raise ImportError("Required hardware modules not available.")
     opmNIDAQ_local = OPMNIDAQ.instance()
     AOMirror_local = AOMirror.instance()
     AOMirror_local.output_path = save_dir_path
 
-    if AOMirror is None or OPMNIDAQ is None:
-        raise ImportError("Required hardware modules not available.")
-
     mmc = CMMCorePlus.instance()
-    o3_sampler = None
-    if metric_to_use == O3_STACK_METRIC:
-        from opm_v2.hardware.PicardShutter import PicardShutter
-
-        settings = O3StackSettings(**(o3_stack_settings or {}))
-        settings.offsets()  # Validate before moving any device.
-        PicardShutter.instance().closeShutter()
-        o3_sampler = O3StackMetric(settings, output_path=save_dir_path)
-        daq_mode = "2d"
-        channel_states = [False] * len(channel_states)
-
     # This routine executes the feedback loop behind the AO custom event.  Use
     # the active camera and the Core exposure API; only adapter-specific
     # trigger properties require direct property access.
     _prepare_camera_for_ao_snap(mmc)
     mmc.setExposure(float(exposure_ms))
-
-    # TODO: Setup Camera for linescanning
 
     # get the current stage position
     stage_position = {
@@ -763,10 +886,6 @@ def run_ao_optimization(
         "y": float(np.round(mmc.getYPosition(), 3)),
         "x": float(np.round(mmc.getXPosition(), 3)),
     }
-
-    # ---------------------------------------------#
-    # setup the daq for the selected imaging mode
-    # ---------------------------------------------#
 
     if "projection" not in daq_mode:
         image_mirror_range_um = None
@@ -783,31 +902,20 @@ def run_ao_optimization(
     opmNIDAQ_local.program_daq_waveforms()
     opmNIDAQ_local.start_waveform_playback()
 
-    # ---------------------------------------------#
-    # Configure modes and acceptance settings
-    # ---------------------------------------------#
-
-    if isinstance(modes_to_optimize, str):
-        if modes_to_optimize == "focusing only":
-            modes_to_optimize = focusing_modes
-        elif modes_to_optimize == "spherical only":
-            modes_to_optimize = spherical_modes
-        elif modes_to_optimize == "spherical first":
-            modes_to_optimize = spherical_modes_first
-        elif modes_to_optimize == "all modes":
-            modes_to_optimize = all_modes
-        elif modes_to_optimize == "stationary only":
-            modes_to_optimize = stationary_modes
-        elif modes_to_optimize == "high order first":
-            modes_to_optimize = stationary_modes[::-1]
-        else:
-            raise ValueError(f"Invalid modes_to_optimize:{modes_to_optimize}")
-    else:
+    if not isinstance(modes_to_optimize, str):
         raise ValueError("modes_to_optimize must be a valid string")
-
-    # ---------------------------------------------#
-    # Set starting mirror state
-    # ---------------------------------------------#
+    mode_groups = {
+        "focusing only": focusing_modes,
+        "spherical only": spherical_modes,
+        "spherical first": spherical_modes_first,
+        "all modes": all_modes,
+        "stationary only": stationary_modes,
+        "high order first": stationary_modes[::-1],
+    }
+    try:
+        modes_to_optimize = mode_groups[modes_to_optimize]
+    except KeyError as exc:
+        raise ValueError(f"Invalid modes_to_optimize:{modes_to_optimize}") from exc
 
     starting_state_applied = True
     if starting_mirror_coefficients is not None:
@@ -825,20 +933,9 @@ def run_ao_optimization(
             raise RuntimeError("Failed to apply inherited AO mirror coefficients")
         coefficient_source = starting_coefficients_source or "explicit coefficients"
         starting_state_label = f"{coefficient_source} ({starting_reference_state})"
-    elif "system" in starting_mirror_state:
-        starting_state_applied = AOMirror_local.apply_system_flat_voltage()
-        starting_state_label = starting_mirror_state
-    elif "optimized" in starting_mirror_state:
-        starting_state_applied = AOMirror_local.apply_optimized_voltage()
-        starting_state_label = starting_mirror_state
-    elif "factory" in starting_mirror_state:
-        starting_state_applied = AOMirror_local.apply_factory_flat_voltage()
-        starting_state_label = starting_mirror_state
-    elif "zeros" in starting_mirror_state:
-        starting_state_applied = AOMirror_local.apply_zeros_voltage()
-        starting_state_label = starting_mirror_state
     else:
-        raise ValueError(f"Invalid starting mirror state: {starting_mirror_state}")
+        starting_state_applied = AOMirror_local.apply_correction(starting_mirror_state)
+        starting_state_label = starting_mirror_state
 
     if not starting_state_applied:
         opmNIDAQ_local.stop_waveform_playback()
@@ -849,37 +946,6 @@ def run_ao_optimization(
     if verbose:
         print(f"\n------- INFO -------\nStarting mirror state: {starting_state_label}")
 
-    # ---------------------------------------------#
-    # Setup tracking for images / metrics / coefficients
-    # ---------------------------------------------#
-
-    """Definition of variables
-
-    -- Saved arrays
-    all_images: ALL images passed including starting and optimal.
-    all_metrics: ALL measured metrics, include starting and optimal measurements
-    optimal_metrics: ALL optimal metrics calculated when when applying optimal_delta.
-                     This list is appended after each mode, If no update is applied the
-                     previous optimal metric is appended. NOT including starting_metric.
-    optimal_images: ALL images obtained and kept after apply the optimal_delta.
-                    If no update is applied, the last optimal image is appended.
-                    NOT including starting_image.
-    optimal_coeffs: Mirror modal coefficients at the end of each iteration.
-                    Does not include starting_coeffs.
-    starting_coeffs: Mirror coefficients at the start of optimization.
-    update_status: A list of bools indicating whether modes are updated.
-
-    -- Arrays for tracking modal coefficients and applying perturbations to the Mirror
-    current_coeffs: Mirror modal coefficients initiated at the start of each iteration.
-                    Array is updated when new modal coefficients are accepted.
-    iteration_optimal_metrics: Retained metrics within one iteration, initialized
-                               from a fresh measurement of its starting correction.
-    active_coeffs: Modal coefficients to apply to the mirror before acquiring an image
-                   and metric. This array is only used for perturbing the mirror.
-    """
-    from opm_v2.utils.autofocus_remote_unit import manage_O3_focus
-
-    # Saved lists, covert to arrays at the end
     all_images = []
     all_metrics = []
     optimal_metrics = []
@@ -890,9 +956,6 @@ def run_ao_optimization(
     starting_coeffs = AOMirror_local.current_coeffs.copy()
     update_status = []
 
-    # ---------------------------------------------#
-    # Setup metadata
-    # ---------------------------------------------#
     mode_deltas = [
         starting_coef_delta * (coef_delta_scale**k) for k in range(num_iterations)
     ]
@@ -903,9 +966,7 @@ def run_ao_optimization(
         "stage_position": stage_position,
         "stage_position_kind": "measured_readback",
         "stage_coordinate_units": "um",
-        "physical_stage_readback_um": {
-            axis: float(np.round(value, 3)) for axis, value in stage_position.items()
-        },
+        "physical_stage_readback_um": stage_position.copy(),
         "opm_mode": daq_mode,
         "metric_name": metric_to_use,
         "num_averaged_frames": num_averaged_frames,
@@ -924,18 +985,6 @@ def run_ao_optimization(
         "image_mirror_range_um": image_mirror_range_um,
         "pos_idx": 0 if pos_idx is None else pos_idx,
     }
-    if o3_sampler is not None:
-        metadata["o3_stack"] = {
-            **asdict(o3_sampler.settings),
-            "illumination": "manually enabled external alignment beam",
-            "axes": ["o3", "camera_y", "camera_x"],
-            "geometry": "rotation about camera X into O2; no resampling",
-            "measurements": o3_sampler.diagnostics,
-        }
-    # ---------------------------------------------#
-    # Start AO optimization
-    # ---------------------------------------------#
-
     if verbose:
         print("\n++++++++    STARTING SENSORLESS AO LOOP    ++++++++\n")
 
@@ -943,28 +992,18 @@ def run_ao_optimization(
     metric_options = (
         {"gaussian_prior": GaussianSpotPrior()} if metric_to_use == "gauss_2d" else {}
     )
-    if o3_sampler is not None:
-        metric_options = {"o3_sampler": o3_sampler}
-        o3_sampler.context = {
-            "kind": "starting",
-            "modal_coefficients": starting_coeffs.tolist(),
-        }
-
     metric_options["stop_requested"] = stop_requested
     # Acquire starting image and metric
     try:
-        starting_image, starting_metric = acquire_metric_image(
+        starting_image, starting_metric = _measure_ao_baseline(
             mmc,
+            opmNIDAQ_local,
             metric_to_use,
             num_averaged_frames,
-            opm_nidaq=opmNIDAQ_local,
-            **metric_options,
+            metric_options,
+            metric_precision,
         )
-        if not np.isfinite(starting_metric):
-            raise ValueError("Starting AO metric must be finite")
-        starting_metric = round_to_sigfigs(starting_metric, metric_precision)
 
-        # append to tracking lists
         all_images.append(starting_image)
         all_metrics.append(starting_metric)
     except AOCancelled:
@@ -1007,39 +1046,18 @@ def run_ao_optimization(
                 and completed_modes
                 and completed_modes % alignment_refocus_every_n_modes == 0
             ):
-                _restore_ao_correction(AOMirror_local, current_coeffs, opmNIDAQ_local)
-                stage_name = (o3_stack_settings or {}).get(
-                    "stage_name", "MCL NanoDrive Z Stage"
-                )
                 try:
-                    stage = mmc.getDeviceObject(stage_name)
-                    stage.wait()
-                    start_um = float(stage.getPosition())
-                    best_um = manage_O3_focus(
-                        stage_name,
+                    _refocus_ao_alignment(
+                        AOMirror_local,
+                        mmc,
+                        opmNIDAQ_local,
+                        current_coeffs,
+                        completed_modes,
+                        stage_name=alignment_stage_name,
+                        records=metadata["alignment_refocus"],
+                        save_dir_path=save_dir_path,
                         verbose=verbose,
-                        mmc=mmc,
-                        control_shutter=False,
                         stop_requested=stop_requested,
-                    )
-                    record = {
-                        "after_modes": completed_modes,
-                        "start_um": start_um,
-                        "best_um": float(best_um),
-                        "timestamp_unix_s": time.time(),
-                        "modal_coefficients": current_coeffs.tolist(),
-                    }
-                    metadata["alignment_refocus"].append(record)
-                    if save_dir_path is not None:
-                        save_dir_path.mkdir(parents=True, exist_ok=True)
-                        journal = zarr.open_group(
-                            str(save_dir_path / "ao_alignment_focus.zarr"), mode="a"
-                        )
-                        journal.create_group(
-                            f"after_{completed_modes:06d}"
-                        ).attrs.update(json_metadata(record))
-                    print(
-                        f"AO alignment refocus after {completed_modes} modes: {start_um:.3f} -> {best_um:.3f} um"
                     )
                 except AOCancelled:
                     opmNIDAQ_local.stop_waveform_playback()
@@ -1053,34 +1071,18 @@ def run_ao_optimization(
                     _restore_ao_correction(
                         AOMirror_local, current_coeffs, opmNIDAQ_local
                     )
-                    if o3_sampler is not None:
-                        o3_sampler.context = {
-                            "kind": "iteration_start",
-                            "iteration": k + 1,
-                            "modal_coefficients": current_coeffs.tolist(),
-                        }
                     try:
-                        if not opmNIDAQ_local.running():
-                            raise ConnectionError(
-                                "DAQ is not running at iteration start"
-                            )
                         iteration_start_image, iteration_start_metric = (
-                            acquire_metric_image(
+                            _measure_ao_baseline(
                                 mmc,
+                                opmNIDAQ_local,
                                 metric_to_use,
                                 num_averaged_frames,
-                                opm_nidaq=opmNIDAQ_local,
-                                **metric_options,
+                                metric_options,
+                                metric_precision,
                             )
                         )
-                        if not np.isfinite(iteration_start_metric):
-                            raise ValueError(
-                                "Iteration starting AO metric must be finite"
-                            )
-                        iteration_start_image = iteration_start_image.copy()
-                        iteration_optimal_metrics = [
-                            round_to_sigfigs(iteration_start_metric, metric_precision)
-                        ]
+                        iteration_optimal_metrics = [iteration_start_metric]
                     except AOCancelled:
                         opmNIDAQ_local.stop_waveform_playback()
                         return False
@@ -1113,56 +1115,30 @@ def run_ao_optimization(
             metrics = []
             probe_images = []
             for ii, modal_coeff in enumerate(perturbed_modal_coeffs):
-                # Keep failed/skipped samples in the saved arrays, but never
-                # fit a partial sweep or acquire an image for a rejected command.
                 try:
-                    success = mode_success and AOMirror_local.set_modal_coefficients(
-                        modal_coeff
+                    sample = (
+                        _measure_ao_trial(
+                            AOMirror_local,
+                            mmc,
+                            opmNIDAQ_local,
+                            modal_coeff,
+                            current_coeffs,
+                            metric_to_use,
+                            num_averaged_frames,
+                            metric_options,
+                            error_message="Exception in acquiring image",
+                        )
+                        if mode_success
+                        else None
                     )
-                except Exception:
-                    _restore_ao_correction(
-                        AOMirror_local, current_coeffs, opmNIDAQ_local
-                    )
-                    raise
-
-                if not (success):
+                except AOCancelled:
+                    return False
+                if sample is None:
                     mode_success = False
                     metric = np.nan
                     image = np.zeros_like(starting_image)
                 else:
-                    if not opmNIDAQ_local.running():
-                        _restore_ao_correction(
-                            AOMirror_local, current_coeffs, opmNIDAQ_local
-                        )
-                        raise ConnectionError("DAQ is not running, check for errors")
-                    if o3_sampler is not None:
-                        o3_sampler.context = {
-                            "kind": "probe",
-                            "iteration": k + 1,
-                            "mode_index": int(mode),
-                            "mode_name": mode_names[mode],
-                            "delta": float(modal_coeff_deltas[ii]),
-                            "modal_coefficients": modal_coeff.tolist(),
-                        }
-                    try:
-                        image, metric = acquire_metric_image(
-                            mmc,
-                            metric_to_use,
-                            num_averaged_frames,
-                            opm_nidaq=opmNIDAQ_local,
-                            **metric_options,
-                        )
-                    except AOCancelled:
-                        _restore_ao_correction(
-                            AOMirror_local, current_coeffs, opmNIDAQ_local
-                        )
-                        opmNIDAQ_local.stop_waveform_playback()
-                        return False
-                    except Exception as e:
-                        _restore_ao_correction(
-                            AOMirror_local, current_coeffs, opmNIDAQ_local
-                        )
-                        raise RuntimeError("Exception in acquiring image") from e
+                    image, metric = sample
                     try:
                         metric = round_to_sigfigs(metric, metric_precision)
                     except Exception:
@@ -1189,77 +1165,20 @@ def run_ao_optimization(
                         f"    Delta={modal_coeff_deltas[ii]:.6f}, Metric={metric:.6f}"
                     )
 
-            # ---------------------------------------------#
-            # Fit metrics to determine optimal delta
-            # ---------------------------------------------#
             fit_valid = mode_success
+            optimal_delta = 0.0
+            optimal_metric = np.nan
+            optimal_image = np.zeros_like(starting_image)
             if mode_success:
                 try:
-                    # Are metrics monotonic, if so use the maximum
-                    is_increasing = all(
-                        x < y
-                        for x, y in zip(
-                            np.asarray(metrics), np.asarray(metrics)[1:], strict=False
-                        )
+                    optimal_delta = _fitted_ao_delta(
+                        modal_coeff_deltas, metrics, verbose
                     )
-                    is_decreasing = all(
-                        x > y
-                        for x, y in zip(
-                            np.asarray(metrics), np.asarray(metrics)[1:], strict=False
-                        )
-                    )
-                    if is_increasing or is_decreasing:
-                        optimal_delta = modal_coeff_deltas[np.argmax(metrics)]
-                        if verbose:
-                            print(
-                                "\n------- WARNING -------",
-                                "\n Metrics increasing/decreasing using maximum",
-                            )
-                    else:
-                        # Fit and use the peak of quadratic fit
-                        a, b, c = quadratic_fit(modal_coeff_deltas, metrics)
-                        if not np.all(np.isfinite([a, b, c])):
-                            raise ValueError("AO fit coefficients must be finite")
-                        # Reject if metrics have positive curvature
-                        if a >= 0:
-                            optimal_delta = modal_coeff_deltas[int(np.argmax(metrics))]
-                            # optimal_delta = 0
-                            # optimal_image = np.zeros_like(starting_image)
-                            # optimal_metric = np.nan
-                            if verbose:
-                                print(
-                                    "\n------- WARNING -------"
-                                    "\n Metrics have positive curvature!"
-                                )
-                        else:
-                            optimal_delta = -b / (2 * a)
-                        if not np.isfinite(optimal_delta):
-                            raise ValueError("AO fitted delta must be finite")
-                        # Clip optimal delta at the edge of sampled range
-                        optimal_delta = np.clip(
-                            optimal_delta,
-                            modal_coeff_deltas.min(),
-                            modal_coeff_deltas.max(),
-                        )
-                except Exception as e:
+                except Exception as exc:
                     fit_valid = False
-                    optimal_delta = 0
-                    optimal_image = np.zeros_like(starting_image)
                     if verbose:
-                        print(
-                            "\n------- WARNING -------"
-                            f"\n Exception in fit occurred! \n {e}"
-                        )
-            else:
-                optimal_delta = 0
-                optimal_metric = np.nan
-                optimal_image = np.zeros_like(starting_image)
-                if verbose:
-                    print("\n------- WARNING -------\n Error occurred in metrics!")
+                        print(f"AO fit failed: {exc}")
 
-            # ---------------------------------------------#
-            # Validate the optimal delta
-            # ---------------------------------------------#
             current_opt_metric = iteration_optimal_metrics[-1]
             current_opt_image = (
                 iteration_start_image if mode_index == 0 else optimal_images[-1]
@@ -1281,50 +1200,22 @@ def run_ao_optimization(
                 active_coeffs = current_coeffs.copy()
                 active_coeffs[mode] += optimal_delta
                 try:
-                    success = AOMirror_local.set_modal_coefficients(active_coeffs)
-                except Exception:
-                    _restore_ao_correction(
-                        AOMirror_local, current_coeffs, opmNIDAQ_local
+                    sample = _measure_ao_trial(
+                        AOMirror_local,
+                        mmc,
+                        opmNIDAQ_local,
+                        active_coeffs,
+                        current_coeffs,
+                        metric_to_use,
+                        num_averaged_frames,
+                        metric_options,
+                        settle_s=0.1,
+                        error_message="Exception in acquiring optimal image",
                     )
-                    raise
-                if success:
-                    time.sleep(0.1)
-                    # Only score a correction that was actually applied.
-                    if not opmNIDAQ_local.running():
-                        _restore_ao_correction(
-                            AOMirror_local, current_coeffs, opmNIDAQ_local
-                        )
-                        raise ConnectionError("DAQ is not running, check for errors")
-                    if o3_sampler is not None:
-                        o3_sampler.context = {
-                            "kind": "candidate",
-                            "iteration": k + 1,
-                            "mode_index": int(mode),
-                            "mode_name": mode_names[mode],
-                            "delta": float(optimal_delta),
-                            "modal_coefficients": active_coeffs.tolist(),
-                        }
-                    try:
-                        optimal_image, optimal_metric = acquire_metric_image(
-                            mmc,
-                            metric_to_use,
-                            num_averaged_frames,
-                            opm_nidaq=opmNIDAQ_local,
-                            **metric_options,
-                        )
-                    except AOCancelled:
-                        _restore_ao_correction(
-                            AOMirror_local, current_coeffs, opmNIDAQ_local
-                        )
-                        opmNIDAQ_local.stop_waveform_playback()
-                        return False
-                    except Exception as e:
-                        _restore_ao_correction(
-                            AOMirror_local, current_coeffs, opmNIDAQ_local
-                        )
-                        raise RuntimeError(
-                            "Exception in acquiring optimal image"
-                        ) from e
+                except AOCancelled:
+                    return False
+                if sample is not None:
+                    optimal_image, optimal_metric = sample
 
                     if np.isfinite(optimal_metric):
                         optimal_metric = round_to_sigfigs(
@@ -1363,14 +1254,14 @@ def run_ao_optimization(
                     selected_delta = float(modal_coeff_deltas[best_probe])
                     selected_coeffs = current_coeffs.copy()
                     selected_coeffs[mode] += selected_delta
-                    try:
-                        success = AOMirror_local.set_modal_coefficients(selected_coeffs)
-                    except Exception:
-                        _restore_ao_correction(
-                            AOMirror_local, current_coeffs, opmNIDAQ_local
+                    update = bool(
+                        _apply_ao_trial(
+                            AOMirror_local,
+                            selected_coeffs,
+                            current_coeffs,
+                            opmNIDAQ_local,
                         )
-                        raise
-                    update = bool(success)
+                    )
                     if update:
                         optimal_delta = selected_delta
                         optimal_metric = metrics[best_probe]
@@ -1423,7 +1314,6 @@ def run_ao_optimization(
             all_metrics.append(optimal_metric)
             optimal_coeffs.append(current_coeffs.copy())
 
-            # Update the update status list
             update_status.append(update)
 
             if verbose:
@@ -1432,14 +1322,6 @@ def run_ao_optimization(
                     f"Retained best metric (current iteration): {iteration_optimal_metrics[-1]:.6f}",
                     sep="\n",
                 )
-
-            """Loop back to top and do the next mode until all modes are done"""
-
-        """Loop back to top and do the next iteration"""
-
-    # ---------------------------------------------#
-    # Optimization complete!
-    # ---------------------------------------------#
 
     # Update the mirror state and positions arrays
     _restore_ao_correction(AOMirror_local, optimal_coeffs[-1], opmNIDAQ_local)
@@ -1461,72 +1343,25 @@ def run_ao_optimization(
     opmNIDAQ_local.stop_waveform_playback()
 
     if save_dir_path:
-        if not (save_dir_path.exists()):
-            save_dir_path.mkdir(exist_ok=True)
-
-        # Save mirror states
-        save_prefix = "optimized"
-        AOMirror_local.save_current_state(save_prefix)
-        AOMirror_local.save_positions_array(save_prefix)
-
-        results_step = "Saving AO results"
-        try:
-            # Save and plot optimization results
-            all_images = np.asarray(all_images)
-            all_metrics = np.asarray(all_metrics)
-            optimal_images = np.asarray(optimal_images)
-            optimal_metrics = np.asarray(optimal_metrics)
-            optimal_coeffs = np.asarray(optimal_coeffs)
-            starting_coeffs = np.asarray(starting_coeffs)
-            starting_metric = np.array([starting_metric])
-            update_status = np.asarray(update_status)
-            save_optimization_results(
-                all_images=all_images,
-                all_metrics=all_metrics,
-                optimal_images=optimal_images,
-                optimal_metrics=optimal_metrics,
-                optimal_coeffs=optimal_coeffs,
-                starting_coeffs=starting_coeffs,
-                starting_metric=starting_metric,
-                starting_image=starting_image,
-                update_status=update_status,
-                metadata=metadata,
-                save_dir_path=save_dir_path,
-                iteration_start_images=np.asarray(iteration_start_images),
-                iteration_start_metrics=np.asarray(iteration_start_metrics),
-                **(
-                    {"o3_stacks": np.asarray(o3_sampler.measured_stacks)}
-                    if o3_sampler is not None
-                    else {}
-                ),
-            )
-            results_step = "Loading saved AO results"
-            ao_results = load_optimization_results(
-                save_dir_path / Path("ao_results.zarr")
-            )
-            results_step = "Plotting AO Zernike coefficients (results already saved)"
-            plot_zernike_coeffs(
-                ao_results=ao_results,
-                zernike_mode_names=mode_names,
-                save_dir_path=save_dir_path,
-                show_fig=False,
-                x_range=starting_coef_delta,
-            )
-            results_step = "Plotting AO metric progress (results already saved)"
-            plot_metric_progress(
-                ao_results=ao_results,
-                zernike_mode_names=mode_names,
-                save_dir_path=save_dir_path,
-                show_fig=False,
-            )
-        except Exception as e:
-            print(
-                "\n------- WARNING -------",
-                f"{results_step} failed!",
-                f"{e}",
-                sep="\n",
-            )
-            traceback.print_exc()
+        _save_and_plot_ao_run(
+            AOMirror_local,
+            save_dir_path,
+            starting_coef_delta,
+            metadata,
+            {
+                "all_images": all_images,
+                "all_metrics": all_metrics,
+                "optimal_images": optimal_images,
+                "optimal_metrics": optimal_metrics,
+                "optimal_coeffs": optimal_coeffs,
+                "starting_coeffs": starting_coeffs,
+                "starting_metric": [starting_metric],
+                "starting_image": starting_image,
+                "update_status": update_status,
+                "iteration_start_images": iteration_start_images,
+                "iteration_start_metrics": iteration_start_metrics,
+            },
+        )
 
     return True
 
@@ -1656,97 +1491,6 @@ def plot_zernike_coeffs(
         fig.savefig(save_dir_path / Path("ao_zernike_coeffs.png"))
     if not show_fig:
         plt.close(fig)
-
-
-def plot_metric_progress_depr(
-    all_metrics: NDArray,
-    num_iterations: int,
-    modes_to_optimize: list[int],
-    zernike_mode_names: list[str],
-    save_dir_path: Path | None = None,
-    show_fig: bool | None = False,
-) -> None:
-    """Plot the metric magnitude throughout optimization.
-
-    Parameters
-    ----------
-    all_metrics : NDArray
-        Measured metrics in acquisition order.
-    num_iterations : int
-        Number of optimization passes.
-    modes_to_optimize : list[int]
-        Mirror mode indices represented by the measurements.
-    zernike_mode_names : list[str]
-        Display labels for the mirror modes.
-    save_dir_path : Path, optional
-        Path to save figure, by default None
-    show_fig : Optional[bool], optional
-        whether to display figure, by default False
-    """
-    import matplotlib.pyplot as plt
-
-    if not show_fig:
-        import matplotlib
-
-        matplotlib.use("Agg")
-
-    plt.rcParams.update(
-        {
-            "font.size": 14,  # base font size
-            "axes.titlesize": 18,  # title size
-            "axes.labelsize": 15,  # x/y label size
-            "xtick.labelsize": 15,  # x-tick label size
-            "ytick.labelsize": 15,  # y-tick label size
-            "legend.fontsize": 14,  # legend size
-        }
-    )
-    num_modes = len(modes_to_optimize)
-    samples_per_mode = np.ceil(
-        (len(all_metrics) - 1) // num_iterations / len(modes_to_optimize)
-    ).astype(int)
-    modes_to_use_names = [zernike_mode_names[i] for i in modes_to_optimize]
-
-    # Ignore starting metric
-    metrics = np.array(all_metrics[1:])
-
-    # Reshape into: (iterations, modes, samples)
-    metrics_by_iteration = metrics.reshape(
-        num_iterations, num_modes, int(samples_per_mode)
-    )
-    zero_metrics_by_iteration = metrics_by_iteration[:, :, int(samples_per_mode // 2)]
-
-    # Create the plot
-    fig, ax = plt.subplots(figsize=(10, 6))
-
-    # Define colors and markers for each iteration
-    colors = ["b", "g", "r", "c", "m"]
-    markers = ["x", "o", "^", "s", "*"]
-
-    # Loop over iterations and plot each series
-    for ii in range(num_iterations):
-        ax.plot(
-            np.linspace(0, num_modes - 1, num_modes),
-            zero_metrics_by_iteration[ii],
-            color=colors[ii % len(colors)],
-            label=f"iteration {ii}",
-            marker=markers[ii % len(markers)],
-            linestyle="--",
-            linewidth=1,
-        )
-
-    ax.set(
-        title="Metric Progress per Iteration",
-        ylabel="Metric",
-        xticks=np.arange(len(modes_to_use_names)),
-    )
-    ax.set_xticklabels(modes_to_use_names, rotation=60, ha="right", fontsize=16)
-    ax.legend()
-    plt.tight_layout()
-
-    if show_fig:
-        plt.show()
-    if save_dir_path:
-        fig.savefig(save_dir_path / Path("ao_metrics.png"))
 
 
 def plot_metric_progress(
@@ -1904,6 +1648,8 @@ def plot_phase(
         plt.show()
     if save_dir_path:
         fig.savefig(save_dir_path / Path("phase.png"))
+    if not show_fig:
+        plt.close(fig)
 
 
 def plot_2d_localization_fit_summary(
@@ -2394,6 +2140,8 @@ def normalize_roi(
     assert len(roi.shape) == 2, "Error: ROI captured by camera must be 2D."
     bg = np.percentile(roi, bg_percentile)
     peak = roi.max()
+    if peak <= bg:
+        raise ValueError("ROI must have contrast above its background")
     roi_normalized = (roi - bg) / (peak - bg)
     roi_normalized = np.clip(roi_normalized, 0, 1)
     if debug_mode:
@@ -2965,44 +2713,6 @@ def run_ao_grid_mapping(
     ValueError
         If global position indices do not match the supplied stage positions.
     """
-    required_ao_keys = {
-        "channel_states",
-        "daq_mode",
-        "exposure_ms",
-        "image_mirror_range_um",
-        "iterations",
-        "metric",
-        "metric_acceptance",
-        "metric_precision",
-        "mirror_state",
-        "modal_alpha",
-        "modal_delta",
-        "modes_to_optimize",
-        "num_averaged_frames",
-        "num_mode_samples",
-    }
-    missing_ao_keys = required_ao_keys.difference(ao_dict)
-    if missing_ao_keys:
-        missing = ", ".join(sorted(missing_ao_keys))
-        raise KeyError(f"AO grid ao_dict is missing required keys: {missing}")
-
-    grid_counts = {
-        "num_scan_positions": num_scan_positions,
-        "num_tile_positions": num_tile_positions,
-    }
-    normalized_counts: dict[str, int] = {}
-    for name, value in grid_counts.items():
-        numeric_value = float(value)
-        if (
-            not np.isfinite(numeric_value)
-            or not numeric_value.is_integer()
-            or numeric_value < 1
-        ):
-            raise ValueError(f"{name} must be a positive integer; received {value!r}")
-        normalized_counts[name] = int(numeric_value)
-    num_scan_positions = normalized_counts["num_scan_positions"]
-    num_tile_positions = normalized_counts["num_tile_positions"]
-
     if verbose:
         print(
             "\n++++++++++++++++ RUNNING SENSORLESS GRID AO ++++++++++++++++\n",
@@ -3060,7 +2770,7 @@ def run_ao_grid_mapping(
                 "Previous-Z AO grid coefficients require a mirror reference state"
             )
 
-    mirror_state = str(ao_dict["mirror_state"])
+    mirror_state = str(ao_dict["starting_correction"])
     if "factory" in mirror_state:
         grid_reference_state = "factory_flat"
         gui_start_coefficients = np.zeros_like(AOMirror_local.current_coeffs)
@@ -3236,7 +2946,6 @@ def run_ao_grid_mapping(
             **initializer,
             mode_acceptance=ao_dict["metric_acceptance"],
             num_averaged_frames=ao_dict["num_averaged_frames"],
-            o3_stack_settings=ao_dict.get("o3_stack_settings"),
             pos_idx=None,
             save_dir_path=current_save_dir,
             verbose=verbose,
@@ -3296,7 +3005,6 @@ def save_optimization_results(
     update_status: NDArray,
     metadata: dict,
     save_dir_path: Path,
-    o3_stacks: NDArray | None = None,
     iteration_start_images: NDArray | None = None,
     iteration_start_metrics: NDArray | None = None,
 ) -> None:
@@ -3330,11 +3038,8 @@ def save_optimization_results(
         run_optimization parameters
     save_dir_path : Path
         zarr destination path
-    o3_stacks : NDArray or None
-        Every measured O3 stack, including rejected candidate measurements.
-        Indices correspond to the O3 measurement diagnostics in metadata.
     iteration_start_images : NDArray or None
-        Fresh baseline image or O3 stack for each optimization iteration.
+        Fresh baseline image for each optimization iteration.
     iteration_start_metrics : NDArray or None
         Measured acceptance baseline at each iteration's retained correction.
     """
@@ -3357,8 +3062,6 @@ def save_optimization_results(
     root.create_array("starting_metric", data=np.asarray(starting_metric))
     root.create_array("starting_image", data=starting_image)
     root.create_array("update_status", data=update_status)
-    if o3_stacks is not None:
-        root.create_array("o3_measured_stacks", data=o3_stacks)
     if iteration_start_images is not None:
         root.create_array("iteration_start_images", data=iteration_start_images)
     if iteration_start_metrics is not None:

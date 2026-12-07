@@ -76,7 +76,7 @@ def test_six_iteration_ao_save_load_and_plots(
             "num_mode_samples": samples,
             "modes_to_optimize": [3, 7],
             "metric_name": "gauss_2d",
-            "o3_stack": {
+            "diagnostics": {
                 "measurements": [
                     {
                         "crop_y0_y1_x0_x1": [
@@ -97,7 +97,7 @@ def test_six_iteration_ao_save_load_and_plots(
     results = sensorless_ao.load_optimization_results(
         workspace_tmp_path / "ao_results.zarr"
     )
-    assert results["metadata"]["o3_stack"]["measurements"][0] == {
+    assert results["metadata"]["diagnostics"]["measurements"][0] == {
         "crop_y0_y1_x0_x1": [50, 147, 52, 149],
         "valid": True,
         "metric": 1.25,

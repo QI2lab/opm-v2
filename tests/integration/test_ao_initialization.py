@@ -49,9 +49,7 @@ def test_alignment_refocus_event_reaches_engine(opm_config_factory):
     ) as optimize:
         engine.exec_event(create_ao_optimize_event(config))
     assert optimize.call_args.kwargs["alignment_refocus_every_n_modes"] == 3
-    assert (
-        optimize.call_args.kwargs["o3_stack_settings"]["stage_name"] == "Alignment O3"
-    )
+    assert optimize.call_args.kwargs["alignment_stage_name"] == "Alignment O3"
 
 
 def test_logical_position_annotations_follow_depth_shift(opm_config_factory):
@@ -81,7 +79,7 @@ def test_engine_resets_chain_at_each_sequence_and_does_not_publish_failure(
         updates={
             "acq_config": {
                 "AO": {
-                    "ao_mode": "at xyz positions",
+                    "ao_mode": "at xyz position",
                     "starting_correction": "system flat",
                     "sequential_correction": PREVIOUS_AO,
                 }

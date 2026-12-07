@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import weakref
+from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, call
@@ -10,12 +12,56 @@ from unittest.mock import MagicMock, call
 import numpy as np
 import pytest
 
-from opm_v2.engine.opm_custom_events import create_ao_grid_event
+from opm_v2.engine.opm_custom_events import (
+    create_ao_grid_event,
+    create_ao_optimize_event,
+)
+from opm_v2.engine.opm_engine import OPMEngineV2
+from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.utils import sensorless_ao
 from opm_v2.utils.position_tools import ao_grid_positions, tile_footprints_um
 
 if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
+
+
+def test_stop_during_ao_dispatch_cancels_without_completing_history(
+    monkeypatch, opm_config_factory
+):
+    """Deliver the GUI stop event to AO and cancel MDA after clean AO exit."""
+    config = opm_config_factory(mode="projection")
+    core = MagicMock()
+    engine = object.__new__(OPMEngineV2)
+    engine._mmcore_ref = weakref.ref(core)
+    engine._config = config
+    engine.AOMirror = AOMirror(simulate=True)
+    engine.simulate_hardware = False
+    engine._safe_stop_requested = Event()
+    history = MagicMock()
+    history.initializer.return_value = {}
+    monkeypatch.setattr(engine, "_ao_history", lambda _: history)
+
+    def optimize(**kwargs):
+        assert not kwargs["stop_requested"]()
+        engine.request_safe_stop()
+        assert kwargs["stop_requested"]()
+        return False
+
+    monkeypatch.setattr("opm_v2.engine.opm_engine.run_ao_optimization", optimize)
+    assert engine.exec_event(create_ao_optimize_event(config)) == ()
+    core.mda.cancel.assert_called_once()
+    history.complete.assert_not_called()
+
+
+def test_stop_interrupts_averaged_2d_measurement():
+    """Check STOP between individual camera frames, not after the full average."""
+    core = MagicMock()
+    core.snap.return_value = np.ones((10, 10))
+    with pytest.raises(sensorless_ao.AOCancelled):
+        sensorless_ao.acquire_metric_image(
+            core, "DCT", 50, stop_requested=lambda: core.snap.call_count >= 3
+        )
+    assert core.snap.call_count == 3
 
 
 def _camera_with_transient_snap_failure(image: np.ndarray) -> MagicMock:
@@ -88,17 +134,17 @@ def test_ao_snap_propagates_after_one_failed_recovery() -> None:
     daq.start_waveform_playback.assert_called_once_with()
 
 
-def test_ao_grid_normalizes_integral_float_counts(
+def test_ao_grid_passes_gui_integer_counts(
     opm_config_factory,
 ) -> None:
-    """Accept old GUI snapshots while emitting integer event counts."""
+    """Preserve the integer counts produced by the GUI controls."""
     config = opm_config_factory(
         mode="projection",
         updates={
             "acq_config": {
                 "AO": {
-                    "num_scan_positions": 2.0,
-                    "num_tile_positions": 3.0,
+                    "num_scan_positions": 2,
+                    "num_tile_positions": 3,
                 }
             }
         },
@@ -110,17 +156,6 @@ def test_ao_grid_normalizes_integral_float_counts(
     assert type(ao_data["num_scan_positions"]) is int
     assert ao_data["num_tile_positions"] == 3
     assert type(ao_data["num_tile_positions"]) is int
-
-
-def test_ao_grid_rejects_fractional_counts(opm_config_factory) -> None:
-    """Reject invalid counts before starting AO hardware work."""
-    config = opm_config_factory(
-        mode="projection",
-        updates={"acq_config": {"AO": {"num_scan_positions": 2.5}}},
-    )
-
-    with pytest.raises(ValueError, match="num_scan_positions"):
-        create_ao_grid_event(config)
 
 
 @pytest.mark.parametrize(
@@ -238,7 +273,9 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
     assert optimization_acceptance == [
         config["acq_config"]["AO"]["metric_acceptance"]
     ] * len(ao_positions)
-    assert optimization_start_states == [ao_dict["mirror_state"]] * len(ao_positions)
+    assert optimization_start_states == [ao_dict["starting_correction"]] * len(
+        ao_positions
+    )
     np.testing.assert_allclose(
         np.stack(optimization_start_coefficients),
         np.zeros((len(ao_positions), 2)),
@@ -286,7 +323,7 @@ def test_ao_grid_inherits_matching_coarse_grid_point_from_previous_z(
         updates={
             "acq_config": {
                 "AO": {
-                    "mirror_state": "last optimized",
+                    "starting_correction": "last optimized",
                     "num_scan_positions": 2,
                     "num_tile_positions": 2,
                 }
@@ -458,6 +495,7 @@ def test_grid_uses_acquisition_correction_policy(
     mirror = SimpleNamespace(
         current_coeffs=np.zeros(2),
         current_voltage=np.zeros(3),
+        optimized_reference_state="system_flat",
         positions_modal_array=np.zeros((4, 2)),
         positions_voltage_array=np.zeros((4, 3)),
     )

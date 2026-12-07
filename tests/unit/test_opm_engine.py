@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import weakref
 from pathlib import Path
 from threading import Event as ThreadEvent
@@ -60,6 +61,32 @@ def _isolated_engine() -> OPMEngineV2:
     engine._tile_setup_events = {}
     engine._tile_retry_prepare = None
     return engine
+
+
+def test_engine_reloads_configuration_without_replacing_device_state(tmp_path):
+    engine = _isolated_engine()
+    engine._config_path = tmp_path / "settings.json"
+    engine._config_path.write_text(json.dumps({"OPM": {"value": 2}}))
+    mirror = engine.AOMirror
+    engine.update_config()
+    assert engine._config == {"OPM": {"value": 2}}
+    assert engine.AOMirror is mirror
+
+
+@pytest.mark.parametrize("busy", [False, True, RuntimeError("serial disconnected")])
+def test_teardown_only_halts_a_stage_known_to_be_moving(busy):
+    engine = _isolated_engine()
+    engine.simulate_hardware = False
+    engine._mmc = MagicMock()
+    engine._mmcore_ref = weakref.ref(engine._mmc)
+    engine._mmc.getXYStageDevice.return_value = "XY"
+    if isinstance(busy, Exception):
+        engine._mmc.deviceBusy.side_effect = busy
+    else:
+        engine._mmc.deviceBusy.return_value = busy
+    engine._halt_xy_stage = MagicMock()
+    engine._halt_xy_stage_if_busy("stop")
+    assert engine._halt_xy_stage.call_count == (1 if busy is True else 0)
 
 
 def test_autofocus_setup_delegates_standard_fields_to_mda_engine() -> None:
@@ -642,7 +669,10 @@ def test_ao_grid_engine_passes_previous_z_coarse_grid_result() -> None:
                         "tile_bounds_um": [[0.0, 100.0, -10.0, 10.0]],
                         "angle_deg": 30.0,
                         "camera_zstage_orientation": "positive",
-                        "ao_dict": {},
+                        "ao_dict": {
+                            "starting_correction": "system flat",
+                            "sequential_correction": "corresponding position in previous Z layer",
+                        },
                         "num_tile_positions": 1,
                         "num_scan_positions": 2,
                         "output_path": None,
@@ -690,6 +720,10 @@ def test_ao_grid_engine_rejects_missing_previous_z_result() -> None:
                     "pos_idx": 0,
                     "time_idx": 0,
                     "z_idx": 1,
+                    "ao_dict": {
+                        "starting_correction": "system flat",
+                        "sequential_correction": "corresponding position in previous Z layer",
+                    },
                 }
             },
         )

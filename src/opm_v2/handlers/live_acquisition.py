@@ -311,7 +311,7 @@ def _channel_records(
     states = list(daq.get("channel_states", ()))
     powers = list(daq.get("channel_powers", ()))
     exposures = list(daq.get("channel_exposures_ms", ()))
-    from opm_v2.utils.laser_modes import is_simultaneous, normalize_laser_mode
+    from opm_v2.utils.laser_modes import is_simultaneous
 
     if is_simultaneous(daq.get("laser_mode")):
         from opm_v2.utils.laser_modes import (
@@ -319,7 +319,7 @@ def _channel_records(
             simultaneous_channel_indices,
         )
 
-        mode = normalize_laser_mode(daq["laser_mode"])
+        mode = daq["laser_mode"]
         indices = simultaneous_channel_indices(names, mode)
         if count != 1:
             raise ValueError("Simultaneous illumination must have one stored channel")

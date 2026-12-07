@@ -72,7 +72,6 @@ from opm_v2.utils.laser_modes import (
     SIMULTANEOUS_PRESETS,
     is_simultaneous,
     laser_mode_for_channel,
-    normalize_laser_mode,
     simultaneous_channel_indices,
     validate_interleaved_exposures,
     validate_simultaneous_exposures,
@@ -1101,67 +1100,6 @@ def apply_opm_sample_depth_plan(
     return expanded, sample_depths_um
 
 
-def normalize_ao_mode(mode: str) -> str:
-    """Normalize GUI AO labels to the event scheduler vocabulary.
-
-    Parameters
-    ----------
-    mode : str
-        AO frequency label stored by the custom widget.
-
-    Returns
-    -------
-    str
-        Canonical event-builder label.
-    """
-    return {"at xyz position": "at xyz positions"}.get(mode, mode)
-
-
-def normalize_autofocus_mode(mode: str) -> str:
-    """Normalize GUI autofocus labels to event-builder vocabulary.
-
-    Parameters
-    ----------
-    mode : str
-        O2/O3 frequency label stored by the custom widget.
-
-    Returns
-    -------
-    str
-        Canonical event-builder label.
-    """
-    return {
-        "per timepoint": "at timepoints",
-        "per xyz position": "at xyz positions",
-    }.get(mode, mode)
-
-
-def get_indexed_acquisition_order(
-    sequence: MDASequence, index_sizes: dict[str, int]
-) -> tuple[str, ...]:
-    """Determine indexed-axis order selected by the MDA widget.
-
-    Parameters
-    ----------
-    sequence : MDASequence
-        Sequence from the MDA widget.
-    index_sizes : dict[str, int]
-        Indexed acquisition shape.
-
-    Returns
-    -------
-    tuple[str, ...]
-        Indexed axes in camera frame-arrival order.
-    """
-    ordered_axes: list[str] = []
-    for axis in sequence.axis_order:
-        axis_name = str(getattr(axis, "value", axis))
-        if axis_name in index_sizes and axis_name not in ordered_axes:
-            ordered_axes.append(axis_name)
-    ordered_axes.extend(axis for axis in index_sizes if axis not in ordered_axes)
-    return tuple(ordered_axes)
-
-
 def get_channel_plan(
     config: dict,
     mode_key: str,
@@ -1188,16 +1126,14 @@ def get_channel_plan(
     Exception
         If all configured laser powers are zero.
     ValueError
-        If the laser mode is unknown or simultaneous exposures are invalid.
+        If the selected illumination has incompatible exposure times.
     """
     mode_config = config["acq_config"][mode_key]
     channel_states = list(mode_config["channel_states"])
     channel_powers = list(mode_config["channel_powers"])
     channel_exposures_ms = list(mode_config["channel_exposures_ms"])
     channel_names = list(config["OPM"]["channel_ids"])
-    laser_mode = normalize_laser_mode(mode_config.get("laser_mode", INTERLEAVED))
-    if laser_mode != INTERLEAVED and not is_simultaneous(laser_mode):
-        raise ValueError(f"Unknown laser mode: {laser_mode}")
+    laser_mode = mode_config["laser_mode"]
     if laser_mode == INTERLEAVED:
         validate_interleaved_exposures(
             [
@@ -1612,24 +1548,16 @@ class AOEventScheduler:
         if interval <= 0 or time_idx % interval != 0:
             return
 
-        if self.ao_mode == "at timepoints":
-            current_ao_dir = output_dir / Path(
-                optimize_dir_template.format(time_idx=time_idx)
-            )
-            current_ao_dir.mkdir(exist_ok=True)
-            ao_event = self._event_for_mode()
-            ao_event.action.data["AO"]["output_path"] = current_ao_dir
-            ao_event.action.data["AO"]["time_idx"] = time_idx
-            opm_events.append(ao_event)
-        elif self.ao_mode == "grid at timepoints":
-            current_ao_dir = output_dir / Path(
-                grid_dir_template.format(time_idx=time_idx)
-            )
-            current_ao_dir.mkdir(exist_ok=True)
-            ao_event = self._event_for_mode()
-            ao_event.action.data["AO"]["output_path"] = current_ao_dir
-            ao_event.action.data["AO"]["time_idx"] = time_idx
-            opm_events.append(ao_event)
+        if self.ao_mode not in {"at timepoints", "grid at timepoints"}:
+            return
+        template = (
+            grid_dir_template if "grid" in self.ao_mode else optimize_dir_template
+        )
+        current_ao_dir = output_dir / template.format(time_idx=time_idx)
+        current_ao_dir.mkdir(exist_ok=True)
+        ao_event = self._event_for_mode()
+        ao_event.action.data["AO"].update(output_path=current_ao_dir, time_idx=time_idx)
+        opm_events.append(ao_event)
 
     def append_position_update(
         self,
@@ -2025,6 +1953,18 @@ def create_stage_scan_image_event(
 # ---------------------------------------------------------#
 
 
+def _configured_autofocus_event(config: dict) -> MDAEvent:
+    """Use the shared imaging center and the autofocus-specific crop height."""
+    roi = config["acq_config"]["camera_roi"]
+    autofocus = config["O2O3-autofocus"]
+    return create_o2o3_autofocus_event(
+        exposure_ms=autofocus["exposure_ms"],
+        camera_center=[int(roi["center_x"]), int(roi["center_y"])],
+        camera_crop=[int(roi["crop_x"]), int(autofocus["crop_y"])],
+        camera_id=config["Camera"]["camera_id"],
+    )
+
+
 def setup_optimizenow(
     mmc: CMMCorePlus,
     config: dict,
@@ -2044,24 +1984,14 @@ def setup_optimizenow(
         Custom optimization events and no output handler.
     """
     acq_config = config["acq_config"]
-    ao_mode = normalize_ao_mode(acq_config["AO"]["ao_mode"])
-    o2o3_mode = normalize_autofocus_mode(acq_config["o2o3_mode"])
+    ao_mode = acq_config["AO"]["ao_mode"]
+    o2o3_mode = acq_config["o2o3_mode"]
 
     # Sequentially run auto focus then AO optimization
     opm_events: list[MDAEvent] = []
 
     if "now" in o2o3_mode:
-        roi_center_x = acq_config["camera_roi"]["center_x"]
-        roi_center_y = acq_config["camera_roi"]["center_y"]
-        camera_crop_x = acq_config["camera_roi"]["crop_x"]
-        camera_crop_y = config["O2O3-autofocus"]["crop_y"]
-        o2o3_event = create_o2o3_autofocus_event(
-            exposure_ms=config["O2O3-autofocus"]["exposure_ms"],
-            camera_center=[roi_center_x, roi_center_y],
-            camera_crop=[camera_crop_x, camera_crop_y],
-            camera_id=config["Camera"]["camera_id"],
-        )
-        opm_events.append(o2o3_event)
+        opm_events.append(_configured_autofocus_event(config))
 
     if "now" in ao_mode:
         time = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -2129,8 +2059,8 @@ def setup_timelapse(
     acq_config = config["acq_config"]
     daq_config = acq_config["DAQ"]
     positions_config = acq_config["Positions"]
-    ao_mode = normalize_ao_mode(acq_config["AO"]["ao_mode"])
-    o2o3_mode = normalize_autofocus_mode(acq_config["o2o3_mode"])
+    ao_mode = acq_config["AO"]["ao_mode"]
+    o2o3_mode = acq_config["o2o3_mode"]
 
     # Get the camera crop values
     camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
@@ -2225,13 +2155,7 @@ def setup_timelapse(
     # ----------------------------------------------------------------#
     # Create the o2o3 AF event data
     if o2o3_mode != "none":
-        af_camera_crop_y = config["O2O3-autofocus"]["crop_y"]
-        o2o3_event = create_o2o3_autofocus_event(
-            exposure_ms=config["O2O3-autofocus"]["exposure_ms"],
-            camera_center=[camera_center_x, camera_center_y],
-            camera_crop=[camera_crop_x, af_camera_crop_y],
-            camera_id=config["Camera"]["camera_id"],
-        )
+        o2o3_event = _configured_autofocus_event(config)
 
     # ----------------------------------------------------------------#
     # Create the AO custom events
@@ -2531,8 +2455,8 @@ def setup_projection(
     daq_config = acq_config["DAQ"]
     positions_config = acq_config["Positions"]
     opm_mode = acq_config["opm_mode"]
-    ao_mode = normalize_ao_mode(acq_config["AO"]["ao_mode"])
-    o2o3_mode = normalize_autofocus_mode(acq_config["o2o3_mode"])
+    ao_mode = acq_config["AO"]["ao_mode"]
+    o2o3_mode = acq_config["o2o3_mode"]
     fluidics_mode = acq_config["fluidics"]
 
     # Get pixel size
@@ -2585,35 +2509,26 @@ def setup_projection(
             "regions. Re-export the ROIs or disable the Grid tab."
         )
 
+    position_kwargs = {
+        "opm_mode": opm_mode,
+        "mda_z_plan": mda_z_plan,
+        "camera_crop_x": camera_crop_x,
+        "camera_crop_y": camera_crop_y,
+        "scan_range_um": scan_range_um,
+        "tile_axis_overlap": tile_axis_overlap,
+        "scan_axis_overlap": tile_axis_overlap,
+        "angle_deg": float(config["OPM"]["angle_deg"]),
+        "coverslip_slope_x": coverslip_slope_x,
+        "coverslip_slope_y": coverslip_slope_y,
+        "mmc": mmc,
+    }
     if mda_grid_plan is not None:
         stage_positions = stage_positions_from_grid(
-            opm_mode=opm_mode,
-            mda_grid_plan=mda_grid_plan,
-            mda_z_plan=mda_z_plan,
-            camera_crop_x=camera_crop_x,
-            camera_crop_y=camera_crop_y,
-            scan_range_um=scan_range_um,
-            tile_axis_overlap=tile_axis_overlap,
-            scan_axis_overlap=tile_axis_overlap,
-            angle_deg=float(config["OPM"]["angle_deg"]),
-            coverslip_slope_x=coverslip_slope_x,
-            coverslip_slope_y=coverslip_slope_y,
-            mmc=mmc,
+            mda_grid_plan=mda_grid_plan, **position_kwargs
         )
     elif mda_positions_plan is not None:
         stage_positions = stage_positions_from_position_plan(
-            mda_positions_plan,
-            mda_z_plan=mda_z_plan,
-            opm_mode=opm_mode,
-            camera_crop_x=camera_crop_x,
-            camera_crop_y=camera_crop_y,
-            scan_range_um=scan_range_um,
-            tile_axis_overlap=tile_axis_overlap,
-            scan_axis_overlap=tile_axis_overlap,
-            angle_deg=float(config["OPM"]["angle_deg"]),
-            coverslip_slope_x=coverslip_slope_x,
-            coverslip_slope_y=coverslip_slope_y,
-            mmc=mmc,
+            mda_positions_plan, **position_kwargs
         )
     stage_positions, sample_depths_um = apply_opm_sample_depth_plan(
         stage_positions,
@@ -2713,13 +2628,7 @@ def setup_projection(
     # Create the o2o3 AF event data
     # ----------------------------------------------------------------#
     if o2o3_mode != "none":
-        af_camera_crop_y = config["O2O3-autofocus"]["crop_y"]
-        o2o3_event = create_o2o3_autofocus_event(
-            exposure_ms=config["O2O3-autofocus"]["exposure_ms"],
-            camera_center=[camera_center_x, camera_center_y],
-            camera_crop=[camera_crop_x, af_camera_crop_y],
-            camera_id=config["Camera"]["camera_id"],
-        )
+        o2o3_event = _configured_autofocus_event(config)
 
     # --------------------------------------------------------------------#
     # Create MDA event structure, Nt/ Np / Nc
@@ -2770,7 +2679,7 @@ def setup_projection(
             opm_events.append(current_fluidics_event)
 
         # Create autofocus event
-        if o2o3_mode == "at timepoints":
+        if o2o3_mode == "per timepoint":
             opm_events.append(o2o3_event)
 
         # Create AO optimization events
@@ -2818,7 +2727,7 @@ def setup_projection(
             opm_events.append(create_stage_event(stage_positions[pos_idx]))
 
             # Auto-focus event at xyz positions
-            if o2o3_mode == "at xyz positions":
+            if o2o3_mode == "per xyz position":
                 opm_events.append(o2o3_event)
 
             # ----------------------------------------------------------------#
@@ -2826,7 +2735,7 @@ def setup_projection(
             # ----------------------------------------------------------------#
 
             # Run at xyz position optimizations
-            if (ao_mode == "at xyz positions") and (time_idx == 0):
+            if (ao_mode == "at xyz position") and (time_idx == 0):
                 current_ao_dir = ao_output_dir / Path(
                     f"time_{time_idx}_pos_{pos_idx}_ao_results"
                 )
@@ -2843,14 +2752,14 @@ def setup_projection(
                 ao_scheduler.append_position_update(opm_events, pos_idx)
 
             # update mirror state from optimized per xyz position
-            if ao_mode == "at xyz positions":
+            if ao_mode == "at xyz position":
                 ao_scheduler.append_position_update(
                     opm_events,
                     pos_idx,
                     use_position_index_for_optimize=True,
                 )
 
-            if "xyz" in ao_mode and ao_mode != "at xyz positions":
+            if "xyz" in ao_mode and ao_mode != "at xyz position":
                 # Run the ao optimization at the first time-point for each position
                 if time_idx == 0:
                     current_ao_dir = ao_output_dir / Path(f"pos_{pos_idx}_ao_results")
@@ -3002,8 +2911,8 @@ def setup_mirrorscan(
     daq_config = acq_config["DAQ"]
     positions_config = acq_config["Positions"]
     opm_mode = acq_config["opm_mode"]
-    ao_mode = normalize_ao_mode(acq_config["AO"]["ao_mode"])
-    o2o3_mode = normalize_autofocus_mode(acq_config["o2o3_mode"])
+    ao_mode = acq_config["AO"]["ao_mode"]
+    o2o3_mode = acq_config["o2o3_mode"]
     fluidics_mode = acq_config["fluidics"]
 
     # Get the scan range, coverslip slope and overlaps
@@ -3109,13 +3018,7 @@ def setup_mirrorscan(
     # ----------------------------------------------------------------#
     # Create the o2o3 AF event data
     if o2o3_mode != "none":
-        af_camera_crop_y = config["O2O3-autofocus"]["crop_y"]
-        o2o3_event = create_o2o3_autofocus_event(
-            exposure_ms=config["O2O3-autofocus"]["exposure_ms"],
-            camera_center=[camera_center_x, camera_center_y],
-            camera_crop=[camera_crop_x, af_camera_crop_y],
-            camera_id=config["Camera"]["camera_id"],
-        )
+        o2o3_event = _configured_autofocus_event(config)
 
     # ----------------------------------------------------------------#
     # Create the fluidics event data
@@ -3158,37 +3061,27 @@ def setup_mirrorscan(
         need_to_setup_daq = True
     # ----------------------------------------------------------------#
     # Generate xyz stage positions
+    position_kwargs = {
+        "opm_mode": opm_mode,
+        "mda_z_plan": mda_z_plan,
+        "camera_crop_x": camera_crop_x,
+        "camera_crop_y": camera_crop_y,
+        "scan_range_um": scan_range_um,
+        "tile_axis_overlap": tile_axis_overlap,
+        "scan_axis_overlap": scan_axis_overlap,
+        "z_axis_overlap": z_axis_overlap,
+        "angle_deg": float(config["OPM"]["angle_deg"]),
+        "coverslip_slope_x": coverslip_slope_x,
+        "coverslip_slope_y": coverslip_slope_y,
+        "mmc": mmc,
+    }
     if mda_grid_plan is not None:
         stage_positions = stage_positions_from_grid(
-            opm_mode=opm_mode,
-            mda_grid_plan=mda_grid_plan,
-            mda_z_plan=mda_z_plan,
-            camera_crop_x=camera_crop_x,
-            camera_crop_y=camera_crop_y,
-            scan_range_um=scan_range_um,
-            tile_axis_overlap=tile_axis_overlap,
-            scan_axis_overlap=scan_axis_overlap,
-            z_axis_overlap=z_axis_overlap,
-            angle_deg=float(config["OPM"]["angle_deg"]),
-            coverslip_slope_x=coverslip_slope_x,
-            coverslip_slope_y=coverslip_slope_y,
-            mmc=mmc,
+            mda_grid_plan=mda_grid_plan, **position_kwargs
         )
     elif mda_positions_plan is not None:
         stage_positions = stage_positions_from_position_plan(
-            mda_positions_plan,
-            mda_z_plan=mda_z_plan,
-            opm_mode=opm_mode,
-            camera_crop_x=camera_crop_x,
-            camera_crop_y=camera_crop_y,
-            scan_range_um=scan_range_um,
-            tile_axis_overlap=tile_axis_overlap,
-            scan_axis_overlap=scan_axis_overlap,
-            z_axis_overlap=z_axis_overlap,
-            angle_deg=float(config["OPM"]["angle_deg"]),
-            coverslip_slope_x=coverslip_slope_x,
-            coverslip_slope_y=coverslip_slope_y,
-            mmc=mmc,
+            mda_positions_plan, **position_kwargs
         )
     stage_positions, sample_depths_um = apply_opm_sample_depth_plan(
         stage_positions,
@@ -3290,7 +3183,7 @@ def setup_mirrorscan(
 
         # --------------------------------------------------------------------#
         # Create events to run each timepoint
-        if o2o3_mode == "at timepoints":
+        if o2o3_mode == "per timepoint":
             opm_events.append(o2o3_event)
 
         if not (use_per_z_ao_grid and ao_mode == "grid at timepoints"):
@@ -3485,8 +3378,8 @@ def setup_stagescan(
     daq_config = acq_config["DAQ"]
     positions_config = acq_config["Positions"]
     stage_config = acq_config["stage_scan"]
-    ao_mode = normalize_ao_mode(acq_config["AO"]["ao_mode"])
-    o2o3_mode = normalize_autofocus_mode(acq_config["o2o3_mode"])
+    ao_mode = acq_config["AO"]["ao_mode"]
+    o2o3_mode = acq_config["o2o3_mode"]
     fluidics_mode = acq_config["fluidics"]
 
     # Get the camera crop values
@@ -3597,13 +3490,7 @@ def setup_stagescan(
     # ----------------------------------------------------------------#
     # Create the o2o3 AF event data
     if o2o3_mode != "none":
-        af_camera_crop_y = config["O2O3-autofocus"]["crop_y"]
-        o2o3_event = create_o2o3_autofocus_event(
-            exposure_ms=config["O2O3-autofocus"]["exposure_ms"],
-            camera_center=[camera_center_x, camera_center_y],
-            camera_crop=[camera_crop_x, af_camera_crop_y],
-            camera_id=config["Camera"]["camera_id"],
-        )
+        o2o3_event = _configured_autofocus_event(config)
 
     # ----------------------------------------------------------------#
     # Create the fluidics event data
@@ -4054,7 +3941,7 @@ def setup_stagescan(
 
         # --------------------------------------------------------------------#
         # Create events to run each timepoint
-        if o2o3_mode == "at timepoints":
+        if o2o3_mode == "per timepoint":
             opm_events.append(o2o3_event)
 
         if not (use_per_z_ao_grid and ao_mode == "grid at timepoints"):

@@ -155,10 +155,6 @@ class OpmConfigFactory:
             Independent configuration bound to Micro-Manager demo hardware.
         """
         config = deepcopy(self.template)
-        # Instrument GUI choices must not override each test's explicit legacy
-        # or current AO policy. New policies can still be supplied via updates.
-        for key in ("starting_correction", "sequential_correction"):
-            config["acq_config"]["AO"].pop(key, None)
         channel_count = len(config["OPM"]["channel_ids"])
         powers = _channel_values(channel_count, active_channels, channel_powers)
         exposures = _channel_values(
@@ -183,7 +179,8 @@ class OpmConfigFactory:
                     },
                     "AO": {
                         "ao_mode": "none",
-                        "mirror_state": "system flat",
+                        "starting_correction": "system flat",
+                        "sequential_correction": "use starting correction",
                         "metric": "DCT",
                         "mode_delta": 0.15,
                         "mode_alpha": 0.5,

@@ -174,17 +174,6 @@ def _install_safe_core_action_initializers() -> None:
     ).on_created = _initialize_live_action_safely
 
 
-def _stage_explorer_world_fov_w_h(stage_explorer: StageExplorer) -> tuple[float, float]:
-    """Return camera FOV extents in physical stage-world X and Y.
-
-    Returns
-    -------
-    tuple[float, float]
-        Axis-aligned physical stage X and Y extents in micrometers.
-    """
-    return stage_explorer.camera_fov_size_um()
-
-
 def _stage_explorer_display_footprint_w_h(
     stage_explorer: StageExplorer,
 ) -> tuple[float, float]:
@@ -2098,17 +2087,8 @@ class OPMAppController:
         ao_mirror_state = (
             self.opm_settings_widget.cmbx_ao_starting_correction.currentText()
         )
-        apply_state = {
-            "system flat": self.opm_ao_mirror.apply_system_flat_voltage,
-            "last optimized": self.opm_ao_mirror.apply_optimized_voltage,
-            "factory flat": self.opm_ao_mirror.apply_factory_flat_voltage,
-            "zeros": self.opm_ao_mirror.apply_zeros_voltage,
-        }.get(ao_mirror_state)
-        if apply_state is None:
-            self.warning("UNKNOWN AO MIRROR STATE", f"Mirror state: {ao_mirror_state}")
-            return
         try:
-            success = apply_state()
+            success = self.opm_ao_mirror.apply_correction(ao_mirror_state)
         except Exception as exc:
             self.warning("AO MIRROR UPDATE FAILED", f"{ao_mirror_state}: {exc}")
             return
