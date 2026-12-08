@@ -20,6 +20,8 @@ tests in their own process and combines coverage.
 
 Full Qt acquisitions and Stage Explorer snaps use the production controllers
 with fake vendor SDKs in [_hardware_mocks.py](_hardware_mocks.py).
+Demo-only waveform tests use `OPMNIDAQ(simulate=True)`; task and reset failures
+are tested at the NI SDK boundary.
 [_simulated_opm.py](_simulated_opm.py) clocks the actual NI buffers, simulates ASI
 motion, and renders sensor-space images from illumination, exposure, focus,
 galvo samples, and actuator readback. The native MMCore runner delivers frames

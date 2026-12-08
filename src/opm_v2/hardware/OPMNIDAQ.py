@@ -195,7 +195,6 @@ class OPMNIDAQ:
         self._do_ind = [0, 1, 2, 3, 4]
         self._channel_states = [False, False, False, False, False]
         self._active_channels_indices = None
-        self._n_active_channels = 0
         self.simultaneous = False
         self._num_do_channels = 8
         self._do_waveform = np.zeros((self._num_do_channels), dtype=np.uint8)
@@ -219,9 +218,6 @@ class OPMNIDAQ:
         )
         self._channel_di_start_trigger = f"{device_prefix}/PFI1"  # Empty PFI pin
         self._channel_di_change_trigger = f"{device_prefix}/PFI2"  # Empty PFI pin
-        self._channel_ao_start_trigger = (
-            f"{device_prefix}/PFI3"  # Route channel_do_trigger
-        )
 
         # task handles
         self._task_do = None
@@ -505,7 +501,6 @@ class OPMNIDAQ:
             for ind, st in zip(self._do_ind, self._channel_states, strict=False)
             if st
         ]
-        self._n_active_channels = len(self._active_channels_indices)
 
     def running(self) -> bool:
         """Report whether waveform playback is active.
@@ -764,6 +759,12 @@ class OPMNIDAQ:
     def program_daq_waveforms(self) -> None:
         """Create DAQ tasks for synchronizing camera output triggers to lasers and galvo mirrors."""
         if self.simulate:
+            if any(
+                np.asarray(waveform).ndim != 2
+                for waveform in (self._do_waveform, self._ao_waveform)
+            ):
+                raise RuntimeError("Generate waveforms before programming the DAQ")
+            self.clear_tasks()
             self._programmed = True
             self._programmed_signature = self._acquisition_signature()
             return
@@ -921,6 +922,8 @@ class OPMNIDAQ:
         if self._running:
             self.stop_waveform_playback()
         if self.simulate:
+            if not self.programmed():
+                raise RuntimeError("DAQ waveforms must be programmed before start")
             self._running = True
             return
         try:

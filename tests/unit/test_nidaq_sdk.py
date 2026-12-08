@@ -18,6 +18,8 @@ def physical_daq(monkeypatch):
     daq = OPMNIDAQ(simulate=False)
     yield daq, driver
     driver.failure = None
+    driver.hold_reset = False
+    driver.reset_in_progress = False
     daq.reset()
     daq.simulate = True
 
@@ -152,6 +154,43 @@ def test_failed_programming_releases_partial_tasks(physical_daq):
     assert not daq.programmed()
     assert daq._task_di is None and daq._task_do is None and daq._task_ao is None
     assert all(task.cleared for task in driver.tasks)
+
+
+def test_reset_invalidates_tasks_and_routing_waits_for_device(physical_daq):
+    daq, driver = physical_daq
+    daq.set_acquisition_params(scan_type="stage", channel_states=[True] + [False] * 4)
+    daq.generate_waveforms()
+    daq.program_daq_waveforms()
+    daq.start_waveform_playback()
+    old_tasks = [driver.active_task(f"Task{name}") for name in ("DI", "DO", "AO")]
+    driver.hold_reset = True
+    daq.reset()
+    assert driver.reset_in_progress
+    assert not daq.programmed() and not daq.running()
+    assert all(task.cleared and not task.running for task in old_tasks)
+    with pytest.raises(driver.DAQmxFunctions.InvalidTaskError, match="cleared task"):
+        old_tasks[0].StartTask()
+    daq.generate_waveforms()
+    daq.program_daq_waveforms()
+    assert driver.task_attempts[-1] == "TaskDI"
+    assert not daq.programmed()
+    driver.reset_in_progress = False
+    daq.program_daq_waveforms()
+    daq.start_waveform_playback()
+    assert daq.running() and daq.programmed()
+    assert driver.expose(daq.exposure_ms).rising[0]
+
+
+def test_digital_reset_recovers_after_failed_sdk_write(physical_daq):
+    daq, driver = physical_daq
+    driver.digital[:] = 1
+    driver.failure = ("ResetDO", "WriteDigitalLines")
+    daq.reset_do_channels()
+    assert driver.digital.all()
+    assert not daq.programmed() and not daq.running()
+    driver.failure = None
+    daq.reset_do_channels()
+    assert not driver.digital.any()
 
 
 def test_failed_start_stops_tasks_already_started(physical_daq):

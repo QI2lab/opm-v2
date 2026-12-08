@@ -38,7 +38,6 @@ from opm_v2.engine.opm_custom_events import (
 )
 from opm_v2.engine.setup_events import OPMEventBuilder
 from opm_v2.hardware.AOMirror import AOMirror
-from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.PicardShutter import PicardShutter
 from opm_v2.utils.coverslip import (
@@ -213,7 +212,9 @@ def test_registered_extension_composes_gui_engine_and_hardware_instances(
         assert controller.mda_widget.execute_mda != controller.custom_execute_mda
         assert controller.opm_ao_mirror is AOMirror.instance()
         assert controller.opm_nidaq is OPMNIDAQ.instance()
-        assert isinstance(controller.opm_nidaq, MockOPMNIDAQ)
+        assert (
+            isinstance(controller.opm_nidaq, OPMNIDAQ) and controller.opm_nidaq.simulate
+        )
         assert controller.opm_picard_shutter is PicardShutter.instance()
         assert controller.opm_ao_mirror.simulate
         assert controller.opm_nidaq.simulate
@@ -1081,7 +1082,6 @@ def test_live_preview_updates_roi_center_and_width_without_height_change(
     demo_core, opm_config_factory, live_mode, field, value, offset, app_controller
 ):
     """Read back the native camera ROI after a change at constant crop height."""
-    from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
 
     load_demo_live_controls(demo_core, live_mode)
 
@@ -1090,7 +1090,7 @@ def test_live_preview_updates_roi_center_and_width_without_height_change(
         center_x=128, center_y=128, crop_x=64, crop_y=32
     )
     controller.mmc = demo_core
-    controller.opm_nidaq = MockOPMNIDAQ()
+    controller.opm_nidaq = OPMNIDAQ(simulate=True)
     controller.debug = MagicMock()
     controller.warning = MagicMock()
     controller._update_live_state_once()
@@ -1145,30 +1145,23 @@ def test_projection_settings_identify_stage_explorer_blending_session() -> None:
     assert controller.prepare_stage_explorer_preview.call_count == 2
 
 
-def test_user_live_request_programs_and_starts_preview_daq(app_controller) -> None:
-    """Drive the production preview callback through the stateful DAQ backend."""
-    controller = app_controller
-    controller.mmc = MagicMock()
-    daq = MockOPMNIDAQ()
-    daq.clear_tasks()
-    daq.set_acquisition_params(
-        scan_type="projection",
-        channel_states=[False, True, False, False, False],
-        image_mirror_range_um=20.0,
-        exposure_ms=10.0,
-    )
-    controller.opm_nidaq = daq
-    live_updates: list[bool] = []
-    controller.update_live_state = lambda: live_updates.append(True)
-    controller.debug = lambda *_args: None
-
+def test_user_live_request_programs_and_starts_preview_daq(
+    demo_core, mock_app, mock_microscope, opm_config_factory
+) -> None:
+    """Exercise the production preview callback and its actual SDK outputs."""
+    load_demo_live_controls(demo_core)
+    demo_core.setExposure(150)
+    controller, _ = mock_app(opm_config_factory(mode="projection"))
+    devices = mock_microscope(controller)
+    daq = devices.daq
     controller.setup_preview_mode_callback()
 
-    assert live_updates == [True]
-    controller.mmc.clearCircularBuffer.assert_called_once_with()
     assert daq.programmed()
     assert daq.running()
-    assert all(task.valid and task.running for task in daq.tasks)
+    assert daq.channel_states == [False, True, False, False, False]
+    clock = devices.drivers.daq.expose(demo_core.getExposure())
+    assert list(np.flatnonzero(clock.rising)) == [1]
+    assert not clock.falling.any()
 
 
 def test_live_preview_avoids_reentrant_qt_event_processing() -> None:

@@ -22,7 +22,6 @@ import tensorstore as ts
 from useq import AbsolutePosition, CustomAction, GridFromEdges, MDAEvent, MDASequence
 
 from opm_v2.hardware.AOMirror import AOMirror
-from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
 from tests._hardware_mocks import DemoCore
@@ -254,12 +253,12 @@ class SimulatedAcquisitionHardware:
     ----------
     mirror : AOMirror
         Singleton-backed simulated adaptive-optics mirror.
-    daq : MockOPMNIDAQ
+    daq : OPMNIDAQ
         Singleton-backed simulated waveform controller.
     """
 
     mirror: AOMirror
-    daq: MockOPMNIDAQ
+    daq: OPMNIDAQ
 
 
 @dataclass(frozen=True)
@@ -895,7 +894,7 @@ def simulated_acquisition_hardware() -> SimulatedAcquisitionHardware:
     """
     hardware = SimulatedAcquisitionHardware(
         mirror=AOMirror(simulate=True),
-        daq=MockOPMNIDAQ(),
+        daq=OPMNIDAQ(simulate=True),
     )
     assert AOMirror.instance() is hardware.mirror
     assert OPMNIDAQ.instance() is hardware.daq

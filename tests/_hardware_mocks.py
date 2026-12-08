@@ -257,9 +257,12 @@ class DAQTask:
 
     def __exit__(self, *_):
         self.running = False
+        self.cleared = True
 
     def _record(self, method, args=()):
         self.driver.commands.append((self.name, method))
+        if self.cleared:
+            raise self.driver.DAQmxFunctions.InvalidTaskError("cleared task")
         if self.driver.failure == (self.name, method):
             raise self.driver.DAQmxFunctions.InvalidTaskError("injected task failure")
         if args:
@@ -280,7 +283,6 @@ class DAQTask:
 
     def StartTask(self):
         self._record("StartTask")
-        assert not self.cleared
         self.running = True
         if self.name == "TaskDO":
             self.driver.camera_edges = 0
@@ -303,13 +305,16 @@ class DAQDriver:
         self.tasks = []
         self.commands = []
         self.failure = None
+        self.hold_reset = False
+        self.reset_in_progress = False
+        self.task_attempts = []
         self.galvos = np.zeros(2)
         self.digital = np.zeros(8, dtype=np.uint8)
         self.camera_edges = 0
         self.DAQmxFunctions = SimpleNamespace(
             InvalidTaskError=type("InvalidTaskError", (RuntimeError,), {})
         )
-        self.DAQmxResetDevice = MagicMock()
+        self.DAQmxResetDevice = MagicMock(side_effect=self._reset_device)
         for name in (
             "Volts",
             "ChanForAllLines",
@@ -323,7 +328,22 @@ class DAQDriver:
         ):
             setattr(self, "DAQmx_Val_" + name, name)
 
+    def _reset_device(self, name):
+        assert name == self.name
+        for task in self.tasks:
+            task.cleared = True
+            task.running = False
+        self.galvos[:] = 0
+        self.digital[:] = 0
+        self.reset_in_progress = self.hold_reset
+        self.hold_reset = False
+
     def Task(self, name):
+        self.task_attempts.append(name)
+        if self.reset_in_progress:
+            raise self.DAQmxFunctions.InvalidTaskError(
+                "Device not available for routing (-89130)"
+            )
         task = DAQTask(self, name)
         self.tasks.append(task)
         return task

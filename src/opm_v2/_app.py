@@ -53,7 +53,6 @@ from opm_v2.engine.setup_events import (
 )
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.ElveFlow import OB1Controller
-from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.PicardShutter import PicardShutter
 from opm_v2.utils.coverslip import (
@@ -1494,28 +1493,26 @@ class OPMAppController:
         # NIDAQ
         # ------------------------------------------------------------------------------#
 
-        daq_type = MockOPMNIDAQ if self.simulate_hardware else OPMNIDAQ
-        self.opm_nidaq = daq_type(
+        self.opm_nidaq = OPMNIDAQ(
             name=str(self.config["NIDAQ"]["name"]),
             scan_type=str(self.config["NIDAQ"]["scan_type"]),
             exposure_ms=float(self.config["Camera"]["exposure_ms"]),
             laser_blanking=bool(self.config["acq_config"]["DAQ"]["laser_blanking"]),
             image_mirror_calibration=float(
-                str(self.config["NIDAQ"]["image_mirror_calibration"])
+                self.config["NIDAQ"]["image_mirror_calibration"]
             ),
             projection_mirror_calibration=float(
-                str(self.config["NIDAQ"]["projection_mirror_calibration"])
+                self.config["NIDAQ"]["projection_mirror_calibration"]
             ),
             image_mirror_neutral_v=float(
-                str(self.config["NIDAQ"]["image_mirror_neutral_v"])
+                self.config["NIDAQ"]["image_mirror_neutral_v"]
             ),
             projection_mirror_neutral_v=float(
-                str(self.config["NIDAQ"]["projection_mirror_neutral_v"])
+                self.config["NIDAQ"]["projection_mirror_neutral_v"]
             ),
-            image_mirror_step_um=float(
-                str(self.config["NIDAQ"]["image_mirror_step_um"])
-            ),
+            image_mirror_step_um=float(self.config["NIDAQ"]["image_mirror_step_um"]),
             verbose=bool(self.config["NIDAQ"]["verbose"]),
+            simulate=self.simulate_hardware,
         )
         self.opm_nidaq.reset()
 
