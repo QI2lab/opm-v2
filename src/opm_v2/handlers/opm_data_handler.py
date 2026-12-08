@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 import itertools
-import json
-from collections.abc import Callable, Mapping, Sequence
-from enum import Enum
-from os import PathLike
 from pathlib import Path
 from threading import Condition
 from time import monotonic
@@ -25,8 +21,12 @@ from ome_writers import (
 from opm_v2.engine.debug_printing import info
 from opm_v2.engine.opm_custom_events import TILE_RETRY_ATTEMPT_METADATA_KEY
 from opm_v2.handlers.live_acquisition import LiveAcquisitionPublisher
+from opm_v2.utils.metadata_serialization import json_metadata
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+    from os import PathLike
+
     from pymmcore_plus.metadata import FrameMetaV1, SummaryMetaV1
     from useq import MDAEvent, MDASequence
 
@@ -733,8 +733,12 @@ class OpmDataHandler:
             {
                 "index_sizes": dict(self.index_sizes),
                 "acquisition_order": list(self.acquisition_order),
-                "summary_metadata": _json_safe(self._summary_meta),
-                "configuration": _json_safe(self._acquisition_metadata),
+                "summary_metadata": json_metadata(
+                    self._summary_meta, stringify_unknown=True
+                ),
+                "configuration": json_metadata(
+                    self._acquisition_metadata, stringify_unknown=True
+                ),
                 "storage_backend": "tensorstore",
                 "time_chunk_size": self._resolved_time_chunk_size,
             },
@@ -908,42 +912,10 @@ class OpmDataHandler:
                 }
             )
         if event.metadata:
-            result["event_metadata"] = _json_safe(event.metadata)
+            result["event_metadata"] = json_metadata(
+                event.metadata, stringify_unknown=True
+            )
         return result
-
-
-def _json_safe(value: Any) -> Any:
-    """Convert a value to a JSON-compatible object.
-
-    Parameters
-    ----------
-    value : Any
-        Arbitrary metadata value.
-
-    Returns
-    -------
-    Any
-        Equivalent value containing only JSON-compatible types.
-    """
-    if hasattr(value, "model_dump"):
-        return _json_safe(value.model_dump(mode="json", exclude_unset=True))
-    if isinstance(value, np.ndarray):
-        return _json_safe(value.tolist())
-    if isinstance(value, np.generic):
-        return _json_safe(value.item())
-    if isinstance(value, Enum):
-        return _json_safe(value.value)
-    if isinstance(value, PathLike):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return [_json_safe(item) for item in value]
-    try:
-        json.dumps(value)
-    except TypeError:
-        return str(value)
-    return value
 
 
 def _optional_float(value: Any) -> float | None:

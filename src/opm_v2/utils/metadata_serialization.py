@@ -1,47 +1,49 @@
-"""Convert scientific metadata to the native JSON types used by Zarr."""
+"""Normalize scientific metadata for JSON and Zarr attributes."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from os import PathLike
 from typing import TYPE_CHECKING
+
+import numpy as np
+from pymmcore_plus.metadata import to_builtins
 
 if TYPE_CHECKING:
     from typing import Any
 
 
-import json
-from pathlib import Path
+def json_metadata(value: Any, *, stringify_unknown: bool = False) -> Any:
+    """Extend MMCore's serializer with NumPy arrays and paths.
 
-import numpy as np
-
-
-def _json_default(value: object) -> Any:
-    """Convert NumPy values and filesystem paths for the JSON encoder.
-
-    Returns
-    -------
-    object
-        Native scalar, list, or path string.
-
-    Raises
-    ------
-    TypeError
-        If the value has no supported metadata representation.
+    AO records are strict; the acquisition writer can retain diagnostic values
+    that have no JSON representation as strings.
     """
-    if isinstance(value, np.generic):
-        return value.item()
     if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, Path):
+        value = value.tolist()
+    elif isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, PathLike):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {
+            str(key): json_metadata(item, stringify_unknown=stringify_unknown)
+            for key, item in value.items()
+        }
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [
+            json_metadata(item, stringify_unknown=stringify_unknown) for item in value
+        ]
+    if type(value) in (str, int, float, bool, type(None)):
+        return value
+    if not isinstance(value, (bytes, bytearray)):
+        try:
+            converted = to_builtins(value)
+        except (NotImplementedError, TypeError, ValueError):
+            pass
+        else:
+            if converted is not value:
+                return json_metadata(converted, stringify_unknown=stringify_unknown)
+    if stringify_unknown:
         return str(value)
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-
-
-def json_metadata(value: dict) -> dict:
-    """Validate and copy nested metadata into native JSON types before writing.
-
-    Returns
-    -------
-    dict
-        Serializable metadata, without modifying the caller's arrays or dicts.
-    """
-    return json.loads(json.dumps(value, default=_json_default))
