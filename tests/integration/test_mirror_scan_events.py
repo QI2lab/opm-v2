@@ -133,6 +133,25 @@ def test_mirror_camera_order_follows_interleaving(
     assert mirror_positions[0, 0] != mirror_positions[1, 0]
 
 
+def test_mirror_timepoints_revisit_all_stage_tiles(
+    demo_core, workspace_tmp_path, opm_config_factory, simulated_acquisition_hardware
+):
+    positions = [(1, 2, 3), (4, 5, 6)]
+    events, handler = setup_mirrorscan(
+        demo_core,
+        opm_config_factory(mode="mirror"),
+        MDASequence(stage_positions=positions, time_plan={"interval": 0, "loops": 3}),
+        workspace_tmp_path / "tiles.ome.zarr",
+    )
+    moves = [
+        event
+        for event in events
+        if getattr(event.action, "name", None) == ACTION_STAGE_MOVE
+    ]
+    assert [(event.x_pos, event.y_pos, event.z_pos) for event in moves] == positions * 3
+    handler.close()
+
+
 @pytest.mark.parametrize(("scan_steps", "expected_time_chunk"), [(5, 16), (10, 13)])
 def test_fast_single_channel_mirror_series_uses_bounded_temporal_chunks(
     demo_core,

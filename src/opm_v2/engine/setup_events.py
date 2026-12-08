@@ -2307,8 +2307,6 @@ def setup_mirrorscan(
             initial_stage_event = create_stage_event(stage_positions[0])
             opm_events.append(initial_stage_event)
 
-            need_to_setup_stage = n_stage_positions > 1
-
             # Create 'start' optimization events
 
             if o2o3_mode == "once at start":
@@ -2334,7 +2332,7 @@ def setup_mirrorscan(
             )
 
             # Move stage to position
-            if (need_to_setup_stage and pos_idx != 0) or ran_z_grid:
+            if (n_stage_positions > 1 and (time_idx > 0 or pos_idx > 0)) or ran_z_grid:
                 stage_event = create_stage_event(stage_positions[pos_idx])
                 opm_events.append(stage_event)
 
