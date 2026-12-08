@@ -111,3 +111,13 @@ def test_apply_timepoint_timing_only_updates_first_timepoint_event() -> None:
     assert events[1].min_start_time == 2.5
     assert events[1].reset_event_timer is True
     assert events[2].min_start_time is None
+
+
+def test_absolute_grid_ignores_native_z_only_position():
+    sequence = MDASequence(
+        grid_plan=GridFromEdges(left=10, right=20, top=30, bottom=0),
+        stage_positions=[AbsolutePosition(z=7)],
+    )
+    plans = get_sequence_plans(sequence)
+    assert plans["positions"] == []
+    assert plans["grid"]["bottom"] == 0 and plans["grid"]["top"] == 30

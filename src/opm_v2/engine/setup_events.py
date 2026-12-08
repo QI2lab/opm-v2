@@ -841,7 +841,11 @@ def get_sequence_plans(sequence: MDASequence) -> dict:
     return {
         "grid": sequence_dict["grid_plan"],
         "time": sequence_dict["time_plan"],
-        "positions": sequence_dict["stage_positions"],
+        # An absolute grid owns XY. MDAWidget may supply a synthetic position
+        # with only Z populated when its Positions tab is unchecked.
+        "positions": []
+        if sequence.grid_plan is not None
+        else sequence_dict["stage_positions"],
         "z": sequence_dict["z_plan"],
     }
 
