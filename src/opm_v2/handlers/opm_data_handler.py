@@ -173,7 +173,7 @@ class OpmDataHandler:
         Returns
         -------
         bool
-            ``True`` only after ``sequenceCanceled`` is received.
+            ``True`` after cancellation has been finalized.
         """
         return self._was_canceled
 
@@ -250,12 +250,7 @@ class OpmDataHandler:
             with self._write_condition:
                 self._write_error = exc
                 self._write_condition.notify_all()
-            self._publish_terminal(
-                "errored",
-                frames_saved=self._next_frame,
-                frames_expected=self._frame_count,
-                error=str(exc),
-            )
+            self._publish_terminal("errored", error=str(exc))
             raise
         else:
             with self._write_condition:
@@ -541,42 +536,47 @@ class OpmDataHandler:
             mirror._dirty = True
 
     def sequenceFinished(self, _sequence: MDASequence | None) -> None:
-        """Close the writer after successful sequence completion.
+        """Finalize the writer when the MDA runner finishes."""
+        self._finish()
 
-        Parameters
-        ----------
-        _sequence : MDASequence
-            Completed sequence.
+    def sequenceCanceled(self, _sequence: MDASequence | None) -> None:
+        """Finalize the writer after sequence cancellation."""
+        self._finish("canceled")
 
-        """
+    def finalize_pending(self) -> None:
+        """Finalize after the MDA worker exits if its terminal callback was lost."""
+        self._finish()
+
+    def _finish(self, reason: str | None = None) -> None:
+        """Close storage and record the terminal outcome."""
+        # pymmcore-plus emits sequenceCanceled followed by sequenceFinished.
+        # Both signals and the worker-exit fallback share finalization.
+        if self._is_finalized or self._was_canceled:
+            return
         try:
             self.close()
         except Exception as exc:
-            self._publish_terminal(
-                "errored",
-                frames_saved=self._next_frame,
-                frames_expected=self._frame_count,
-                error=str(exc),
-            )
+            self._publish_terminal("errored", error=str(exc))
             raise
-        # pymmcore-plus emits sequenceCanceled followed by sequenceFinished.
-        # A cooperative STOP intentionally leaves the planned array incomplete,
-        # so cancellation owns finalization and must not trigger the missing-frame
-        # error used for unexpectedly truncated acquisitions.
-        if self._was_canceled:
+        # A frame-write error may already have published a terminal record,
+        # but the stream still needs to be closed.
+        if self._publisher is not None and self._publisher.terminal_event is not None:
             return
-        finish_reason = (
-            self._finish_reason_getter()
-            if self._finish_reason_getter is not None
-            else None
-        )
-        if str(finish_reason).casefold().endswith("errored"):
-            self._is_finalized = False
-            self._publish_terminal(
-                "errored",
-                frames_saved=self._next_frame,
-                frames_expected=self._frame_count,
+        if reason is None:
+            reason = str(
+                self._finish_reason_getter() if self._finish_reason_getter else None
+            ).casefold()
+        if reason.endswith("canceled"):
+            self._was_canceled = True
+            self._publish_terminal("canceled")
+            info(
+                "OPM IMAGE ACQUISITION CANCELED",
+                f"Frames saved: {self._next_frame} of {self._frame_count}",
+                f"Output: {self.path}",
             )
+            return
+        if reason.endswith("errored"):
+            self._publish_terminal("errored")
             info(
                 "OPM IMAGE ACQUISITION ERRORED",
                 f"Frames saved: {self._next_frame} of {self._frame_count}",
@@ -588,74 +588,25 @@ class OpmDataHandler:
                 "OPM acquisition finished with "
                 f"{self._next_frame} of {self._frame_count} expected frames"
             )
-            self._publish_terminal(
-                "errored",
-                frames_saved=self._next_frame,
-                frames_expected=self._frame_count,
-                error=str(error),
-            )
+            self._publish_terminal("errored", error=str(error))
             raise error
         self._is_finalized = True
-        self._publish_terminal(
-            "completed",
-            frames_saved=self._next_frame,
-            frames_expected=self._frame_count,
-        )
+        self._publish_terminal("completed")
         info(
             "OPM IMAGE ACQUISITION COMPLETE",
             f"Frames saved: {self._next_frame}",
             f"Output: {self.path}",
         )
 
-    def sequenceCanceled(self, _sequence: MDASequence | None) -> None:
-        """Close the writer after sequence cancellation.
-
-        Parameters
-        ----------
-        _sequence : MDASequence
-            Canceled sequence.
-        """
-        try:
-            self.close()
-        except Exception as exc:
-            self._publish_terminal(
-                "errored",
-                frames_saved=self._next_frame,
-                frames_expected=self._frame_count,
-                error=str(exc),
-            )
-            raise
-        self._is_finalized = False
-        self._was_canceled = True
-        self._publish_terminal(
-            "canceled",
-            frames_saved=self._next_frame,
-            frames_expected=self._frame_count,
-        )
-        info(
-            "OPM IMAGE ACQUISITION CANCELED",
-            f"Frames saved: {self._next_frame} of {self._frame_count}",
-            f"Output: {self.path}",
-        )
-
     def _publish_terminal(self, event: str, **diagnostics: Any) -> None:
         """Publish one terminal lifecycle event when sidecars are enabled."""
         if self._publisher is not None:
-            self._publisher.terminal(event, **diagnostics)
-
-    def finalize_pending(self) -> None:
-        """Finalize after the MDA worker exits if its terminal callback was lost."""
-        if self._is_finalized or self._was_canceled:
-            return
-        if self._publisher is not None and self._publisher.terminal_event is not None:
-            return
-        finish_reason = (
-            self._finish_reason_getter() if self._finish_reason_getter else None
-        )
-        if str(finish_reason).casefold().endswith("canceled"):
-            self.sequenceCanceled(None)
-        else:
-            self.sequenceFinished(None)
+            self._publisher.terminal(
+                event,
+                frames_saved=self._next_frame,
+                frames_expected=self._frame_count,
+                **diagnostics,
+            )
 
     def close(self) -> None:
         """Flush and close the active ome-writers stream."""
