@@ -67,10 +67,16 @@ correction and its mirror reference. **AO mode** controls when optimization runs
 | --- | --- |
 | **use starting correction** | The acquisition's fixed starting correction. |
 | **previous AO result** | The last completed AO result, including across timepoints. |
-| **corresponding position in previous Z layer** | The result for the same tile or grid point in the preceding layer. History resets at each timepoint; a missing result stops AO. |
+| **corresponding position in previous Z layer** | The result for the same tile or grid point and timepoint in the preceding layer. A missing result stops AO. |
 
 Each acquisition starts a new correction history. Changing **Sequential
 correction** does not move the mirror.
+
+Zero-interval mirror and timelapse image series run per-timepoint AO and O2–O3
+autofocus at the start instead of interrupting the image block. With a nonzero
+interval, timelapse runs them at each timepoint of the current mirror plane.
+Timelapse grid modes optimize per position; fluidics rounds require projection,
+mirror, or stage mode.
 
 **AO Metric Accept** controls valid fitted updates:
 

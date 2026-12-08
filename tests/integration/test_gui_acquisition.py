@@ -127,8 +127,9 @@ def assert_physical_frames(devices, recorder, scenario, powers):
             np.testing.assert_allclose(galvos, devices.galvo_neutral[None])
 
 
+@pytest.mark.parametrize("focus_now", [False, True], ids=["ao-only", "focus-then-ao"])
 def test_optimize_now_button_runs_the_production_optimizer(
-    ao_app, qtbot, workspace_tmp_path, mock_microscope
+    ao_app, qtbot, workspace_tmp_path, mock_microscope, focus_now
 ):
     controller, _ = ao_app
     devices = mock_microscope(controller)
@@ -137,6 +138,9 @@ def test_optimize_now_button_runs_the_production_optimizer(
     settings.cmbx_ao_daq_mode.setCurrentText("2d")
     settings.cmbx_ao_modes.setCurrentText("focusing only")
     settings.spbx_num_iterations.setValue(2)
+    if focus_now:
+        settings.cmbx_o2o3_mode.setCurrentText("optimize now")
+        controller.mmc.setPosition(devices.o3, 1.2)
     settings.config["acq_config"]["AO"]["save_dir_path"] = str(workspace_tmp_path)
     controller.mda_widget.save_info.setChecked(False)
     with qtbot.waitSignal(controller.mmc.mda.events.sequenceFinished, timeout=30000):
@@ -151,6 +155,24 @@ def test_optimize_now_button_runs_the_production_optimizer(
         for m in devices.measurements[1:]
     )
     assert np.any(controller.opm_ao_mirror.optimized_modal_coeffs != 0)
+    assert not devices.frames and controller.data_handler is None
+    if focus_now:
+        alignment = [
+            index
+            for index, state in enumerate(devices.measurements)
+            if state.alignment_open
+        ]
+        assert alignment and alignment[-1] < len(devices.measurements) - 1
+        assert all(
+            state.alignment_open for state in devices.measurements[: alignment[-1] + 1]
+        )
+        assert all(
+            not state.alignment_open and state.clocked
+            for state in devices.measurements[alignment[-1] + 1 :]
+        )
+        assert controller.mmc.getPosition(devices.o3) == pytest.approx(
+            devices.focus_um, abs=0.1
+        )
     assert not devices.daq.running()
     assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
     stores = list(workspace_tmp_path.rglob("ao_results.zarr"))
@@ -319,16 +341,11 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
         assert (
             opm_metadata["acquisition_order"] == scenario["expected_acquisition_order"]
         )
-        storage_axes = [
-            axis["name"]
-            for axis in root_metadata["attributes"]["ome"]["multiscales"][0]["axes"]
-            if axis["name"] not in {"y", "x"}
-        ]
         qtbot.waitUntil(
             lambda: len(camera_frame_recorder.frames) == prod(stored_array.shape[:-2]),
             timeout=5000,
         )
-        camera_frame_recorder.assert_matches_store(stored_array, storage_axes)
+        camera_frame_recorder.assert_matches_dataset(output, read_tensorstore_array)
         qtbot.waitUntil(
             lambda: len(devices.frames) == len(camera_frame_recorder.events),
             timeout=5000,

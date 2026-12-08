@@ -381,7 +381,7 @@ class OPMEngineV2(MDAEngine):
         self._ao_corrections = None
         ao_config = self._config.get("acq_config", {}).get("AO", {})
         if not is_stage_explorer_preview and ao_config.get("ao_mode", "none") != "none":
-            self._ao_corrections = AOCorrectionHistory(self.AOMirror, ao_config)
+            self._ao_history(ao_config)
         speed_override = metadata.get(STAGE_MOVE_SPEED_METADATA_KEY, {})
         if isinstance(speed_override, Mapping):
             self._apply_stage_move_speeds(speed_override)
@@ -406,7 +406,12 @@ class OPMEngineV2(MDAEngine):
             Fixed acquisition seed and successfully completed corrections.
         """
         if self._ao_corrections is None:
-            self._ao_corrections = AOCorrectionHistory(self.AOMirror, settings)
+            self._ao_corrections = AOCorrectionHistory(
+                self.AOMirror,
+                settings,
+                time_major=self._config.get("acq_config", {}).get("opm_mode")
+                != "timelapse",
+            )
         return self._ao_corrections
 
     def _capture_stage_speeds(self) -> None:
@@ -1219,7 +1224,10 @@ class OPMEngineV2(MDAEngine):
             elif action_name == ACTION_AO_OPTIMIZE:
                 pos_idx = data_dict["AO"]["pos_idx"]
                 if data_dict["AO"]["apply_existing"]:
-                    self.AOMirror.apply_positions_array(int(pos_idx))
+                    if not self.AOMirror.apply_positions_array(int(pos_idx)):
+                        raise RuntimeError(
+                            f"Could not apply saved AO correction for acquisition position {pos_idx}"
+                        )
                     debug(
                         "AO MIRROR EXISTING POSITIONS",
                         f"pos: {int(pos_idx)}",

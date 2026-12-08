@@ -909,6 +909,19 @@ def _timepoint_plan(
     return 1, default_interval
 
 
+def _continuous_optimization_modes(ao_mode: str, o2o3_mode: str) -> tuple[str, str]:
+    """Move per-timepoint setup before a zero-interval image series."""
+    if "timepoint" in ao_mode:
+        ao_mode = "grid at start" if "grid" in ao_mode else "once at start"
+        warning("AO MODE UPDATED", "Zero interval selected; running AO at start.")
+    if "timepoint" in o2o3_mode:
+        o2o3_mode = "once at start"
+        warning(
+            "AF MODE UPDATED", "Zero interval selected; running autofocus at start."
+        )
+    return ao_mode, o2o3_mode
+
+
 def apply_opm_sample_depth_plan(
     stage_positions: list[dict[str, float]],
     *,
@@ -1011,10 +1024,8 @@ def get_channel_plan(
 
     Raises
     ------
-    Exception
-        If all configured laser powers are zero.
     ValueError
-        If the selected illumination has incompatible exposure times.
+        If laser powers are all zero or exposure times are incompatible.
     """
     mode_config = config["acq_config"][mode_key]
     channel_states = list(mode_config["channel_states"])
@@ -1050,7 +1061,7 @@ def get_channel_plan(
             channel_powers[index] = 0
 
     if sum(channel_powers) == 0:
-        raise Exception("All lasers set to 0!")
+        raise ValueError("All lasers set to 0!")
 
     active_indices = tuple(
         index for index, active in enumerate(channel_states) if active
@@ -1625,6 +1636,11 @@ def setup_timelapse(
     positions_config = acq_config["Positions"]
     ao_mode = acq_config["AO"]["ao_mode"]
     o2o3_mode = acq_config["o2o3_mode"]
+    if acq_config["fluidics"] != "none":
+        raise ValueError(
+            "Timelapse acquires each mirror plane's time series before moving to "
+            "the next plane. Fluidics rounds require projection, mirror, or stage mode."
+        )
 
     camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
@@ -1675,6 +1691,10 @@ def setup_timelapse(
 
     if mda_time_plan is None:
         raise ValueError("Timelapse mode requires an MDA Time plan")
+    n_time_steps = mda_time_plan["loops"]
+    time_interval = float(mda_time_plan["interval"])
+    if time_interval == 0:
+        ao_mode, o2o3_mode = _continuous_optimization_modes(ao_mode, o2o3_mode)
 
     # Create custom events
 
@@ -1705,12 +1725,6 @@ def setup_timelapse(
             )
         ao_root_dir = output.parent / Path(f"{output.stem}_ao_results")
         ao_root_dir.mkdir(exist_ok=True)
-
-    # Compile tine points and positions from active MDA tabs and config
-
-    # Get time points
-    n_time_steps = mda_time_plan["loops"]
-    time_interval = float(mda_time_plan["interval"])
 
     # estimate the timeloop duration
     estimated_loop_duration_s = (
@@ -1747,6 +1761,8 @@ def setup_timelapse(
     if not stage_positions:
         raise ValueError("Timelapse spatial planning produced no stage positions")
     n_stage_positions = len(stage_positions)
+    if ao_mode != "none":
+        AOmirror_setup.n_positions = n_stage_positions
     spatial_plan = resolved_spatial_plan_summary(
         mda_positions_plan=mda_positions_plan,
         stage_positions=stage_positions,
@@ -1772,10 +1788,15 @@ def setup_timelapse(
 
     if o2o3_mode == "once at start":
         opm_events.append(o2o3_event)
+    ao_mirror_update = create_ao_mirror_update_event(
+        mirror_coeffs=AOmirror_setup.current_coeffs.copy()
+    )
     if ao_mode == "once at start":
         current_ao_dir = ao_root_dir / Path("start_ao_optimize")
         current_ao_event = create_ao_optimize_event(config, current_ao_dir)
         opm_events.append(current_ao_event)
+        ao_mirror_update = current_ao_event.model_copy(deep=True)
+        ao_mirror_update.action.data["AO"]["apply_existing"] = True
 
     # setup np x 1C x nT x nZ mirror-based AO-OPM acquisition event structure
 
@@ -1789,6 +1810,7 @@ def setup_timelapse(
         f"update AO mid loop: {update_ao_mirror_mid_loop}",
     )
 
+    timed_setup = ao_mode == "at timepoints" or o2o3_mode == "per timepoint"
     for pos_idx in trange(n_stage_positions, desc="Stage positions:", leave=True):
         if pos_idx > 0:
             opm_events.append(create_stage_event(stage_positions[pos_idx]))
@@ -1801,39 +1823,40 @@ def setup_timelapse(
             daq_move_event = create_daq_move_event(mirror_voltages[scan_idx])
             opm_events.append(daq_move_event)
 
-            # Check for optimization per position (Stage or Mirror),
-            # or update the AO mirror state
-            # NOTE: Currently, the AO is running every Stage and Mirror Position
-            #       Because the time for a single Mirror scan can be hours long.
-            if o2o3_mode == "per xyz position":
-                opm_events.append(o2o3_event)
-            if ao_mode == "at xyz position":
-                current_ao_dir = ao_root_dir / Path(
-                    f"stage_pos_{pos_idx}_scan_pos_{scan_idx}_ao_optimize"
-                )
-                current_ao_event = create_ao_optimize_event(config, current_ao_dir)
-                current_ao_event.action.data["AO"]["pos_idx"] = int(pos_idx)
-                current_ao_event.action.data["AO"]["scan_idx"] = int(scan_idx)
-                opm_events.append(current_ao_event)
-            else:
-                current_coeffs = AOmirror_setup.current_coeffs.copy()
-                ao_mirror_update = create_ao_mirror_update_event(
-                    mirror_coeffs=current_coeffs
-                )
-                opm_events.append(ao_mirror_update)
-
-            # acquire sequenced timelapse images
-            # Update daq to perform a 2d scan
-            opm_events.append(daq_event)
             for time_idx in trange(n_time_steps, desc="Timepoints:", leave=False):
                 timepoint_start_index = len(opm_events)
-                # Check for AO update mid loop
-                if update_ao_mirror_mid_loop and time_idx == int(n_time_steps // 2):
-                    current_coeffs = AOmirror_setup.current_coeffs.copy()
-                    ao_mirror_update = create_ao_mirror_update_event(
-                        mirror_coeffs=current_coeffs
+                first = time_idx == 0
+                if o2o3_mode == "per timepoint" or (
+                    first and o2o3_mode == "per xyz position"
+                ):
+                    opm_events.append(o2o3_event)
+                if ao_mode == "at timepoints" or (
+                    first and ao_mode == "at xyz position"
+                ):
+                    dirname = f"stage_pos_{pos_idx}_scan_pos_{scan_idx}"
+                    if ao_mode == "at timepoints":
+                        dirname += f"_time_{time_idx}"
+                    current_ao_event = create_ao_optimize_event(
+                        config, ao_root_dir / f"{dirname}_ao_optimize"
                     )
-                    opm_events.append(ao_mirror_update)
+                    current_ao_event.action.data["AO"].update(
+                        pos_idx=int(pos_idx),
+                        scan_idx=int(scan_idx),
+                        time_idx=int(time_idx),
+                    )
+                    opm_events.append(current_ao_event)
+                    ao_mirror_update = current_ao_event.model_copy(deep=True)
+                    ao_mirror_update.action.data["AO"]["apply_existing"] = True
+                elif first or (
+                    update_ao_mirror_mid_loop and time_idx == n_time_steps // 2
+                ):
+                    opm_events.append(ao_mirror_update.model_copy(deep=True))
+                if first or timed_setup:
+                    opm_events.append(daq_event)
+                if first and not timed_setup:
+                    # Static setup is outside the timed series; start its clock
+                    # at the first exposure as before.
+                    timepoint_start_index = len(opm_events)
 
                 # Create the timelapse image events
                 for chan_idx in range(n_active_channels):
@@ -1947,7 +1970,7 @@ def setup_projection(
     mda_positions_plan = sequence_plans["positions"]
 
     if (mda_grid_plan is None) and (mda_positions_plan is None):
-        raise Exception("Must select MDA grid or Positions plan")
+        raise ValueError("Must select MDA grid or Positions plan")
 
     stage_positions, sample_depths_um = _resolve_image_positions(
         mmc, config, sequence_plans, camera_crop_x, camera_crop_y, pixel_size_um
@@ -2187,7 +2210,7 @@ def setup_mirrorscan(
     mda_positions_plan = sequence_plans["positions"]
 
     if (mda_grid_plan is None) and (mda_positions_plan is None):
-        raise Exception("Must select MDA grid or positions plan for mirror scanning")
+        raise ValueError("Must select MDA grid or positions plan for mirror scanning")
 
     # Create DAQ event
     # Keep every scan plane paired with all its camera channels.
@@ -2213,20 +2236,7 @@ def setup_mirrorscan(
 
     if time_interval == 0:
         need_to_setup_daq = False
-        if "timepoint" in ao_mode:
-            ao_mode = "grid at start" if "grid" in ao_mode else "once at start"
-            warning(
-                "AO MODE UPDATED",
-                "AO mode is set to timepoint, but 0 interval was selected.",
-                "Running AO at start.",
-            )
-        if "timepoint" in o2o3_mode:
-            o2o3_mode = "once at start"
-            warning(
-                "AF MODE UPDATED",
-                "AF mode is set to timepoint, but 0 interval was selected.",
-                "Running autofocus at start.",
-            )
+        ao_mode, o2o3_mode = _continuous_optimization_modes(ao_mode, o2o3_mode)
     else:
         need_to_setup_daq = True
     stage_positions, sample_depths_um = _resolve_image_positions(
@@ -2462,7 +2472,7 @@ def setup_stagescan(
     mda_z_plan = sequence_plans["z"]
 
     if (mda_grid_plan is None) and (mda_positions_plan is None):
-        raise Exception("Must select MDA grid or positions plan for stage scanning")
+        raise ValueError("Must select MDA grid or positions plan for stage scanning")
 
     # Create DAQ event
     daq_event = _imaging_daq_event(

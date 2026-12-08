@@ -144,6 +144,7 @@ class SimulatedOPMDevices:
         )
         self.target_voltage = drivers.mirror.system_flat.copy()
         self.target_voltage[:32] += 0.0008
+        self.wavefront_target = lambda _xyz: self.target_voltage
         self.properties = {
             (self.xy, "MotorSpeedX-S(mm/s)"): "1.0",
             (self.xy, "MotorSpeedY-S(mm/s)"): "1.0",
@@ -396,7 +397,9 @@ class SimulatedOPMDevices:
             loss = focus_loss
         else:
             loss = focus_loss + float(
-                np.sum(((state.voltage - self.target_voltage) / 0.01) ** 2)
+                np.sum(
+                    ((state.voltage - self.wavefront_target(state.xyz_um)) / 0.01) ** 2
+                )
             )
             if self.sample is not None:
                 galvo_um = (state.clock.galvos - self.galvo_neutral) / np.array(

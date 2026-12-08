@@ -455,25 +455,66 @@ class CameraFrameRecorder:
         self.events.append(event.model_copy(deep=True))
         self.metadata.append(deepcopy(dict(_meta)))
 
-    def assert_matches_store(
-        self, array: np.ndarray, storage_axes: Sequence[str]
-    ) -> None:
-        """Assert every delivered camera frame occupies its indexed store position.
-
-        Parameters
-        ----------
-        array : np.ndarray
-            Materialized TensorStore OME-Zarr array.
-        storage_axes : Sequence[str]
-            OME axes preceding the array's spatial ``y`` and ``x`` axes.
-        """
+    def assert_matches_dataset(self, output: Path, read_array: Callable) -> None:
+        """Check complete, unique image indices and pixels in every position store."""
+        ome = output / "OME" / "zarr.json"
+        paths = (
+            [
+                output / name
+                for name in json.loads(ome.read_text())["attributes"]["ome"]["series"]
+            ]
+            if ome.exists()
+            else [output]
+        )
         assert len(self.frames) == len(self.events)
-        assert len(self.frames) == int(np.prod(array.shape[:-2]))
-        for frame, event in zip(self.frames, self.events, strict=True):
-            omitted_axes = set(event.index) - set(storage_axes)
-            assert all(int(event.index[axis]) == 0 for axis in omitted_axes)
-            output_index = tuple(int(event.index[axis]) for axis in storage_axes)
-            np.testing.assert_array_equal(array[output_index], frame)
+        assert {event.index["p"] for event in self.events} == set(range(len(paths)))
+        for p, path in enumerate(paths):
+            array = read_array(path / "0")
+            attrs = json.loads((path / "zarr.json").read_text())["attributes"]
+            axes = [
+                axis["name"] for axis in attrs["ome"]["multiscales"][0]["axes"][:-2]
+            ]
+            frames = [
+                (image, event)
+                for image, event in zip(self.frames, self.events, strict=True)
+                if event.index["p"] == p
+            ]
+            assert all(
+                event.index[axis] == 0
+                for _, event in frames
+                for axis in set(event.index) - set(axes) - {"p"}
+            )
+            indices = [tuple(event.index[axis] for axis in axes) for _, event in frames]
+            assert len(indices) == len(set(indices)) == int(np.prod(array.shape[:-2]))
+            assert set(indices) == set(np.ndindex(array.shape[:-2]))
+            stored = attrs["ome_writers"]["frame_metadata"]
+            assert [item["event_index"] for item in stored] == [
+                dict(event.index) for _, event in frames
+            ]
+            for (image, _), index in zip(frames, indices, strict=True):
+                np.testing.assert_array_equal(array[index], image)
+
+
+def run_saved_acquisition(controller, qtbot, sequence, output: Path, *, timeout=30000):
+    """Dispatch from the real Run button and wait for completed hardware and storage."""
+    from pymmcore_gui._qt.QtCore import Qt
+
+    core = controller.mmc
+    settings = controller.opm_settings_widget
+    controller.mda_widget.setValue(sequence)
+    controller.mda_widget.save_info.setValue(output)
+    started = []
+    core.mda.events.eventStarted.connect(started.append)
+    try:
+        with qtbot.waitSignal(core.mda.events.sequenceFinished, timeout=timeout):
+            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=5000)
+        assert core.mda.status.finish_reason.name == "COMPLETED"
+        qtbot.waitUntil(lambda: controller.data_handler.is_finalized, timeout=5000)
+        assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
+    finally:
+        core.mda.events.eventStarted.disconnect(started.append)
+    return started
 
 
 @pytest.fixture
@@ -492,7 +533,8 @@ def workspace_tmp_path(request: pytest.FixtureRequest) -> Path:
     """
     test_name = request.node.name.replace("[", "_").replace("]", "_")
     node_hash = hashlib.sha1(request.node.nodeid.encode()).hexdigest()[:8]
-    short_name = f"{test_name[:36]}_{node_hash}"
+    # Leave room for nested AO journals and Zarr's atomic temporary filename.
+    short_name = f"{test_name.removeprefix('test_')[:12]}_{node_hash}"
     path = Path.cwd() / ".pytest_tmp" / TEST_RUN_ID / short_name
     path.mkdir(parents=True, exist_ok=True)
     return path

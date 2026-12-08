@@ -23,7 +23,9 @@ SEQUENTIAL_CORRECTIONS = [USE_START, PREVIOUS_AO, PREVIOUS_Z]
 class AOCorrectionHistory:
     """Own a fixed starting correction and completed results for one acquisition."""
 
-    def __init__(self, mirror: AOMirror, config: dict) -> None:
+    def __init__(
+        self, mirror: AOMirror, config: dict, *, time_major: bool = True
+    ) -> None:
         self.settings = {
             "starting_correction": config["starting_correction"],
             "sequential_correction": config["sequential_correction"],
@@ -43,6 +45,7 @@ class AOCorrectionHistory:
         )
         self._latest: NDArray | None = None
         self._positions: dict[tuple[int, int, Hashable], NDArray] = {}
+        self._time_major = time_major
 
     def initializer(
         self, *, time_idx: int = 0, z_idx: int = 0, position: Hashable = 0
@@ -107,10 +110,10 @@ class AOCorrectionHistory:
             raise ValueError("Invalid completed AO coefficients")
         self._latest = coefficients.copy()
         if self.settings["sequential_correction"] == PREVIOUS_Z:
-            # Retain only this timepoint's current and preceding layers.
+            # Plane-first timelapses revisit time indices at the next layer.
             self._positions = {
                 key: value
                 for key, value in self._positions.items()
-                if key[0] == time_idx and key[1] >= z_idx - 1
+                if (not self._time_major or key[0] == time_idx) and key[1] >= z_idx - 1
             }
             self._positions[(time_idx, z_idx, position)] = coefficients.copy()
