@@ -1418,7 +1418,7 @@ def apply_timepoint_timing(
 
 
 class AOEventScheduler:
-    """Schedule AO optimizations and saved corrections for spatial acquisitions."""
+    """Schedule AO, focus, and position setup for spatial acquisitions."""
 
     def __init__(self, config: dict, output: Path) -> None:
         """Initialize the AO schedule and its reusable event template.
@@ -1433,6 +1433,14 @@ class AOEventScheduler:
         self.ao_mode = config["acq_config"]["AO"]["ao_mode"]
         self._projection = config["acq_config"]["opm_mode"] == "projection"
         self._interval = 6 if self._projection else 1
+        if self._projection:
+            mirror = AOMirror.instance()
+            self._starting_coeffs = mirror.current_coeffs.copy()
+            debug(
+                "AO STARTING STATE",
+                f"coeffs: {self._starting_coeffs}",
+                f"volts: {mirror.current_voltage}",
+            )
         self.output_dir = output.parent
         self._event: MDAEvent | None = None
         self._z_groups: dict[int, tuple[int, list[int]]] = {}
@@ -1474,6 +1482,57 @@ class AOEventScheduler:
                     group[0]: (index, group) for index, group in enumerate(groups)
                 }
         AOMirror.instance().n_positions = len(stage_positions)
+
+    def append_timepoint_setup(
+        self,
+        events: list[MDAEvent],
+        autofocus_event: MDAEvent | None,
+        *,
+        time_idx: int,
+        n_time_steps: int,
+        time_interval: float,
+        fluidics_mode: str,
+        o2o3_mode: str,
+    ) -> None:
+        """Schedule each timepoint's setup in physical command order.
+
+        Parameters
+        ----------
+        events : list[MDAEvent]
+            Event list extended in place.
+        autofocus_event : MDAEvent or None
+            Prepared O2-O3 action when focus is enabled.
+        time_idx, n_time_steps : int
+            Current zero-based timepoint and total count.
+        time_interval : float
+            Native interval in seconds.
+        fluidics_mode, o2o3_mode : str
+            Effective fluidics and autofocus schedules.
+        """
+        if fluidics_mode != "none" and time_idx != 0:
+            events.append(create_fluidics_event(n_time_steps, time_idx))
+        if time_idx == 0:
+            first_position = self._stage_positions[0]
+            if not self._projection:
+                events.append(create_stage_event(first_position))
+            if o2o3_mode == "once at start":
+                events.append(autofocus_event)
+            if self._projection and self.ao_mode == "once at start":
+                middle_position = self._stage_positions[len(self._stage_positions) // 2]
+                events.append(create_stage_event(middle_position))
+            self.append_start(events)
+            if self._projection:
+                events.append(create_stage_event(first_position))
+        if o2o3_mode == "per timepoint":
+            events.append(autofocus_event)
+        self.append_timepoint_event(events, time_idx)
+        if self.ao_mode == "none" and (self._projection or time_interval > 0):
+            coeffs = (
+                self._starting_coeffs
+                if self._projection
+                else AOMirror.instance().current_coeffs
+            )
+            events.append(create_ao_mirror_update_event(mirror_coeffs=coeffs.copy()))
 
     def append_start(self, events: list[MDAEvent]) -> None:
         """Append a single starting optimization unless mapping per Z level.
@@ -1613,55 +1672,6 @@ class AOEventScheduler:
             event.action.data["AO"].update(output_path=directory, pos_idx=pos_idx)
             events.append(event)
         self.append_position_update(events, pos_idx)
-
-
-def _append_scan_timepoint_events(
-    events: list[MDAEvent],
-    ao_scheduler: AOEventScheduler,
-    first_position: dict,
-    autofocus_event: MDAEvent | None,
-    *,
-    time_idx: int,
-    n_time_steps: int,
-    time_interval: float,
-    fluidics_mode: str,
-    o2o3_mode: str,
-) -> None:
-    """Schedule common mirror/stage setup in physical command order.
-
-    Parameters
-    ----------
-    events : list[MDAEvent]
-        Event list extended in place.
-    ao_scheduler : AOEventScheduler
-        Effective AO timing and retained-correction schedule.
-    first_position : dict
-        Physical XYZ origin of the first tile.
-    autofocus_event : MDAEvent or None
-        Prepared O2-O3 action when focus is enabled.
-    time_idx, n_time_steps : int
-        Current zero-based timepoint and total count.
-    time_interval : float
-        Native interval in seconds.
-    fluidics_mode, o2o3_mode : str
-        Effective fluidics and autofocus schedules.
-    """
-    if fluidics_mode != "none" and time_idx != 0:
-        events.append(create_fluidics_event(n_time_steps, time_idx))
-    if time_idx == 0:
-        events.append(create_stage_event(first_position))
-        if o2o3_mode == "once at start":
-            events.append(autofocus_event)
-        ao_scheduler.append_start(events)
-    if o2o3_mode == "per timepoint":
-        events.append(autofocus_event)
-    ao_scheduler.append_timepoint_event(events, time_idx)
-    if ao_scheduler.ao_mode == "none" and time_interval > 0:
-        events.append(
-            create_ao_mirror_update_event(
-                mirror_coeffs=AOMirror.instance().current_coeffs.copy()
-            )
-        )
 
 
 def stage_position_z_groups(
@@ -2241,170 +2251,7 @@ def setup_projection(
     tuple[list[MDAEvent], OpmDataHandler]
         Ordered custom and camera events, and the indexed acquisition writer.
     """
-    AOmirror_setup = AOMirror.instance()
-
-    acq_config = config["acq_config"]
-    daq_config = acq_config["DAQ"]
-    ao_mode = acq_config["AO"]["ao_mode"]
-    o2o3_mode = acq_config["o2o3_mode"]
-    fluidics_mode = acq_config["fluidics"]
-
-    # Get pixel size
-    pixel_size_um = float(mmc.getPixelSizeUm())
-
-    # Get the scan range, coverslip slope and overlaps
-    scan_range_um = float(daq_config["scan_range_um"])
-
-    camera_crop_y = int(scan_range_um / pixel_size_um)
-    camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
-
-    # Get channel and camera metadata settings
-    channel_plan = get_channel_plan(config, "DAQ", round_active_exposures=True)
-    n_active_channels = channel_plan["active_count"]
-    camera_conversion = get_camera_conversion(mmc, config)
-
-    sequence_plans = get_sequence_plans(sequence)
-    mda_time_plan = sequence_plans["time"]
-
-    stage_positions, sample_depths_um, ao_geometry, spatial_plan = (
-        _resolve_image_spatial_plan(
-            mmc,
-            config,
-            sequence_plans,
-            camera_crop_x,
-            camera_crop_y,
-            pixel_size_um,
-            ao_mode,
-        )
-    )
-    n_stage_positions = len(stage_positions)
-
-    # Define the time indexing, check for fluidics
-    n_time_steps, time_interval = _timepoint_plan(mda_time_plan, fluidics_mode)
-
-    # Create DAQ event
-    daq_event = _imaging_daq_event(
-        "projection",
-        config,
-        channel_plan,
-        camera_crop_y,
-        interleaved=channel_plan["interleaved"],
-        image_mirror_range_um=scan_range_um,
-    )
-
-    # Create the initial AO event data
-    ao_starting_coeffs = AOmirror_setup.current_coeffs.copy()
-    ao_starting_volts = AOmirror_setup.current_voltage.copy()
-
-    ao_scheduler = AOEventScheduler(config, output)
-    ao_scheduler.set_positions(stage_positions, ao_geometry, config)
-
-    # Create the o2o3 AF event data
-    if o2o3_mode != "none":
-        o2o3_event = _configured_autofocus_event(config)
-
-    # Create MDA event structure, Nt/ Np / Nc
-    opm_events: list[MDAEvent] = []
-
-    debug(
-        "PROJECTION ACQUISITION PARAMETERS",
-        f"timepoints / interval: {n_time_steps} / {time_interval}",
-        f"stage positions: {n_stage_positions}",
-        f"sample depth levels (um): {sample_depths_um.tolist()}",
-        f"active channels: {n_active_channels}",
-        f"o2o3 focus frequency: {o2o3_mode}",
-        f"AO frequency: {ao_mode}",
-        "AO starting state:",
-        f"coeffs: {ao_starting_coeffs}",
-        f"volts: {ao_starting_volts}",
-    )
-
-    for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
-        timepoint_start_index = len(opm_events)
-        # Create events to run before acquisition
-        if time_idx == 0:
-            if o2o3_mode == "once at start":
-                opm_events.append(o2o3_event)
-
-            if ao_mode == "once at start":
-                # Move stage to middle position and run AO once, move stage back
-                opm_events.append(
-                    create_stage_event(stage_positions[n_stage_positions // 2])
-                )
-            ao_scheduler.append_start(opm_events)
-
-            # Move stage to starting position
-            opm_events.append(create_stage_event(stage_positions[0]))
-
-        # Create events to run each time-point
-        # Run fluidics if requested
-        if fluidics_mode != "none" and time_idx != 0:
-            current_fluidics_event = create_fluidics_event(n_time_steps, time_idx)
-            opm_events.append(current_fluidics_event)
-
-        # Create autofocus event
-        if o2o3_mode == "per timepoint":
-            opm_events.append(o2o3_event)
-
-        # Create AO optimization events
-        ao_scheduler.append_timepoint_event(opm_events, time_idx)
-
-        # Update the mirror state if not running optimization.
-        if ao_mode == "none":
-            opm_events.append(
-                create_ao_mirror_update_event(mirror_coeffs=ao_starting_coeffs.copy())
-            )
-
-        # iterate over stage positions
-        for pos_idx in range(n_stage_positions):
-            ao_scheduler.append_grid_for_position(opm_events, time_idx, pos_idx)
-
-            # Move stage to position
-            opm_events.append(create_stage_event(stage_positions[pos_idx]))
-
-            ao_scheduler.append_position_setup(
-                opm_events,
-                time_idx,
-                pos_idx,
-                o2o3_event if o2o3_mode == "per xyz position" else None,
-            )
-
-            # Handle acquiring images
-
-            opm_events.append(daq_event.model_copy(deep=True))
-            opm_events.extend(
-                create_opm_image_events(
-                    index={"t": time_idx, "p": pos_idx},
-                    config=config,
-                    stage_position=stage_positions[pos_idx],
-                    daq_event=daq_event,
-                    channel_plan=channel_plan,
-                    camera_conversion=camera_conversion,
-                )
-            )
-
-        apply_timepoint_timing(
-            opm_events,
-            timepoint_start_index,
-            time_idx,
-            float(time_interval),
-        )
-
-    # Setup our OPM Engine
-    indice_sizes = {
-        "t": int(np.maximum(1, n_time_steps)),
-        "p": int(np.maximum(1, n_stage_positions)),
-        "c": int(np.maximum(1, n_active_channels)),
-    }
-    annotate_ao_positions(opm_events, stage_positions)
-    return opm_events, create_zarr_handler(
-        output,
-        indice_sizes,
-        events=opm_events,
-        config=config,
-        spatial_plan=spatial_plan,
-        pixel_size_um=float(mmc.getPixelSizeUm()),
-    )
+    return _setup_image_scan(mmc, config, sequence, output, projection=True)
 
 
 def setup_mirrorscan(
@@ -2431,71 +2278,88 @@ def setup_mirrorscan(
     tuple[list[MDAEvent], OpmDataHandler]
         Ordered custom and camera events, and the indexed acquisition writer.
     """
-    OPMdaq_setup = OPMNIDAQ.instance()
+    return _setup_image_scan(mmc, config, sequence, output, projection=False)
 
-    acq_config = config["acq_config"]
-    daq_config = acq_config["DAQ"]
-    ao_mode = acq_config["AO"]["ao_mode"]
-    o2o3_mode = acq_config["o2o3_mode"]
-    fluidics_mode = acq_config["fluidics"]
 
-    # Get the scan range, coverslip slope and overlaps
+def _setup_image_scan(
+    mmc: CMMCorePlus,
+    config: dict,
+    sequence: MDASequence,
+    output: Path,
+    *,
+    projection: bool,
+) -> tuple[list[MDAEvent], OpmDataHandler]:
+    """Plan camera-triggered projection and mirror scans with shared tile scheduling.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Core supplying camera calibration and physical stage settings.
+    config : dict
+        OPM acquisition configuration snapshot.
+    sequence : MDASequence
+        Native useq spatial and time plans.
+    output : Path
+        Destination OME-Zarr path.
+    projection : bool
+        Integrate a mirror sweep into one frame rather than resolve scan planes.
+
+    Returns
+    -------
+    tuple[list[MDAEvent], OpmDataHandler]
+        Ordered instrument events and their acquisition writer.
+    """
+    acq = config["acq_config"]
+    daq_config = acq["DAQ"]
+    ao_mode = acq["AO"]["ao_mode"]
+    o2o3_mode = acq["o2o3_mode"]
+    fluidics_mode = acq["fluidics"]
+    pixel_size_um = float(mmc.getPixelSizeUm())
     scan_range_um = float(daq_config["scan_range_um"])
-    scan_step_um = float(daq_config["scan_axis_step_um"])
+    camera_crop_x = int(acq["camera_roi"]["crop_x"])
+    mirror_geometry = {"image_mirror_range_um": scan_range_um}
+    scan_step_um = None
+    n_scan_steps = 1
 
-    # Flag for setting up a static mirror acquisition
-    if scan_range_um == 0.0:
-        scan_mode = "2d"
-        info("SCAN MODE", "Setting up a 2d scan mode.")
-        OPMdaq_setup.set_acquisition_params(scan_type="2d")
-        n_scan_steps = 1
+    if projection:
+        scan_mode = "projection"
+        camera_crop_y = int(scan_range_um / pixel_size_um)
     else:
-        scan_mode = "mirror"
-        OPMdaq_setup.set_acquisition_params(
-            scan_type="mirror",
-            image_mirror_range_um=scan_range_um,
-            image_mirror_step_um=scan_step_um,
-        )
-        n_scan_steps = OPMdaq_setup.n_scan_steps
+        scan_step_um = float(daq_config["scan_axis_step_um"])
+        camera_crop_y = int(acq["camera_roi"]["crop_y"])
+        mirror_geometry["image_mirror_step_um"] = scan_step_um
+        daq = OPMNIDAQ.instance()
+        if scan_range_um == 0.0:
+            scan_mode = "2d"
+            info("SCAN MODE", "Setting up a 2d scan mode.")
+            daq.set_acquisition_params(scan_type=scan_mode)
+        else:
+            scan_mode = "mirror"
+            daq.set_acquisition_params(scan_type=scan_mode, **mirror_geometry)
+            n_scan_steps = daq.n_scan_steps
 
-    camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
-    camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
-
-    # Get channel and camera metadata settings
     channel_plan = get_channel_plan(config, "DAQ", round_active_exposures=True)
     n_active_channels = channel_plan["active_count"]
     camera_conversion = get_camera_conversion(mmc, config)
-
     sequence_plans = get_sequence_plans(sequence)
-    mda_time_plan = sequence_plans["time"]
-
-    # Create DAQ event
-    # Keep every scan plane paired with all its camera channels.
     daq_event = _imaging_daq_event(
         scan_mode,
         config,
         channel_plan,
         camera_crop_y,
-        image_mirror_range_um=scan_range_um,
-        image_mirror_step_um=scan_step_um,
-        interleaved=True,
+        interleaved=not projection or channel_plan["interleaved"],
+        **mirror_geometry,
     )
 
-    # Create the AO event data
-    ao_scheduler = AOEventScheduler(config, output)
-    # Create the o2o3 AF event data
     o2o3_event = _configured_autofocus_event(config) if o2o3_mode != "none" else None
-
-    # Define the time indexing
     n_time_steps, time_interval = _timepoint_plan(
-        mda_time_plan, fluidics_mode, default_interval=1
+        sequence_plans["time"],
+        fluidics_mode,
+        default_interval=0 if projection else 1,
     )
-
-    if time_interval == 0:
-        need_to_setup_daq = False
+    if not projection and time_interval == 0:
         ao_mode, o2o3_mode = _continuous_optimization_modes(ao_mode, o2o3_mode)
-    else:
-        need_to_setup_daq = True
+
     stage_positions, sample_depths_um, ao_geometry, spatial_plan = (
         _resolve_image_spatial_plan(
             mmc,
@@ -2503,20 +2367,17 @@ def setup_mirrorscan(
             sequence_plans,
             camera_crop_x,
             camera_crop_y,
-            float(mmc.getPixelSizeUm()),
+            pixel_size_um,
             ao_mode,
         )
     )
     n_stage_positions = len(stage_positions)
-
+    ao_scheduler = AOEventScheduler(config, output)
     ao_scheduler.ao_mode = ao_mode
     ao_scheduler.set_positions(stage_positions, ao_geometry, config)
 
-    opm_events: list[MDAEvent] = []
-
-    # Setup Nt / Np / Nc / Nz mirror scan acquisition
     debug(
-        "MIRROR SCAN ACQUISITION SETTINGS",
+        f"{scan_mode.upper()} ACQUISITION SETTINGS",
         f"timepoints / interval: {n_time_steps} / {time_interval}",
         f"stage positions: {n_stage_positions}",
         f"sample depth levels (um): {sample_depths_um.tolist()}",
@@ -2526,15 +2387,13 @@ def setup_mirrorscan(
         f"num scan steps: {n_scan_steps}",
         f"scan range (um): {scan_range_um}",
         f"scan step (um): {scan_step_um}",
-        f"DAQ scan mode: {scan_mode}",
     )
 
+    opm_events: list[MDAEvent] = []
     for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
         timepoint_start_index = len(opm_events)
-        _append_scan_timepoint_events(
+        ao_scheduler.append_timepoint_setup(
             opm_events,
-            ao_scheduler,
-            stage_positions[0],
             o2o3_event,
             time_idx=time_idx,
             n_time_steps=n_time_steps,
@@ -2542,65 +2401,59 @@ def setup_mirrorscan(
             fluidics_mode=fluidics_mode,
             o2o3_mode=o2o3_mode,
         )
-
-        # iterate over stage positions
-        for pos_idx in range(n_stage_positions):
+        for pos_idx, position in enumerate(stage_positions):
             ran_z_grid = ao_scheduler.append_grid_for_position(
                 opm_events, time_idx, pos_idx
             )
-
-            # Move stage to position
-            if (n_stage_positions > 1 and (time_idx > 0 or pos_idx > 0)) or ran_z_grid:
-                stage_event = create_stage_event(stage_positions[pos_idx])
-                opm_events.append(stage_event)
-
+            if (
+                projection
+                or (n_stage_positions > 1 and (time_idx > 0 or pos_idx > 0))
+                or ran_z_grid
+            ):
+                opm_events.append(create_stage_event(position))
             ao_scheduler.append_position_setup(
                 opm_events,
                 time_idx,
                 pos_idx,
                 o2o3_event if o2o3_mode == "per xyz position" else None,
             )
-
-            # Handle acquiring images
-
-            if time_idx == 0 or need_to_setup_daq:
+            # Projection always re-arms; continuous mirror scans reuse the waveform.
+            if projection or time_idx == 0 or time_interval != 0:
                 opm_events.append(daq_event.model_copy(deep=True))
-
+            index = {"t": time_idx, "p": pos_idx}
             for scan_idx in range(n_scan_steps):
+                if not projection:
+                    index["z"] = scan_idx
                 opm_events.extend(
                     create_opm_image_events(
-                        index={"t": time_idx, "p": pos_idx, "z": scan_idx},
+                        index=index,
                         config=config,
-                        stage_position=stage_positions[pos_idx],
+                        stage_position=position,
                         daq_event=daq_event,
                         channel_plan=channel_plan,
                         camera_conversion=camera_conversion,
                         mirror_step=scan_step_um,
                     )
                 )
-
         apply_timepoint_timing(
-            opm_events,
-            timepoint_start_index,
-            time_idx,
-            float(time_interval),
+            opm_events, timepoint_start_index, time_idx, float(time_interval)
         )
 
-    indice_sizes = {
-        "t": int(np.maximum(1, n_time_steps)),
-        "p": int(np.maximum(1, n_stage_positions)),
-        "c": int(np.maximum(1, n_active_channels)),
-        "z": int(np.maximum(1, n_scan_steps)),
+    index_sizes = {
+        "t": max(1, n_time_steps),
+        "p": max(1, n_stage_positions),
+        "c": max(1, n_active_channels),
     }
-    camera_acquisition_order = ("t", "p", "z", "c")
+    if not projection:
+        index_sizes["z"] = max(1, n_scan_steps)
     use_temporal_chunks = (
         n_time_steps > 100 and n_active_channels == 1 and 5 <= n_scan_steps <= 10
     )
     annotate_ao_positions(opm_events, stage_positions)
     return opm_events, create_zarr_handler(
         output,
-        indice_sizes,
-        acquisition_order=camera_acquisition_order,
+        index_sizes,
+        acquisition_order=None if projection else ("t", "p", "z", "c"),
         events=opm_events,
         config=config,
         spatial_plan=spatial_plan,
@@ -2610,7 +2463,7 @@ def setup_mirrorscan(
             if use_temporal_chunks
             else None
         ),
-        pixel_size_um=float(mmc.getPixelSizeUm()),
+        pixel_size_um=pixel_size_um,
     )
 
 
@@ -3050,10 +2903,8 @@ def setup_stagescan(
 
     for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
         timepoint_start_index = len(opm_events)
-        _append_scan_timepoint_events(
+        ao_scheduler.append_timepoint_setup(
             opm_events,
-            ao_scheduler,
-            stage_positions[0],
             o2o3_event,
             time_idx=time_idx,
             n_time_steps=n_time_steps,

@@ -3,7 +3,13 @@
 import pytest
 from useq import CustomAction, GridFromEdges, MDASequence
 
-from opm_v2.engine.opm_custom_events import ACTION_AO_GRID, ACTION_AO_OPTIMIZE
+from opm_v2.engine.opm_custom_events import (
+    ACTION_AO_GRID,
+    ACTION_AO_OPTIMIZE,
+    ACTION_DAQ,
+    ACTION_O2O3_AUTOFOCUS,
+    ACTION_STAGE_MOVE,
+)
 from opm_v2.engine.setup_events import OPMEventBuilder
 
 
@@ -113,4 +119,63 @@ def test_ao_schedule_and_camera_order(
                 ("image", t, p, z, c) for z in range(n_planes) for c in range(2)
             )
         assert actual == expected
+    handler.close()
+
+
+@pytest.mark.parametrize("mode", ["projection", "mirror"])
+@pytest.mark.parametrize("interval", [0.0, 0.25])
+def test_initial_focus_ao_and_daq_follow_physical_scan_order(
+    mode,
+    interval,
+    demo_core,
+    workspace_tmp_path,
+    opm_config_factory,
+    simulated_acquisition_hardware,
+):
+    config = opm_config_factory(
+        mode=mode,
+        updates={
+            "acq_config": {
+                "o2o3_mode": "once at start",
+                "AO": {"ao_mode": "once at start"},
+            }
+        },
+    )
+    positions = [(10, 20, 30), (15, 25, 30), (20, 30, 30)]
+    sequence = MDASequence(
+        stage_positions=positions, time_plan={"interval": interval, "loops": 2}
+    )
+    events, handler = OPMEventBuilder(demo_core, config, sequence).build(
+        workspace_tmp_path / "initial.ome.zarr", mode=mode
+    )
+    first_image = next(i for i, event in enumerate(events) if event.index)
+    initial = events[:first_image]
+    actions = [event.action.name for event in initial]
+    moves = [
+        (event.x_pos, event.y_pos, event.z_pos)
+        for event in initial
+        if event.action.name == ACTION_STAGE_MOVE
+    ]
+    if mode == "projection":
+        assert actions == [
+            ACTION_O2O3_AUTOFOCUS,
+            ACTION_STAGE_MOVE,
+            ACTION_AO_OPTIMIZE,
+            ACTION_STAGE_MOVE,
+            ACTION_STAGE_MOVE,
+            ACTION_DAQ,
+        ]
+        assert moves == [positions[1], positions[0], positions[0]]
+    else:
+        assert actions == [
+            ACTION_STAGE_MOVE,
+            ACTION_O2O3_AUTOFOCUS,
+            ACTION_AO_OPTIMIZE,
+            ACTION_AO_OPTIMIZE,
+            ACTION_DAQ,
+        ]
+        assert moves == [positions[0]]
+        assert initial[3].action.data["AO"]["apply_existing"]
+    n_daq = sum(getattr(event.action, "name", None) == ACTION_DAQ for event in events)
+    assert n_daq == len(positions) * (2 if mode == "projection" or interval else 1)
     handler.close()
