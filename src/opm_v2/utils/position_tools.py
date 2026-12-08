@@ -196,9 +196,7 @@ def sample_depth_levels_um(
 
     maximum_step_um = float(axial_footprint_um) * (1.0 - overlap_fraction)
     uncovered_after_first_slab_um = span_um - float(axial_footprint_um)
-    interval_count = max(
-        1, int(np.ceil(uncovered_after_first_slab_um / maximum_step_um))
-    )
+    interval_count = max(1, _ceil_ratio(uncovered_after_first_slab_um, maximum_step_um))
     final_origin_um = end_um - float(axial_footprint_um)
     return np.linspace(start_um, final_origin_um, interval_count + 1)
 

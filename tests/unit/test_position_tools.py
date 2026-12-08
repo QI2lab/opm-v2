@@ -558,8 +558,15 @@ def test_stage_split_preserves_fully_sampled_scan_overlap(
         (0.0, 40.0, 22.195, 0.2, 3),
         (10.0, 20.0, 22.195, 0.2, 1),
         (5.0, 5.0, 22.195, 0.2, 1),
+        (0.0, 10.5, 24 * 0.5 * np.sin(np.deg2rad(30)), 0.25, 2),
     ),
-    ids=("fifty-micron-volume", "multiple-slabs", "one-slab", "single-level"),
+    ids=(
+        "fifty-micron-volume",
+        "multiple-slabs",
+        "one-slab",
+        "single-level",
+        "oblique-footprint-boundary",
+    ),
 )
 def test_sample_depth_levels_cover_requested_bounds(
     start_um: float,
