@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -35,9 +36,10 @@ from opm_v2.utils.position_tools import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from typing import Any
 
+    from matplotlib.axes import Axes
     from numpy.typing import NDArray
     from pymmcore_plus import CMMCorePlus
 
@@ -1181,6 +1183,49 @@ def run_ao_optimization(
 # -------------------------------------------------#
 
 
+_PLOT_COLORS = ("b", "g", "r", "c", "m")
+_PLOT_MARKERS = ("x", "o", "^", "s", "*")
+
+
+@contextmanager
+def _ao_plot(
+    figsize: tuple[float, float],
+    save_dir_path: Path | None,
+    filename: str,
+    show_fig: bool | None,
+) -> Iterator[Axes]:
+    """Render saved AO plots without changing the GUI's Matplotlib backend."""
+    from matplotlib import rc_context
+
+    with rc_context(
+        {
+            "font.size": 14,
+            "axes.titlesize": 18,
+            "axes.labelsize": 15,
+            "xtick.labelsize": 15,
+            "ytick.labelsize": 15,
+            "legend.fontsize": 14,
+        }
+    ):
+        if show_fig:
+            import matplotlib.pyplot as plt
+
+            fig, ax = plt.subplots(figsize=figsize)
+        else:
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.figure import Figure
+
+            fig = Figure(figsize=figsize)
+            FigureCanvasAgg(fig)
+            ax = fig.subplots()
+        yield ax
+        fig.tight_layout()
+        if show_fig:
+            plt.show()
+        if save_dir_path:
+            fig.savefig(save_dir_path / filename)
+
+
 def plot_zernike_coeffs(
     ao_results: dict,
     zernike_mode_names: NDArray,
@@ -1188,38 +1233,9 @@ def plot_zernike_coeffs(
     show_fig: bool | None = False,
     x_range: float = 0.1,
 ) -> None:
-    """Plot the Zernike coefficient values per iteration.
-
-    Parameters
-    ----------
-    ao_results : dict
-        Optimization results and metadata.
-    zernike_mode_names : NDArray
-        Display labels for the mirror modes.
-    save_dir_path : Path, optional
-        Path to save figure, by default None
-    show_fig : Optional[bool], optional
-        whether to display figure, by default False
-    x_range : float, optional
-        the coefficient magnitude to display on axis, by default 0.1
-    """
-    import matplotlib
-    import matplotlib.pyplot as plt
-
-    if not show_fig:
-        matplotlib.use("Agg")
+    """Plot the starting and retained Zernike coefficients per iteration."""
     from matplotlib.ticker import FormatStrFormatter
 
-    plt.rcParams.update(
-        {
-            "font.size": 14,  # base font size
-            "axes.titlesize": 18,  # title size
-            "axes.labelsize": 15,  # x/y label size
-            "xtick.labelsize": 15,  # x-tick label size
-            "ytick.labelsize": 15,  # y-tick label size
-            "legend.fontsize": 14,  # legend size
-        }
-    )
     metadata = ao_results["metadata"]
     num_iterations = int(metadata["num_iterations"])
     optimal_coeffs = np.array(ao_results["optimal_coeffs"])
@@ -1230,77 +1246,39 @@ def plot_zernike_coeffs(
         num_modes = len(metadata["modes_to_optimize"])
         optimal_coeffs = optimal_coeffs.reshape(num_iterations, num_modes, -1)[:, -1, :]
 
-    # Create the plot
-    fig, ax = plt.subplots(figsize=(7.5, 8))
-    ax.xaxis.set_major_formatter(FormatStrFormatter("%.2f"))
-
-    # Define colors and markers for each iteration
-    colors = ["b", "g", "r", "c", "m"]
-    markers = ["x", "o", "^", "s", "*"]
-
-    # Plot the starting Coeffs
-    if starting_coeffs is not None:
-        for i in range(len(zernike_mode_names)):
-            if i == 0:
-                label_str = "Starting Coeffs"
-            else:
-                label_str = None
-            ax.scatter(
-                starting_coeffs[i],
-                i,
-                s=140,
-                marker="*",
-                color="k",
-                label=label_str,
-                # alpha=0.5
-            )
-
-    # Plot the coeffs at the end of each iteration
-    for i in range(len(zernike_mode_names)):
+    indices = np.arange(len(zernike_mode_names))
+    with _ao_plot((7.5, 8), save_dir_path, "ao_zernike_coeffs.png", show_fig) as ax:
+        ax.xaxis.set_major_formatter(FormatStrFormatter("%.2f"))
+        ax.scatter(
+            starting_coeffs[indices],
+            indices,
+            s=140,
+            marker="*",
+            color="k",
+            label="Starting Coeffs",
+        )
         for j in range(num_iterations):
-            if i == 0:
-                label_str = f"Iter.: {j + 1}"
-            else:
-                label_str = None
-            marker_style = markers[j % len(markers)]
             ax.scatter(
-                optimal_coeffs[j, i],
-                i,
-                color=colors[j % len(colors)],
+                optimal_coeffs[j, indices],
+                indices,
+                color=_PLOT_COLORS[j % len(_PLOT_COLORS)],
                 s=125,
-                marker=marker_style,
+                marker=_PLOT_MARKERS[j % len(_PLOT_MARKERS)],
                 alpha=0.5,
-                label=label_str,
+                label=f"Iter.: {j + 1}",
             )
-        ax.axhline(y=i, linestyle="--", linewidth=1, color="k")
-
-    # Plot a vertical line at 0 for reference
-    ax.axvline(0, color="k", linestyle="-", linewidth=1)
-
-    # Customize the plot
-    ax.set(
-        yticks=np.round(np.arange(len(zernike_mode_names)), 1),
-        yticklabels=zernike_mode_names,
-        xlabel=r"$\vert Z_n \vert$",
-        title="Zernike Coefficients per Iteration",
-        xlim=(-x_range, x_range),
-    )
-
-    # Add a legend for time points
-    ax.legend(loc="upper right")
-
-    # Remove grid lines
-    ax.grid(False)
-
-    plt.tight_layout()
-
-    plt.tight_layout()
-    if show_fig:
-        plt.show()
-    if save_dir_path:
-        fig.savefig(save_dir_path / Path("ao_zernike_coeffs.png"))
-    if not show_fig:
-        plt.close(fig)
+        for i in indices:
+            ax.axhline(y=i, linestyle="--", linewidth=1, color="k")
+        ax.axvline(0, color="k", linestyle="-", linewidth=1)
+        ax.set(
+            yticks=indices,
+            yticklabels=zernike_mode_names,
+            xlabel=r"$\vert Z_n \vert$",
+            title="Zernike Coefficients per Iteration",
+            xlim=(-x_range, x_range),
+        )
+        ax.legend(loc="upper right")
+        ax.grid(False)
 
 
 def plot_metric_progress(
@@ -1311,107 +1289,56 @@ def plot_metric_progress(
     save_dir_path: Path | None = None,
     show_fig: bool | None = False,
 ) -> None:
-    """Plot the metric magnitude throughout optimization.
-
-    Parameters
-    ----------
-    ao_results : dict
-        Optimization results and metadata.
-    zernike_mode_names : List[str]
-        Display names for the available mirror modes.
-    display_optimal : bool
-        Whether to display accepted metric values.
-    display_zero : bool
-        Whether to display zero-perturbation metric values.
-    save_dir_path : Path, optional
-        Path to save figure, by default None
-    show_fig : Optional[bool], optional
-        whether to display figure, by default False
-    """
-    import matplotlib.pyplot as plt
-
-    if not show_fig:
-        import matplotlib
-
-        matplotlib.use("Agg")
-
-    plt.rcParams.update(
-        {
-            "font.size": 14,  # base font size
-            "axes.titlesize": 18,  # title size
-            "axes.labelsize": 15,  # x/y label size
-            "xtick.labelsize": 15,  # x-tick label size
-            "ytick.labelsize": 15,  # y-tick label size
-            "legend.fontsize": 14,  # legend size
-        }
-    )
+    """Plot zero-probe and retained metrics across iterations."""
     metadata = ao_results["metadata"]
     num_mode_samples = int(metadata["num_mode_samples"])
     num_iterations = int(metadata["num_iterations"])
-    metric_name = str(metadata["metric_name"])
     modes_to_optimize = metadata["modes_to_optimize"]
     num_modes = len(modes_to_optimize)
-    try:
-        mode_names = metadata["modes_to_optimize_names"]
-    except Exception:
+    mode_names = metadata.get("modes_to_optimize_names")
+    if mode_names is None:
         mode_names = [zernike_mode_names[i] for i in modes_to_optimize]
 
-    # Load metrics, ignore the starting metric
-    metrics = np.array(ao_results["all_metrics"][1:])
-    optimal_metrics = np.array(ao_results["optimal_metrics"])
-
-    # Reshape into: (iterations, modes, samples+1) +1 for optimal image
-    optimal_metrics_by_iteration = optimal_metrics.reshape(num_iterations, num_modes)
-    metrics_by_iteration = metrics.reshape(
+    optimal_metrics = np.array(ao_results["optimal_metrics"]).reshape(
+        num_iterations, num_modes
+    )
+    metrics = np.array(ao_results["all_metrics"][1:]).reshape(
         num_iterations, num_modes, num_mode_samples + 1
     )
-    zero_metrics_by_iteration = metrics_by_iteration[:, :, int(num_mode_samples // 2)]
+    zero_metrics = metrics[:, :, num_mode_samples // 2]
+    indices = np.arange(num_modes)
 
-    # Create the plot
-    fig, ax = plt.subplots(figsize=(10, 6))
-
-    # Define colors and markers for each iteration
-    colors = ["b", "g", "r", "c", "m"]
-    markers = ["x", "o", "^", "s", "*"]
-
-    # Loop over iterations and plot each series
-    for ii in range(num_iterations):
-        if display_zero:
-            ax.plot(
-                np.linspace(0, num_modes - 1, num_modes),
-                zero_metrics_by_iteration[ii],
-                color=colors[ii % len(colors)],
-                label=f"\u0394=0, iteration {ii}",
-                marker=markers[ii % len(markers)],
-                linestyle="--",
-                linewidth=1,
-            )
-        if display_optimal:
-            ax.plot(
-                np.linspace(0, num_modes - 1, num_modes),
-                optimal_metrics_by_iteration[ii],
-                color=colors[ii % len(colors)],
-                label=f"optimal iteration {ii}",
-                marker=markers[ii % len(markers)],
-                linestyle="-",
-                linewidth=1,
-            )
-
-    ax.set(
-        title="Metric Progress per Iteration",
-        ylabel=metric_name,
-        xticks=np.arange(len(mode_names)),
-    )
-    ax.set_xticklabels(mode_names, rotation=60, ha="right", fontsize=16)
-    ax.legend()
-    plt.tight_layout()
-
-    if show_fig:
-        plt.show()
-    if save_dir_path:
-        fig.savefig(save_dir_path / Path("ao_metrics.png"))
-    if not show_fig:
-        plt.close(fig)
+    with _ao_plot((10, 6), save_dir_path, "ao_metrics.png", show_fig) as ax:
+        for i in range(num_iterations):
+            color = _PLOT_COLORS[i % len(_PLOT_COLORS)]
+            marker = _PLOT_MARKERS[i % len(_PLOT_MARKERS)]
+            if display_zero:
+                ax.plot(
+                    indices,
+                    zero_metrics[i],
+                    color=color,
+                    marker=marker,
+                    label=f"\u0394=0, iteration {i}",
+                    linestyle="--",
+                    linewidth=1,
+                )
+            if display_optimal:
+                ax.plot(
+                    indices,
+                    optimal_metrics[i],
+                    color=color,
+                    marker=marker,
+                    label=f"optimal iteration {i}",
+                    linestyle="-",
+                    linewidth=1,
+                )
+        ax.set(
+            title="Metric Progress per Iteration",
+            ylabel=str(metadata["metric_name"]),
+            xticks=indices,
+        )
+        ax.set_xticklabels(mode_names, rotation=60, ha="right", fontsize=16)
+        ax.legend()
 
 
 # -------------------------------------------------#

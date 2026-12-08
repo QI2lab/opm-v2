@@ -103,30 +103,39 @@ def test_six_iteration_ao_save_load_and_plots(
         "metric": 1.25,
         "positions": [8.0, 8.5, 9.0],
     }
-    closed_figures = []
-    real_close = plt.close
+    saved_figures = []
+    real_save = Figure.savefig
 
-    def record_close(fig=None):
-        if isinstance(fig, Figure):
-            closed_figures.append(fig)
-        real_close(fig)
+    def record_save(fig, *args, **kwargs):
+        real_save(fig, *args, **kwargs)
+        saved_figures.append(fig)
 
-    monkeypatch.setattr(plt, "close", record_close)
-    sensorless_ao.plot_zernike_coeffs(
-        results, sensorless_ao.mode_names, workspace_tmp_path
-    )
-    sensorless_ao.plot_metric_progress(
-        results, sensorless_ao.mode_names, save_dir_path=workspace_tmp_path
-    )
+    monkeypatch.setattr(Figure, "savefig", record_save)
+    backend = plt.get_backend()
+    figures = plt.get_fignums()
+    with plt.rc_context({"font.size": 9, "axes.titlesize": 11}):
+        sensorless_ao.plot_zernike_coeffs(
+            results, sensorless_ao.mode_names, workspace_tmp_path
+        )
+        sensorless_ao.plot_metric_progress(
+            results, sensorless_ao.mode_names, save_dir_path=workspace_tmp_path
+        )
+        assert plt.rcParams["font.size"] == 9
+        assert plt.rcParams["axes.titlesize"] == 11
+    assert plt.get_backend() == backend
+    assert plt.get_fignums() == figures
     assert (workspace_tmp_path / "ao_zernike_coeffs.png").is_file()
     assert (workspace_tmp_path / "ao_metrics.png").is_file()
-    assert len(closed_figures) == 2
-    coefficient_ax = closed_figures[0].axes[0]
-    for mode in range(32):
-        for iteration in range(iterations):
-            point = coefficient_ax.collections[32 + mode * iterations + iteration]
-            assert point.get_offsets()[0, 0] == iteration_coefficients[iteration, mode]
-    metric_lines = closed_figures[1].axes[0].lines
+    assert len(saved_figures) == 2
+    collections = saved_figures[0].axes[0].collections
+    assert len(collections) == 1 + iterations
+    np.testing.assert_array_equal(collections[0].get_offsets()[:, 0], np.zeros(32))
+    for iteration, points in enumerate(collections[1:]):
+        np.testing.assert_array_equal(
+            points.get_offsets()[:, 0], iteration_coefficients[iteration]
+        )
+        np.testing.assert_array_equal(points.get_offsets()[:, 1], np.arange(32))
+    metric_lines = saved_figures[1].axes[0].lines
     assert len(metric_lines) == 2 * iterations
     np.testing.assert_array_equal(metric_lines[-1].get_ydata(), [10, 11])
 
