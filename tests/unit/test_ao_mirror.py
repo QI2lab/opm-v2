@@ -234,6 +234,21 @@ def test_physical_modal_conversion_applies_and_verifies_device_readback(
     np.testing.assert_array_equal(mirror.current_coeffs, before)
 
 
+def test_physical_mode_labels_and_position_arrays_match_configured_count(
+    physical_mirror,
+):
+    mirror, _, module = physical_mirror
+    mirror.n_positions = 3
+    assert mirror.mode_names == list(module.ZERNIKE_MODE_NAMES[:4])
+    assert mirror.positions_modal_array.shape == (3, 4)
+    assert mirror.set_modal_coefficients([0.1, 0.2, 0.3, 0.4])
+    mirror.update_positions_array(2)
+    np.testing.assert_array_equal(
+        mirror.positions_modal_array[2], mirror.current_coeffs
+    )
+    assert list(mirror.current_zernikes) == mirror.mode_names
+
+
 def test_voltage_file_and_phase_use_vendor_results(physical_mirror, tmp_path):
     mirror, _state, module = physical_mirror
     saved_voltage = np.full(mirror.n_actuators, 0.05, dtype=np.float32)

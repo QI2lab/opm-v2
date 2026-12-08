@@ -50,8 +50,9 @@ def test_aborted_ao_can_save_positions_before_output_directory_exists(
 
 
 @pytest.mark.parametrize("per_mode", [True, False], ids=["current", "legacy"])
+@pytest.mark.parametrize("mode_count", [8, 32])
 def test_six_iteration_ao_save_load_and_plots(
-    workspace_tmp_path, monkeypatch, per_mode
+    workspace_tmp_path, monkeypatch, per_mode, mode_count
 ):
     """Plot all six iterations and the actual final coefficients of each."""
     import matplotlib.pyplot as plt
@@ -59,15 +60,17 @@ def test_six_iteration_ao_save_load_and_plots(
 
     iterations, modes, samples = 6, 2, 3
     count = iterations * modes
-    coefficients = np.arange(count * 32, dtype=float).reshape(count, 32) / 1000
-    iteration_coefficients = coefficients.reshape(iterations, modes, 32)[:, -1]
+    coefficients = (
+        np.arange(count * mode_count, dtype=float).reshape(count, mode_count) / 1000
+    )
+    iteration_coefficients = coefficients.reshape(iterations, modes, mode_count)[:, -1]
     sensorless_ao.save_optimization_results(
         all_images=np.zeros((1 + count * (samples + 1), 2, 2), dtype=np.uint16),
         all_metrics=np.arange(1 + count * (samples + 1), dtype=float),
         optimal_images=np.zeros((count, 2, 2), dtype=np.uint16),
         optimal_metrics=np.arange(count, dtype=float),
         optimal_coeffs=coefficients if per_mode else iteration_coefficients,
-        starting_coeffs=np.zeros(32),
+        starting_coeffs=np.zeros(mode_count),
         starting_metric=0.0,
         starting_image=np.zeros((2, 2), dtype=np.uint16),
         update_status=np.ones(count, dtype=bool),
@@ -97,6 +100,7 @@ def test_six_iteration_ao_save_load_and_plots(
     results = sensorless_ao.load_optimization_results(
         workspace_tmp_path / "ao_results.zarr"
     )
+    assert results["mode_names"] == sensorless_ao.mode_names[:mode_count]
     assert results["metadata"]["diagnostics"]["measurements"][0] == {
         "crop_y0_y1_x0_x1": [50, 147, 52, 149],
         "valid": True,
@@ -115,10 +119,10 @@ def test_six_iteration_ao_save_load_and_plots(
     figures = plt.get_fignums()
     with plt.rc_context({"font.size": 9, "axes.titlesize": 11}):
         sensorless_ao.plot_zernike_coeffs(
-            results, sensorless_ao.mode_names, workspace_tmp_path
+            results, results["mode_names"], workspace_tmp_path
         )
         sensorless_ao.plot_metric_progress(
-            results, sensorless_ao.mode_names, save_dir_path=workspace_tmp_path
+            results, results["mode_names"], save_dir_path=workspace_tmp_path
         )
         assert plt.rcParams["font.size"] == 9
         assert plt.rcParams["axes.titlesize"] == 11
@@ -129,12 +133,14 @@ def test_six_iteration_ao_save_load_and_plots(
     assert len(saved_figures) == 2
     collections = saved_figures[0].axes[0].collections
     assert len(collections) == 1 + iterations
-    np.testing.assert_array_equal(collections[0].get_offsets()[:, 0], np.zeros(32))
+    np.testing.assert_array_equal(
+        collections[0].get_offsets()[:, 0], np.zeros(mode_count)
+    )
     for iteration, points in enumerate(collections[1:]):
         np.testing.assert_array_equal(
             points.get_offsets()[:, 0], iteration_coefficients[iteration]
         )
-        np.testing.assert_array_equal(points.get_offsets()[:, 1], np.arange(32))
+        np.testing.assert_array_equal(points.get_offsets()[:, 1], np.arange(mode_count))
     metric_lines = saved_figures[1].axes[0].lines
     assert len(metric_lines) == 2 * iterations
     np.testing.assert_array_equal(metric_lines[-1].get_ydata(), [10, 11])

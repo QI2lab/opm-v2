@@ -758,6 +758,27 @@ def test_failed_starting_state_stops_before_imaging(ao_loop, monkeypatch):
     assert not any(task.running for task in ao_loop.driver.tasks)
 
 
+def test_optimization_without_output_directory_retains_correction(ao_loop):
+    """The optional output path must not prevent a completed feedback loop."""
+    ao_loop.mirror.output_path = ao_loop.kwargs["save_dir_path"]
+    ao_loop.acquire.side_effect = [
+        (ao_loop.image, metric) for metric in [1.0, 0.7, 1.0, 0.9, 1.1]
+    ]
+    assert sensorless_ao.run_ao_optimization(
+        **{**ao_loop.kwargs, "save_dir_path": None}, mode_acceptance="optimal"
+    )
+    assert ao_loop.mirror.output_path is None
+    assert ao_loop.mirror.current_coeffs[7] > ao_loop.seed[7]
+    np.testing.assert_array_equal(
+        ao_loop.mirror.optimized_modal_coeffs, ao_loop.mirror.current_coeffs
+    )
+    ao_loop.saved.assert_not_called()
+    ao_loop.mirror.save_current_state.assert_not_called()
+    ao_loop.mirror.save_positions_array.assert_not_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [

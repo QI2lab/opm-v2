@@ -263,6 +263,7 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
         _record_optimization,
     )
 
+    output = workspace_tmp_path / "ao" / "grid"
     completed = sensorless_ao.run_ao_grid_mapping(
         mmc=demo_core,
         mirror=mirror,
@@ -272,7 +273,7 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
         position_indices=list(range(len(stage_positions))),
         num_tile_positions=3,
         num_scan_positions=3,
-        save_dir_path=workspace_tmp_path,
+        save_dir_path=output,
         verbose=False,
         grid_bounds_um={"x": [-0.5, 2.5], "y": [-0.5, 2.5]},
         tile_bounds_um=tile_footprints_um(
@@ -325,7 +326,7 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
         mirror.positions_voltage_array[:, 2],
         expected_first_coefficients + 0.2,
     )
-    geometry = json.loads((workspace_tmp_path / "ao_grid_geometry.json").read_text())
+    geometry = json.loads((output / "ao_grid_geometry.json").read_text())
     assert geometry["tile_ao_indices"] == expected_grid_indices.tolist()
     assert geometry["correction_scope"] == "entire_tile"
     assert geometry["ao_positions"][0]["physical_stage_command_um"] == {

@@ -23,6 +23,7 @@ from scipy.ndimage import center_of_mass, laplace
 from scipy.optimize import curve_fit
 
 from opm_v2.engine.debug_printing import info, warning
+from opm_v2.hardware.AOMirror import ZERNIKE_MODE_NAMES
 from opm_v2.hardware.camera import prepare_internal_snap, snap_with_recovery
 from opm_v2.utils.ao_cancel import AOCancelled, check_ao_stop
 from opm_v2.utils.ao_policy import PREVIOUS_Z, initial_correction
@@ -43,10 +44,10 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from pymmcore_plus import CMMCorePlus
 
+    from opm_v2.hardware.AOMirror import AOMirror
     from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
     from opm_v2.utils.ao_policy import AOCorrectionHistory
 
-from opm_v2.hardware.AOMirror import AOMirror
 
 DEBUGGING = True
 
@@ -59,7 +60,11 @@ _GAUSSIAN_2D = Gaussian2D()
 
 @dataclass
 class GaussianSpotPrior:
-    """Spot location fixed from the starting image of one AO optimization."""
+    """Fixed Gaussian center and fitting window for one AO run.
+
+    The threshold locates the initial spot; center_radius_px bounds later fitted
+    centers in camera pixels. A None center is initialized from the first image.
+    """
 
     center: tuple[float, float] | None = None
     threshold: float = 1000.0
@@ -68,7 +73,7 @@ class GaussianSpotPrior:
 
 @dataclass(frozen=True)
 class AOGridResult:
-    """Optimized states on the coarse AO grid, ordered by grid position."""
+    """Completed coarse-grid modal coefficients, actuator voltages, and reference state in grid-point order."""
 
     modal_coefficients: NDArray
     actuator_positions: NDArray
@@ -141,43 +146,8 @@ stationary_modes = [
     31,
 ]
 all_modes = [2, 3, 4, 5, 6, 7, 2, 10, 11, 14, 15, 2, 16, 30, 31]
-mode_names = [
-    "Vert. Tilt",
-    "Horz. Tilt",
-    "Defocus",
-    "Vert. Asm.",
-    "Oblq. Asm.",
-    "Vert. Coma",
-    "Horz. Coma",
-    "3rd Spherical",
-    "Vert. Tre.",
-    "Horz. Tre.",
-    "Vert. 5th Asm.",
-    "Oblq. 5th Asm.",
-    "Vert. 5th Coma",
-    "Horz. 5th Coma",
-    "5th Spherical",
-    "Vert. Tetra.",
-    "Oblq. Tetra.",
-    "Vert. 7th Tre.",
-    "Horz. 7th Tre.",
-    "Vert. 7th Asm.",
-    "Oblq. 7th Asm.",
-    "Vert. 7th Coma",
-    "Horz. 7th Coma",
-    "7th Spherical",
-    "Vert. Penta.",
-    "Horz. Penta.",
-    "Vert. 9th Tetra.",
-    "Oblq. 9th Tetra.",
-    "Vert. 9th Tre.",
-    "Horz. 9th Tre.",
-    "Vert. 9th Asm.",
-    "Oblq. 9th Asm.",
-]
+mode_names = list(ZERNIKE_MODE_NAMES)
 
-
-# TODO: Implement Fourier ratio metric
 
 # -------------------------------------------------#
 # Modal AO optimization
@@ -191,23 +161,24 @@ def get_metric(
     *,
     gaussian_prior: GaussianSpotPrior | None = None,
 ) -> float:
-    """Calculate the selected metric on the provided image.
+    """Score an image with the selected AO metric.
 
     Parameters
     ----------
     image : NDArray
-        image to measure metric on
+        Camera image to score.
     metric_to_use : str
-        descriptor for metric to use
+        Configured metric label. The historical fourier_ratio label selects
+        Laplacian variance.
     psf_radius_px : int
-        Radius of PSF in pixels
+        Estimated PSF radius in pixels for the DCT metric.
     gaussian_prior : GaussianSpotPrior or None
-        Fixed spot location and center bounds for the Gaussian metric.
+        Fixed spot location and center bounds for Gaussian fitting.
 
     Returns
     -------
     float
-        calculated metric
+        Metric value, or NaN if the metric is unsupported or fails.
     """
     try:
         if metric_to_use == "DCT":
@@ -225,7 +196,7 @@ def get_metric(
             return metric_gauss2d(image)
         if metric_to_use == "brightness":
             return metric_brightness(image, percentile=None)
-        if metric_to_use == "fourier_ratio":
+        if metric_to_use == "fourier_ratio":  # Historical GUI label.
             return metric_laplacian_variance(image)
         print(
             f"------- SensorlessAO -------ERROR: AO metric {metric_to_use} not supported"
@@ -245,6 +216,15 @@ def _recover_ao_camera_snap(
     camera_error: Exception,
 ) -> None:
     """Reset camera snap state and re-arm the unchanged AO DAQ waveform.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Camera core whose internal-trigger state is restored.
+    opm_nidaq : OPMNIDAQ
+        Active DAQ whose unchanged parameters are re-armed.
+    camera_error : Exception
+        Initial snap failure, included in diagnostics.
 
     Raises
     ------
@@ -293,32 +273,38 @@ def acquire_metric_image(
     gaussian_prior: GaussianSpotPrior | None = None,
     stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[NDArray, float]:
-    """Acquire images and calculate a consistent adaptive-optics metric.
+    """Acquire a metric image under one retained AO correction.
 
     Parameters
     ----------
     mmc : CMMCorePlus
-        Shared Micro-Manager core instance controlling the camera.
+        Core controlling the camera.
     metric_to_use : str
-        Name of the image metric to compute.
+        Configured image metric.
     num_averaged_frames : int
-        Number of camera frames to average.
+        Number of camera frames to sample.
     opm_nidaq : OPMNIDAQ or None
-        Active AO DAQ controller. When supplied, one camera-device failure is
-        recovered without changing the configured scan mode.
+        Optional DAQ controller used to re-arm the same waveform on snap failure.
     gaussian_prior : GaussianSpotPrior or None
-        For Gaussian AO, initialize the center from the starting (averaged)
-        image once, then reuse it for every frame, probe, and candidate.
+        Initialize the spot center once from the first averaged image.
     stop_requested : callable or None
-        Thread-safe cancellation predicate checked between camera frames.
+        Cancellation predicate checked between snaps and before returning.
 
     Returns
     -------
-    tuple[numpy.ndarray, float]
-        Averaged camera image and its metric value.
+    tuple[NDArray, float]
+        Mean camera image and mean of the individually scored frame metrics.
+
+    Raises
+    ------
+    AOCancelled
+        If cooperative cancellation is requested.
+    RuntimeError
+        If a retried camera snap or recovery fails.
     """
 
     def snap() -> np.ndarray:
+        """Check cancellation before taking one recoverable camera exposure."""
         check_ao_stop(stop_requested)
         return _snap_ao_image(mmc, opm_nidaq)
 
@@ -393,6 +379,25 @@ def _measure_restored_correction(
 
     Write each check immediately to a separate journal, including invalid fits.
     Controller positions are readbacks, not independent optical feedback.
+
+    Parameters
+    ----------
+    mirror : AOMirror
+        Mirror whose restored state is measured.
+    mmc : CMMCorePlus
+        Core controlling the camera.
+    daq : OPMNIDAQ or None
+        Active illumination controller, if used.
+    metric_to_use : str
+        Metric used for the original AO probes.
+    num_averaged_frames : int
+        Camera frames averaged for this measurement.
+    metric_options : dict
+        Shared metric arguments and cancellation predicate.
+    record : dict
+        Restoration provenance, including the attempted mode and step index.
+    save_dir_path : Path or None
+        Directory for the restoration journal; None measures without saving.
     """
     check_ao_stop(metric_options.get("stop_requested"))
     time.sleep(0.1)  # Same additional settling delay as candidate measurements.
@@ -456,7 +461,34 @@ def _measure_ao_trial(
     error_message: str,
     settle_s: float = 0.0,
 ) -> tuple[NDArray, float] | None:
-    """Score an applied probe or candidate with the same recovery path."""
+    """Apply and score a probe or fitted candidate.
+
+    Restore the retained coefficients if a command or acquisition raises, and
+    on cancellation. A rejected mirror command returns None; the caller owns DAQ
+    cleanup and decides whether the candidate should be accepted.
+
+    Parameters
+    ----------
+    mirror, mmc, daq : AOMirror, CMMCorePlus, OPMNIDAQ
+        Active mirror, camera core, and camera-clocked waveform controller.
+    coefficients, retained : NDArray
+        Trial and last accepted modal coefficients in the active reference.
+    metric_to_use : str
+        Configured scoring method.
+    num_averaged_frames : int
+        Frames to measure per trial.
+    metric_options : dict
+        Gaussian prior and cancellation options for acquire_metric_image.
+    error_message : str
+        Context used when an image acquisition fails.
+    settle_s : float
+        Additional settling delay in seconds after applying the trial.
+
+    Returns
+    -------
+    tuple[NDArray, float] or None
+        Measured image and score, or None for a rejected mirror command.
+    """
     if not _apply_ao_trial(mirror, coefficients, retained):
         return None
     if settle_s:
@@ -490,7 +522,38 @@ def _measure_ao_baseline(
     *,
     iteration: int = 1,
 ) -> tuple[NDArray, float]:
-    """Measure and validate an initial or later iteration's retained correction."""
+    """Measure a fresh finite baseline at the retained correction.
+
+    This is the acceptance reference for one iteration, so bleaching does not
+    carry an earlier iteration's maximum into the next round.
+
+    Parameters
+    ----------
+    mmc, daq : CMMCorePlus, OPMNIDAQ
+        Active camera and DAQ controller.
+    metric_to_use : str
+        Configured metric name.
+    num_averaged_frames : int
+        Frames to score at the retained state.
+    metric_options : dict
+        Gaussian prior and cancellation options.
+    precision : int
+        Significant figures retained in the acceptance metric.
+    iteration : int
+        One-based iteration number for error reporting.
+
+    Returns
+    -------
+    tuple[NDArray, float]
+        Independent baseline image and metric rounded to the requested precision.
+
+    Raises
+    ------
+    RuntimeError
+        If the baseline cannot be acquired or is nonfinite.
+    AOCancelled
+        If a stop is requested.
+    """
     try:
         if not daq.running():
             raise ConnectionError("DAQ is not running at iteration start")
@@ -513,7 +576,20 @@ def _measure_ao_baseline(
 
 
 def _fitted_ao_delta(deltas: NDArray, metrics: Sequence[float], verbose: bool) -> float:
-    """Select a bounded quadratic peak or the best monotonic/convex probe."""
+    """Choose a bounded quadratic peak or the best monotonic/convex probe.
+
+    Parameters
+    ----------
+    deltas, metrics : NDArray, Sequence[float]
+        Sampled coefficient perturbations and their finite scores in probe order.
+    verbose : bool
+        Print fit selection diagnostics.
+
+    Returns
+    -------
+    float
+        Proposed perturbation clipped to the sampled interval.
+    """
     changes = np.diff(metrics)
     if np.all(changes > 0) or np.all(changes < 0):
         if verbose:
@@ -545,7 +621,32 @@ def _refocus_ao_alignment(
     verbose: bool,
     stop_requested: Callable[[], bool] | None,
 ) -> None:
-    """Refocus with the retained correction and persist the completed scan."""
+    """Refocus O3 using the accepted mirror state and current illumination.
+
+    Record the completed focus scan together with the number of attempted modes;
+    no alignment shutter or independent illumination change is performed.
+
+    Parameters
+    ----------
+    mirror : AOMirror
+        AO mirror to restore before refocusing.
+    mmc : CMMCorePlus
+        Core providing the O3 stage and camera.
+    coefficients : NDArray
+        Accepted mirror coefficients.
+    completed_modes : int
+        Number of attempted mode optimizations so far.
+    stage_name : str
+        O3 stage device label.
+    records : list of dict
+        Focus history to append to.
+    save_dir_path : Path or None
+        Directory for the focus journal, if enabled.
+    verbose : bool
+        Print additional focus progress.
+    stop_requested : callable or None
+        Cooperative cancellation predicate.
+    """
     from opm_v2.utils.autofocus_remote_unit import manage_O3_focus
 
     _restore_ao_correction(mirror, coefficients)
@@ -587,8 +688,25 @@ def _save_and_plot_ao_run(
     metadata: dict,
     arrays: dict[str, Any],
 ) -> None:
-    """Save the completed mirror state and results before generating plots."""
-    save_dir_path.mkdir(exist_ok=True)
+    """Save the completed mirror state and result arrays before rendering plots.
+
+    The supplied metadata and arrays form the AO Zarr record. Plot or reload
+    failures are reported without replacing an already saved successful result.
+
+    Parameters
+    ----------
+    mirror : AOMirror
+        Mirror supplying the retained state and position arrays.
+    save_dir_path : Path
+        Destination for the state, Zarr results, and plots.
+    starting_coef_delta : float
+        Horizontal coefficient extent for the diagnostic plot.
+    metadata : dict
+        Optimization settings and provenance.
+    arrays : dict
+        Measurement and coefficient histories to store.
+    """
+    save_dir_path.mkdir(parents=True, exist_ok=True)
     mirror.save_current_state("optimized")
     mirror.save_positions_array("optimized")
     step = "Saving AO results"
@@ -603,7 +721,7 @@ def _save_and_plot_ao_run(
         step = "Plotting AO Zernike coefficients (results already saved)"
         plot_zernike_coeffs(
             ao_results=results,
-            zernike_mode_names=mode_names,
+            zernike_mode_names=results["mode_names"],
             save_dir_path=save_dir_path,
             show_fig=False,
             x_range=starting_coef_delta,
@@ -611,7 +729,7 @@ def _save_and_plot_ao_run(
         step = "Plotting AO metric progress (results already saved)"
         plot_metric_progress(
             ao_results=results,
-            zernike_mode_names=mode_names,
+            zernike_mode_names=results["mode_names"],
             save_dir_path=save_dir_path,
             show_fig=False,
         )
@@ -622,7 +740,7 @@ def _save_and_plot_ao_run(
 
 def run_ao_optimization(
     exposure_ms: float,
-    channel_states: tuple[bool],
+    channel_states: Sequence[bool],
     metric_to_use: str = "DCT",
     daq_mode: str = "projection",
     image_mirror_range_um: float = 100,
@@ -640,7 +758,6 @@ def run_ao_optimization(
     num_averaged_frames: int = 50,
     pos_idx: int | None = None,
     save_dir_path: Path | None = None,
-    save_prefix: str | None = None,
     verbose: bool = True,
     initialization_metadata: dict | None = None,
     alignment_stage_name: str = "MCL NanoDrive Z Stage",
@@ -657,8 +774,8 @@ def run_ao_optimization(
     ----------
     exposure_ms : float
         Camera exposure in milliseconds.
-    channel_states : tuple[bool]
-        Enabled excitation channels passed to the DAQ.
+    channel_states : Sequence[bool]
+        Enabled excitation channels in physical DAQ order.
     metric_to_use : str
         Camera-image metric used to score mirror states.
     daq_mode : str
@@ -694,15 +811,14 @@ def run_ao_optimization(
         Initial 2D alignment only: refocus O3 between each N attempted modes.
         Zero disables. Uses current illumination without shutter control.
     mode_acceptance : str
-        Rule used to accept a fitted modal update.
+        Acceptance rule: all valid candidates, the retained iteration best,
+        or the measured zero-perturbation score.
     num_averaged_frames : int
         Number of camera frames averaged for each metric.
     pos_idx : int or None
         Optional acquisition-position index included in saved results.
     save_dir_path : Path or None
-        Directory in which to save optimization results.
-    save_prefix : str or None
-        Prefix for the saved mirror state.
+        Directory for AO results; None runs the feedback loop without saving.
     verbose : bool
         Whether to print optimization progress.
 
@@ -1194,7 +1310,24 @@ def _ao_plot(
     filename: str,
     show_fig: bool | None,
 ) -> Iterator[Axes]:
-    """Render saved AO plots without changing the GUI's Matplotlib backend."""
+    """Render AO diagnostics without changing the GUI's Matplotlib backend.
+
+    Parameters
+    ----------
+    figsize : tuple[float, float]
+        Figure width and height in inches.
+    save_dir_path : Path or None
+        Directory for the PNG, or None to skip saving.
+    filename : str
+        Plot filename.
+    show_fig : bool or None
+        Use an interactive pyplot figure when true; otherwise render with Agg.
+
+    Yields
+    ------
+    Axes
+        Axes to populate before layout, saving, and optional display.
+    """
     from matplotlib import rc_context
 
     with rc_context(
@@ -1228,12 +1361,26 @@ def _ao_plot(
 
 def plot_zernike_coeffs(
     ao_results: dict,
-    zernike_mode_names: NDArray,
+    zernike_mode_names: Sequence[str],
     save_dir_path: Path | None = None,
     show_fig: bool | None = False,
     x_range: float = 0.1,
 ) -> None:
-    """Plot the starting and retained Zernike coefficients per iteration."""
+    """Plot starting and retained Zernike coefficients per iteration.
+
+    Parameters
+    ----------
+    ao_results : dict
+        Loaded AO results and iteration metadata.
+    zernike_mode_names : Sequence[str]
+        Display labels in coefficient order.
+    save_dir_path : Path or None
+        Directory for ao_zernike_coeffs.png, or None to skip saving.
+    show_fig : bool or None
+        Display interactively when true; otherwise use offscreen rendering.
+    x_range : float
+        Symmetric horizontal coefficient extent.
+    """
     from matplotlib.ticker import FormatStrFormatter
 
     metadata = ao_results["metadata"]
@@ -1283,13 +1430,27 @@ def plot_zernike_coeffs(
 
 def plot_metric_progress(
     ao_results: dict,
-    zernike_mode_names: list[str],
+    zernike_mode_names: Sequence[str],
     display_optimal: bool = True,
     display_zero: bool = True,
     save_dir_path: Path | None = None,
     show_fig: bool | None = False,
 ) -> None:
-    """Plot zero-probe and retained metrics across iterations."""
+    """Plot zero-probe and retained metrics for each optimized mode.
+
+    Parameters
+    ----------
+    ao_results : dict
+        Loaded AO results with the per-probe metric history.
+    zernike_mode_names : Sequence[str]
+        Fallback mode labels when names are absent from stored metadata.
+    display_optimal, display_zero : bool
+        Include retained and zero-perturbation metrics, respectively.
+    save_dir_path : Path or None
+        Directory for ao_metrics.png, or None to skip saving.
+    show_fig : bool or None
+        Display interactively when true; otherwise use offscreen rendering.
+    """
     metadata = ao_results["metadata"]
     num_mode_samples = int(metadata["num_mode_samples"])
     num_iterations = int(metadata["num_iterations"])
@@ -1346,26 +1507,21 @@ def plot_metric_progress(
 # -------------------------------------------------#
 
 
-def get_image_center(image: NDArray, threshold: float) -> tuple[int, int]:
-    """
-    Calculate the center of an image using a thresh-held binary mask.
+def get_image_center(image: NDArray, threshold: float | None) -> tuple[int, int]:
+    """Find the center of an above-threshold binary mask.
 
     Parameters
     ----------
     image : NDArray
-        2D image array.
-    threshold : float
-        Intensity threshold for binarization.
+        Two-dimensional camera image.
+    threshold : float or None
+        Foreground intensity threshold; None uses the image midpoint.
 
     Returns
     -------
-    center : Tuple[int, int]
-        Estimated center coordinates (x, y).
-
-    Raises
-    ------
-    ValueError
-        If the threshold mask has no finite center.
+    tuple[int, int]
+        Estimated (x, y) pixel center, or the image midpoint when localization
+        fails or the mask is empty.
     """
     try:
         binary_image = image > threshold
@@ -1381,7 +1537,22 @@ def get_image_center(image: NDArray, threshold: float) -> tuple[int, int]:
 def get_cropped_image(
     image: NDArray, crop_size: int, center: tuple[int, int] | None
 ) -> NDArray:
-    """Crop the final Y/X axes using an (x, y) center and half-width."""
+    """Crop the final Y/X axes around a pixel center.
+
+    Parameters
+    ----------
+    image : NDArray
+        Image or stack with spatial axes last.
+    crop_size : int
+        Half-width of the requested crop in pixels.
+    center : tuple[int, int] or None
+        (x, y) pixel center; None locates it using the default threshold.
+
+    Returns
+    -------
+    NDArray
+        Crop view, clipped to the image bounds.
+    """
     if center is None:
         center = get_image_center(image, threshold=1000)
 
@@ -1408,7 +1579,24 @@ def gauss2d(
     sigma_y: float,
     offset: float,
 ) -> NDArray:
-    """Adapt the upstream asymmetric Gaussian to an axis-aligned curve_fit model."""
+    """Adapt the upstream Gaussian model to SciPy's axis-aligned curve fit.
+
+    Parameters
+    ----------
+    coords_xy : NDArray
+        X and Y coordinate arrays in pixels.
+    amplitude, offset : float
+        Gaussian peak above background and constant background.
+    center_x, center_y : float
+        Spot center coordinates in pixels.
+    sigma_x, sigma_y : float
+        Gaussian standard deviations in pixels.
+
+    Returns
+    -------
+    NDArray
+        Flattened model intensities in image order.
+    """
     x, y = coords_xy
     return _GAUSSIAN_2D.model(
         (y, x), np.array([amplitude, center_x, center_y, sigma_x, sigma_y, offset, 0.0])
@@ -1510,30 +1698,30 @@ def metric_brightness(
     crop_size: int | None = None,
     threshold: float | None = 100,
     percentile: float | None = None,
-    image_center: int | None = None,
+    image_center: tuple[int, int] | None = None,
     return_image: bool | None = False,
-) -> float:
-    """Compute weighted metric for 2D Gaussian.
+) -> float | tuple[float, NDArray]:
+    """Score maximum brightness or the mean of an upper intensity percentile.
 
     Parameters
     ----------
     image : NDArray
-        2D image.
-    crop_size : int, optional
-        Width of the optional square crop in pixels.
-    threshold : float, optional
-        Initial threshold used to find the spot.
+        2D image or stack, reduced by maximum projection when three-dimensional.
+    crop_size : int or None
+        Optional crop half-width in pixels.
+    threshold : float or None
+        Threshold used to localize the crop center.
     percentile : float or None
-        Optional upper intensity percentile to average.
-    image_center : int, optional
-        Center of the image to crop (default is None).
-    return_image : Optional[bool], optional
-        Whether to return the cropped image (default is False).
+        Average pixels at or above this percentile; None uses the maximum.
+    image_center : tuple[int, int] or None
+        Optional (x, y) crop center.
+    return_image : bool or None
+        Also return the processed image when true.
 
     Returns
     -------
-    weighted_metric : float
-        Weighted metric value.
+    float or tuple[float, NDArray]
+        Brightness score, optionally paired with the cropped or projected image.
     """
     if crop_size:
         if image_center is None:
@@ -1563,32 +1751,30 @@ def metric_shannon_dct(
     psf_radius_px: float = 3,
     crop_size: int | None = None,
     threshold: float | None = 300,
-    image_center: int | None = None,
+    image_center: tuple[int, int] | None = None,
     return_image: bool | None = False,
-) -> float:
-    """Compute the Shannon entropy metric using DCT.
-
-    NOTE: The shannon DCT calculation requires a square image!
+) -> float | tuple[float, NDArray]:
+    """Compute Shannon entropy of the DCT within the estimated OTF support.
 
     Parameters
     ----------
     image : NDArray
-        2D image.
-    psf_radius_px : float, optional
-        Estimated point spread function (PSF) radius in pixels (default: 3).
-    crop_size : int, optional
-        Crop size for image (default: 501).
-    threshold : Optional[float], optional
-        Intensity threshold to find the center (default: 100).
-    image_center : int, optional
-        Custom image center (default: None).
-    return_image : Optional[bool], optional
-        Whether to return the image along with the metric (default: False).
+        Two-dimensional camera image.
+    psf_radius_px : float
+        Estimated PSF radius in pixels.
+    crop_size : int or None
+        Optional crop half-width in pixels; None uses the full image.
+    threshold : float or None
+        Foreground threshold for locating the crop center.
+    image_center : tuple[int, int] or None
+        Optional (x, y) center in camera pixels.
+    return_image : bool or None
+        Also return the processed image when true.
 
     Returns
     -------
-    entropy_metric : float
-        Shannon entropy metric.
+    float or tuple[float, NDArray]
+        DCT entropy score, optionally paired with the image used for the transform.
     """
     # Crop image if necessary
     if crop_size:
@@ -1623,7 +1809,7 @@ def metric_laplacian_variance(
     bg_percentile: float = 10.0,
     normalize: bool = True,
     return_image: bool | None = False,
-) -> float:
+) -> float | tuple[float, NDArray]:
     """Compute a focus metric from the variance of the image Laplacian.
 
     Larger values indicate sharper images. The optional background subtraction
@@ -1635,8 +1821,8 @@ def metric_laplacian_variance(
     image : NDArray
         Two- or three-dimensional camera image.
     crop_size : int or None
-        Width of the optional square crop in pixels.
-    threshold : float
+        Half-width of the optional crop in pixels.
+    threshold : float or None
         Intensity threshold used to locate the image center.
     image_center : tuple[int, int] or None
         Optional center coordinates for cropping.
@@ -1644,7 +1830,7 @@ def metric_laplacian_variance(
         Percentile subtracted as camera background.
     normalize : bool
         Whether to normalize by the upper intensity percentile.
-    return_image : bool
+    return_image : bool or None
         Whether to return the processed image with the metric.
 
     Returns
@@ -1682,6 +1868,13 @@ def metric_laplacian_variance(
 
 def _initial_gaussian_center(image: NDArray, threshold: float) -> tuple[float, float]:
     """Locate the initial spot using an intensity threshold, without a fallback.
+
+    Parameters
+    ----------
+    image : NDArray
+        Finite two-dimensional camera image.
+    threshold : float
+        Intensity above which a spot contributes to its weighted center.
 
     Returns
     -------
@@ -1833,7 +2026,18 @@ def metric_gauss2d(
 
 
 def metric_localize_gauss2d(image: NDArray) -> float:
-    """Score localized spots by inverse median fitted lateral sigma."""
+    """Score localized spots by inverse median fitted lateral sigma.
+
+    Parameters
+    ----------
+    image : NDArray
+        Two-dimensional camera image passed to the calibrated spot localizer.
+
+    Returns
+    -------
+    float
+        Inverse median accepted fitted lateral sigma, or NaN on failure.
+    """
     from localize_psf.fit_psf import gaussian3d_psf_model
     from localize_psf.localize import (
         get_coords,
@@ -1888,13 +2092,13 @@ def run_ao_grid_mapping(
     previous_grid_reference_state: str | None = None,
     num_tile_positions: int = 1,
     num_scan_positions: int = 1,
-    save_dir_path: Path | None = None,
     verbose: bool = True,
     correction_history: AOCorrectionHistory | None = None,
     time_idx: int = 0,
     z_idx: int = 0,
     stop_requested: Callable[[], bool] | None = None,
     *,
+    save_dir_path: Path,
     mmc: CMMCorePlus,
     mirror: AOMirror,
     daq: OPMNIDAQ,
@@ -1924,10 +2128,10 @@ def run_ao_grid_mapping(
         Number of lateral tile positions represented in the grid.
     num_scan_positions : int
         Number of scan-axis positions represented in the grid.
-    save_dir_path : Path, optional
-        Path to save AO optimization data. Default is None.
+    save_dir_path : Path
+        Explicit destination for grid geometry and optimization results.
     verbose : bool, optional
-        If True, prints additional debugging information. Default is False.
+        Print additional optimization progress.
 
     correction_history : AOCorrectionHistory or None
         Acquisition-scoped initializer and completed-result history.
@@ -1957,8 +2161,8 @@ def run_ao_grid_mapping(
 
     Returns
     -------
-    AOGridResult
-        Exact optimized states on this coarse AO grid.
+    AOGridResult or None
+        Completed coarse-grid corrections, or None on cooperative stop.
 
     Raises
     ------
@@ -2057,9 +2261,7 @@ def run_ao_grid_mapping(
             f"\nNum. AO Scan positions (X): {num_scan_positions}\n",
         )
 
-    if save_dir_path is None:
-        save_dir_path = Path(r"F:\optimize_now\grid_ao_optimizeNOW")
-        save_dir_path.mkdir(exist_ok=True)
+    save_dir_path.mkdir(parents=True, exist_ok=True)
 
     print(
         "---------------- AO Save path ---------------"
@@ -2254,7 +2456,7 @@ def save_optimization_results(
     optimal_metrics: NDArray,
     optimal_coeffs: NDArray,
     starting_coeffs: NDArray,
-    starting_metric: float,
+    starting_metric: float | NDArray,
     starting_image: NDArray,
     update_status: NDArray,
     metadata: dict,
@@ -2262,44 +2464,37 @@ def save_optimization_results(
     iteration_start_images: NDArray | None = None,
     iteration_start_metrics: NDArray | None = None,
 ) -> None:
-    """Save the results from running AO-optimize.
-
-    NOTE: optimal_images has been changed to optimal images
-    NOTE: Likewise for optimal_metrics
+    """Write AO images, metrics, coefficients, and metadata to ao_results.zarr.
 
     Parameters
     ----------
-    all_images : NDArray
-        Initial image and per-mode probe/retained images. Later iteration
-        baselines are stored separately to preserve the probe-history layout.
-    all_metrics : NDArray
-        all metrics measured during optimization
-    optimal_images : NDArray
-        optimal images per iteration, including the starting image
-    optimal_metrics : NDArray
-        optmial metrics per iteration, including the starting metric
+    all_images, all_metrics : NDArray
+        Initial measurement followed by every mode's probe and retained-state
+        records. Later iteration baselines are stored separately.
+    optimal_images, optimal_metrics : NDArray
+        Retained image and acceptance score after each attempted mode.
     optimal_coeffs : NDArray
-        optimal coefficients per iteration
+        Retained modal coefficients after each attempted mode.
     starting_coeffs : NDArray
-        Mirror coefficients at the start of optimization.
-    starting_metric : float
-        Image metric at the start of optimization.
+        Modal coefficients before the first iteration.
+    starting_metric : float or NDArray
+        Single initial metric, represented as a scalar or one-element array.
     starting_image : NDArray
-        Camera image at the start of optimization.
+        Initial camera image.
     update_status : NDArray
-        Acceptance status for each attempted modal update.
-    metadata : Dict
-        run_optimization parameters
+        Boolean acceptance status for each attempted mode.
+    metadata : dict
+        Run settings and initialization provenance, normalized to JSON values.
     save_dir_path : Path
-        zarr destination path
-    iteration_start_images : NDArray or None
-        Fresh baseline image for each optimization iteration.
-    iteration_start_metrics : NDArray or None
-        Measured acceptance baseline at each iteration's retained correction.
+        Parent directory of the AO Zarr store.
+    iteration_start_images, iteration_start_metrics : NDArray or None
+        Fresh baseline measurements at the beginning of each iteration.
     """
     results_path = save_dir_path / Path("ao_results.zarr")
     # Validate before mode="w" can replace an existing result store.
-    attributes = json_metadata({**metadata, "zernike_mode_names": list(mode_names)})
+    attributes = json_metadata(
+        {**metadata, "zernike_mode_names": mode_names[: starting_coeffs.size]}
+    )
     root = zarr.open_group(
         str(results_path),
         mode="w",
@@ -2323,29 +2518,37 @@ def save_optimization_results(
 
 
 def load_optimization_results(results_path: Path) -> dict:
-    """Load optimization results from a Zarr store.
+    """Load AO results from a Zarr store, including legacy mode-name arrays.
 
     Parameters
     ----------
     results_path : Path
-        Path to the Zarr directory containing the data.
+        Path to the ao_results.zarr directory.
 
     Returns
     -------
     dict
-        Stored image arrays, metrics, coefficients, status, and metadata.
+        Image and metric histories, coefficients, acceptance flags, mode names,
+        optional iteration baselines, and stored metadata.
     """
     results = zarr.open_group(str(results_path), mode="r")
 
-    all_images = results["all_images"][:]
-    all_metrics = results["all_metrics"][:]
-    optimal_images = results["optimal_images"][:]
-    optimal_metrics = results["optimal_metrics"][:]
-    optimal_coeffs = results["optimal_coeffs"][:]
-    starting_coeffs = results["starting_coeffs"][:]
-    starting_metric = np.asarray(results["starting_metric"][...]).squeeze().item()
-    starting_image = results["starting_image"][:]
-    update_status = results["update_status"][:]
+    ao_results = {
+        name: results[name][:]
+        for name in (
+            "all_images",
+            "all_metrics",
+            "optimal_images",
+            "optimal_metrics",
+            "optimal_coeffs",
+            "starting_coeffs",
+            "starting_image",
+            "update_status",
+        )
+    }
+    ao_results["starting_metric"] = float(
+        np.asarray(results["starting_metric"][...]).squeeze().item()
+    )
     metadata = dict(results.attrs)
     if "zernike_mode_names" in metadata:
         zernike_mode_names = list(metadata["zernike_mode_names"])
@@ -2355,57 +2558,10 @@ def load_optimization_results(results_path: Path) -> dict:
             for name in results["zernike_mode_names"][:]
         ]
 
-    ao_results = {
-        "all_images": all_images,
-        "all_metrics": all_metrics,
-        "optimal_metrics": optimal_metrics,
-        "optimal_images": optimal_images,
-        "optimal_coeffs": optimal_coeffs,
-        "starting_coeffs": starting_coeffs,
-        "starting_metric": float(starting_metric),
-        "starting_image": starting_image,
-        "update_status": update_status,
-        "mode_names": zernike_mode_names,
-        "metadata": metadata,
-    }
+    ao_results.update(mode_names=zernike_mode_names, metadata=metadata)
     for name in ("iteration_start_images", "iteration_start_metrics"):
         if name in results:
             ao_results[name] = results[name][:]
-    ao_results.update(results.attrs)
+    ao_results.update(metadata)
 
     return ao_results
-
-
-# -------------------------------------------------#
-# Run to "keeps mirror flat"
-# -------------------------------------------------#
-
-if __name__ == "__main__":
-    """Keeps the mirror in it"s flat position
-    """
-    wfc_config_file_path = Path(
-        r"C:\Users\qi2lab\Documents\github\opm_ao\Configuration Files\WaveFrontCorrector_mirao52-e_0329.dat"
-    )
-    wfc_correction_file_path = Path(
-        r"C:\Users\qi2lab\Documents\github\opm_ao\OUT_FILES\correction_data_backup_starter.aoc"
-    )
-    haso_config_file_path = Path(
-        r"C:\Users\qi2lab\Documents\github\opm_ao\Configuration Files\WFS_HASO4_VIS_7635.dat"
-    )
-    wfc_flat_file_path = Path(
-        r"C:\Users\qi2lab\Documents\github\opm_ao\OUT_FILES\flat_actuator_positions.wcs"
-    )
-    wfc_calibrated_flat_path = Path(
-        r"C:\Users\qi2lab\Documents\github\opm_ao\OUT_FILES\20250215_tilted_brightness_laser_actuator_positions.wcs"
-    )
-
-    # ao_mirror puts the mirror in the flat_position state to start.
-    ao_mirror = AOMirror(
-        wfc_config_file_path=wfc_config_file_path,
-        haso_config_file_path=haso_config_file_path,
-        interaction_matrix_file_path=wfc_correction_file_path,
-        system_flat_file_path=wfc_calibrated_flat_path,
-    )
-
-    input("Press enter to exit . . . ")
-    ao_mirror = None

@@ -16,56 +16,50 @@ wkpy = None
 
 DEBUGGING = False
 
-# TODO: Test effect of tilt filtering
-# TODO: Test the effect of wait_after_move, adding a pause on top of temperization
-# NOTE: Update modal_coef before setting the mirror voltage!
-# NOTE: Only call update_current_state if the mirror changes!
-# NOTE: Changing mirror state to factory_flat or zeros does not modify modal_coef!
-# NOTE: Changing mirror state to factory_flat and zeros is not exposed!
-# TODO: How find the modal_coef that transforms from system -> zeros or flat voltages.
+ZERNIKE_MODE_NAMES = (
+    "Vert. Tilt",
+    "Horz. Tilt",
+    "Defocus",
+    "Vert. Asm.",
+    "Oblq. Asm.",
+    "Vert. Coma",
+    "Horz. Coma",
+    "3rd Spherical",
+    "Vert. Tre.",
+    "Horz. Tre.",
+    "Vert. 5th Asm.",
+    "Oblq. 5th Asm.",
+    "Vert. 5th Coma",
+    "Horz. 5th Coma",
+    "5th Spherical",
+    "Vert. Tetra.",
+    "Oblq. Tetra.",
+    "Vert. 7th Tre.",
+    "Horz. 7th Tre.",
+    "Vert. 7th Asm.",
+    "Oblq. 7th Asm.",
+    "Vert. 7th Coma",
+    "Horz. 7th Coma",
+    "7th Spherical",
+    "Vert. Penta.",
+    "Horz. Penta.",
+    "Vert. 9th Tetra.",
+    "Oblq. 9th Tetra.",
+    "Vert. 9th Tre.",
+    "Horz. 9th Tre.",
+    "Vert. 9th Asm.",
+    "Oblq. 9th Asm.",
+)
 
 _instance_mirror = None
 
 
 class AOMirror:
-    """Class to control Imagine Optic Mirao52E.
+    """Control the Imagine Optic Mirao52E deformable mirror.
 
-    This class implements a subset of the `wavekit_py` SDK. Mainly,
-    it allows for direct setting of mirror voltage states and modal coefficients.
-    There are safety factors built in to stop over-voltage for individual
-    mirrors and the total voltage on the mirror.
-
-    The only mirror voltage states are 'system_flat' which are loaded from a .wfc file,
-    'factory_flat' which is the preloaded flat setting, and 'zero_voltage' which applies
-    zero volts to each actuator. Modifying the mirror states is only allowed by applying
-    Zernike modal coefficients, defined by an array of mode amplitudes.
-
-    Parameters
-    ----------
-    wfc_config_file_path : Path
-        wavefront corrector config file *.
-    haso_config_file_path : Path
-        HASO wavefront-sensor configuration path.
-    interaction_matrix_file_path : Path
-        Mirror interaction-matrix path.
-    system_flat_file_path : Path, default=  None
-        Optional voltage file defining the system-flat mirror state.
-    n_positions: int, default = 1
-        Number of stage positions for stored mirror corrections.
-    modes_to_ignore : list[int], default = None
-        Zernike mode indices excluded from correction.
-    n_modes : int, default = 32
-        Number of controlled Zernike modes.
-    tilt_filtering: bool, default = False
-        Whether to filter tilt modes.
-    mirror_settle_ms: float = 50.0
-        Mirror settling time in milliseconds.
-    wait_after_move: bool = False
-        Whether to apply a sleep period after move
-    output_path: Path, default = None
-        Directory for mirror-state outputs.
-    simulate : bool, default = False
-        Whether to use the in-memory backend.
+    The controller validates actuator-voltage limits, applies modal corrections
+    relative to the selected flat reference, and verifies physical readbacks.
+    The in-memory backend follows the same state interface without the SDK.
     """
 
     @classmethod
@@ -152,7 +146,7 @@ class AOMirror:
         self._haso_config_file_path = haso_config_file_path
         self._wfc_config_file_path = wfc_config_file_path
         self._system_flat_file_path = system_flat_file_path
-        self._output_path = output_path
+        self.output_path = output_path
         self._ignored_modes = (
             list(modes_to_ignore) if modes_to_ignore is not None else []
         )
@@ -314,63 +308,24 @@ class AOMirror:
 
         print(f"system_flat_voltage: {self.system_flat_voltage}")
         # Define mode names matching the mirror modes
-        self.mode_names = [
-            "Vert. Tilt",  # 0
-            "Horz. Tilt",  # 1
-            "Defocus",  # 2
-            "Vert. Asm.",  # 3
-            "Oblq. Asm.",  # 4
-            "Vert. Coma",  # 5
-            "Horz. Coma",  # 6
-            "3rd Spherical",  # 7
-            "Vert. Tre.",  # 8
-            "Horz. Tre.",  # 9
-            "Vert. 5th Asm.",  # 10
-            "Oblq. 5th Asm.",  # 11
-            "Vert. 5th Coma",  # 12
-            "Horz. 5th Coma",  # 13
-            "5th Spherical",  # 14
-            "Vert. Tetra.",  # 15
-            "Oblq. Tetra.",  # 16
-            "Vert. 7th Tre.",  # 17
-            "Horz. 7th Tre.",  # 18
-            "Vert. 7th Asm.",  # 19
-            "Oblq. 7th Asm.",  # 20
-            "Vert. 7th Coma",  # 21
-            "Horz. 7th Coma",  # 22
-            "7th Spherical",  # 23
-            "Vert. Penta.",  # 24
-            "Horz. Penta.",  # 25
-            "Vert. 9th Tetra.",  # 26
-            "Oblq. 9th Tetra.",  # 27
-            "Vert. 9th Tre.",  # 28
-            "Horz. 9th Tre.",  # 29
-            "Vert. 9th Asm.",  # 30
-            "Oblq. 9th Asm.",  # 31
-        ]
+        self.mode_names = list(ZERNIKE_MODE_NAMES[: self._n_modes])
         _instance_mirror = self
 
     @property
-    def output_path(self) -> str | Path:
-        """Output path.
-
-        Returns
-        -------
-        output_path: str
-            output path
-        """
+    def output_path(self) -> Path | None:
+        """Configured output directory, or None when saving is disabled."""
         return self._output_path
 
     @output_path.setter
-    def output_path(self, value: str | Path) -> None:
-        """Set the output path.
+    def output_path(self, value: str | Path | None) -> None:
+        """Set or clear the mirror output directory.
 
         Parameters
         ----------
-        value : str or Path
-            Output directory path.
+        value : str, Path, or None
+            Destination for mirror state files; None disables output.
         """
-        self._output_path = Path(value)
+        self._output_path = None if value is None else Path(value)
 
     @property
     def n_positions(self) -> int:
@@ -385,12 +340,13 @@ class AOMirror:
 
     @n_positions.setter
     def n_positions(self, value: int) -> None:
-        """Set the number of experimental "positions".
+        """Resize and reset both per-position correction arrays.
 
         Parameters
         ----------
         value : int
-            Number of wavefronts to store for experimental positions.
+            Number of acquisition positions. Zero allocates one position. The
+            voltage array is reset to system flat and modal coefficients to zero.
         """
         if value == 0:
             value = 1
@@ -398,7 +354,7 @@ class AOMirror:
         self.positions_voltage_array = np.vstack(
             [self.system_flat_voltage] * self._n_positions
         )
-        self.positions_modal_array = np.zeros((self._n_positions, len(self.mode_names)))
+        self.positions_modal_array = np.zeros((self._n_positions, self._n_modes))
 
     @property
     def current_voltage(self) -> NDArray:
@@ -413,12 +369,14 @@ class AOMirror:
 
     @current_voltage.setter
     def current_voltage(self, value: NDArray) -> None:
-        """Set current mirror actuator voltages.
+        """Update the tracked actuator-voltage array without commanding the mirror.
+
+        Use :meth:`set_mirror_voltage` to apply and verify a physical correction.
 
         Parameters
         ----------
         value : numpy.ndarray
-            Actuator-voltage array.
+            Actuator voltages, one value per actuator.
 
         Raises
         ------
@@ -444,12 +402,14 @@ class AOMirror:
 
     @current_coeffs.setter
     def current_coeffs(self, value: NDArray) -> None:
-        """Set current modal coefficients.
+        """Update the tracked modal coefficients without commanding the mirror.
+
+        Use :meth:`set_modal_coefficients` to apply a modal correction.
 
         Parameters
         ----------
         value : numpy.ndarray
-            Modal-coefficient array.
+            Coefficients in the active reference basis.
 
         Raises
         ------
@@ -750,6 +710,11 @@ class AOMirror:
         -------
         bool
             Whether the correction was applied and verified.
+
+        Raises
+        ------
+        ValueError
+            If the named correction is unknown.
         """
         methods = {
             "system flat": self.apply_system_flat_voltage,
@@ -819,20 +784,20 @@ class AOMirror:
         return success
 
     def apply_wfc_voltage_file(self, wfc_path: Path) -> bool:
-        """Apply actuator positions from a WFC state file.
+        """Load actuator voltages from a WFC state file and clear the modal model.
 
-        This method replaces the modal-coefficient reference state and should
-        only be used to restore saved mirror states.
+        The active coefficient reference is not changed. This operation restores a
+        voltage state, rather than deriving it from modal amplitudes.
 
         Parameters
         ----------
         wfc_path : Path
-            WFC state file to load.
+            WFC state file with a .wcs filename.
 
         Returns
         -------
         bool
-            Whether the requested state was applied.
+            Whether the requested voltage state was applied.
         """
         if ".wcs" not in wfc_path.name:
             print("WFC file not provided")
@@ -857,17 +822,17 @@ class AOMirror:
     # -------------------------------------------------#
 
     def set_mirror_voltage(self, positions: NDArray) -> bool:
-        """Set mirror actuator voltages.
+        """Apply validated mirror voltages and verify the actuator readback.
 
         Parameters
         ----------
-        positions : NDArray
-            1d array of actuators
+        positions : array_like
+            One voltage per actuator, in hardware order.
 
         Returns
         -------
-        success
-            bool: whether mirror voltages where applied
+        bool
+            Whether the voltage limits, device command, and readback checks passed.
         """
         positions = np.asarray(positions, dtype=np.float32)
         if self._validate_voltage(positions):
@@ -894,19 +859,17 @@ class AOMirror:
         return success
 
     def set_modal_coefficients(self, amps: ArrayLike) -> bool:
-        """Set mirror voltages from Zernike modal coefficients.
-
-        Zernike modes are relative to system flat voltages!
+        """Apply Zernike amplitudes relative to the active mirror reference.
 
         Parameters
         ----------
-        amps : NDArray
-            Flatten array of Zernike mode amplitudes
+        amps : array_like
+            One amplitude per configured mode, in WaveKit's mode order.
 
         Returns
         -------
         bool
-            Whether the resulting actuator voltages were applied.
+            Whether the resulting actuator voltages were applied successfully.
 
         Raises
         ------
@@ -981,17 +944,15 @@ class AOMirror:
         return phase
 
     def save_current_state(self, prefix: str = "current") -> None:
-        """Save current mirror positions to disk.
+        """Refresh mirror readback and write the current and last optimized states.
+
+        Physical hardware also writes a WaveKit-compatible voltage file. Output
+        failures, including a missing destination, are reported without raising.
 
         Parameters
         ----------
         prefix : str
-            Filename prefix for saved mirror-state files.
-
-        Raises
-        ------
-        ValueError
-            If no output directory has been configured.
+            Filename prefix for the mirror-state files.
         """
         self._update_current_state()
 
@@ -1039,12 +1000,14 @@ class AOMirror:
             print(f"------- AOmirror -------\nFailed to save current state!\n{e}")
 
     def save_positions_array(self, prefix: str = "stage_position") -> None:
-        """Save wfc positions array to disk.
+        """Save per-position voltages and modal coefficients as JSON.
+
+        No files are written if the output directory is unset.
 
         Parameters
         ----------
         prefix : str
-            Filename prefix, by default "stage_position"
+            Common filename prefix for both arrays.
         """
         if self._output_path:
             self._output_path.mkdir(parents=True, exist_ok=True)
@@ -1061,12 +1024,12 @@ class AOMirror:
                 json.dump(wfc_coeffs_list, f)
 
     def load_positions_array(self, prefix: str = "stage_position") -> None:
-        """Load positions from json saved using 'save_positions_array'.
+        """Load both per-position arrays from the configured output directory.
 
         Parameters
         ----------
-        prefix : str, optional
-            file name prefix, by default "stage_position"
+        prefix : str
+            Filename prefix used by :meth:`save_positions_array`.
         """
         file_path = self._output_path / Path(f"{prefix}_voltage.json")
         with open(file_path) as f:
@@ -1080,22 +1043,19 @@ class AOMirror:
 
 
 def DM_voltage_to_map(v: ArrayLike) -> np.ndarray:
-    """Reshape mirror to a map.
+    """Map the 52 actuator voltages to the physical Mirao52E aperture.
 
-    Reshape the 52-long vector v into 2D matrix representing the actual DM aperture.
-    Corners of the matrix are set to None for plotting.
-
-    Author: Nikita Vladimirov
+    Author: Nikita Vladimirov.
 
     Parameters
     ----------
-    v : numpy.ndarray
-        Flat array containing 52 actuator voltages.
+    v : array_like
+        Flat actuator-voltage array in hardware order.
 
     Returns
     -------
     numpy.ndarray
-        Eight-by-eight actuator map with unused corners set to NaN.
+        Eight-by-eight map with unused corners set to NaN.
     """
     M = np.zeros((8, 8))
     M[:, :] = None
@@ -1120,24 +1080,22 @@ def plotDM(
     save_dir_path: Path | None = None,
     show_fig: bool = False,
 ) -> None:
-    """Plot the current mirror state.
+    """Plot the physical actuator-voltage map.
 
     Parameters
     ----------
     cmd : NDArray
-        (8,8) array of DM voltages
-    title : str, default = ""
-        Title of plot window
-    cmap : str, default = "jet"
-        Colormap to use.
-    vmin : float, default = -0.25
-        Colormap minimum value
-    vmax : float, default = +0.25
-        Colormap maximum value
-    save_dir_path : Path, default = None
-        Path to save DM plot
-    show_fig : bool, default = False
-        Show result of DM map
+        Flat 52-element actuator-voltage array.
+    title : str
+        Label displayed above the voltage extrema.
+    cmap : str
+        Matplotlib colormap.
+    vmin, vmax : float
+        Color scale limits in volts.
+    save_dir_path : Path or None
+        Directory for mirror_positions.png; None skips saving.
+    show_fig : bool
+        Display interactively instead of closing the figure.
     """
     import matplotlib.pyplot as plt
 
