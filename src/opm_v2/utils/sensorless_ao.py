@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import zarr
+from localize_psf.fit import gauss2d as Gaussian2D
 from scipy.fft import dct
 from scipy.ndimage import center_of_mass, laplace
 from scipy.optimize import curve_fit
@@ -48,6 +49,7 @@ DEBUGGING = True
 MAXIMUM_MODE_DELTA = 0.5
 DEFAULT_PSF_RADIUS_PX = 3
 DEFAULT_SIGN_FIGS = 6
+_GAUSSIAN_2D = Gaussian2D()
 
 
 @dataclass
@@ -202,49 +204,34 @@ def get_metric(
     float
         calculated metric
     """
-    metrics_str_list = [
-        "DCT",
-        "localize_gauss_2d",
-        "gauss_2d",
-        "brightness",
-        "fourier_ratio",
-    ]
-    if metric_to_use not in metrics_str_list:
-        print(
-            "------- SensorlessAO -------"
-            f"ERROR: AO metric {metric_to_use} not supported"
-        )
-        return np.nan
-
     try:
-        if "DCT" in metric_to_use:
-            metric = metric_shannon_dct(image, psf_radius_px) * 100
-        elif "localize_gauss_2d" in metric_to_use:
-            metric = metric_localize_gauss2d(image)
-        elif "gauss_2d" in metric_to_use:
-            metric = (
-                metric_gauss2d(image)
-                if gaussian_prior is None
-                else metric_gauss2d(
+        if metric_to_use == "DCT":
+            return metric_shannon_dct(image, psf_radius_px) * 100
+        if metric_to_use == "localize_gauss_2d":
+            return metric_localize_gauss2d(image)
+        if metric_to_use == "gauss_2d":
+            if gaussian_prior is not None:
+                return metric_gauss2d(
                     image,
                     image_center=gaussian_prior.center,
                     threshold=gaussian_prior.threshold,
                     center_radius_px=gaussian_prior.center_radius_px,
                 )
-            )
-        elif "brightness" in metric_to_use:
-            metric = metric_brightness(image, percentile=None)
-        elif "fourier_ratio" in metric_to_use:
-            metric = metric_laplacian_variance(image)  # TODO
+            return metric_gauss2d(image)
+        if metric_to_use == "brightness":
+            return metric_brightness(image, percentile=None)
+        if metric_to_use == "fourier_ratio":
+            return metric_laplacian_variance(image)
+        print(
+            f"------- SensorlessAO -------ERROR: AO metric {metric_to_use} not supported"
+        )
     except Exception as e:
         print(
             "------- SensorlessAO -------"
             f"\nERROR: AO metric {metric_to_use} calculation failed with exception:"
             f"\n{e}"
         )
-        metric = np.nan
-
-    return metric
+    return np.nan
 
 
 def _prepare_camera_for_ao_snap(mmc: CMMCorePlus) -> str:
@@ -1564,188 +1551,6 @@ def plot_metric_progress(
         plt.close(fig)
 
 
-def plot_phase(
-    phase: dict, save_dir_path: Path | None = None, show_fig: bool = False
-) -> None:
-    """Plot the 2d Phase for a given set of modal coeffs.
-
-    Parameters
-    ----------
-    phase : Dict
-        Wavefront phase data and its extent.
-    save_dir_path : Path, optional
-        Path to save figure, by default None
-    show_fig : bool, optional
-        whether to display figure, by default False
-    """
-    import matplotlib
-    import matplotlib.pyplot as plt
-
-    if not show_fig:
-        matplotlib.use("Agg")
-    # --- Set rcParams (this affects all plots until you change/reset it) ---
-    plt.rcParams.update(
-        {
-            "font.size": 14,  # base font size
-            "axes.titlesize": 18,  # title size
-            "axes.labelsize": 16,  # x/y label size
-            "xtick.labelsize": 14,  # x-tick label size
-            "ytick.labelsize": 14,  # y-tick label size
-            "legend.fontsize": 14,  # legend size
-        }
-    )
-    # Create the plot
-    fig, ax = plt.subplots(figsize=(10, 6))
-    vrange = np.max([np.abs(phase["min"]), np.abs(phase["max"])])
-    im = ax.imshow(phase["phase"], cmap="seismic", vmin=-vrange, vmax=vrange)
-    plt.colorbar(im)
-    ax.set_title("Wavefront Phase")
-    ax.set_xticks([])
-    ax.set_yticks([])
-    plt.tight_layout()
-
-    if show_fig:
-        plt.show()
-    if save_dir_path:
-        fig.savefig(save_dir_path / Path("phase.png"))
-    if not show_fig:
-        plt.close(fig)
-
-
-def plot_2d_localization_fit_summary(
-    fit_results: dict[str, Any],
-    img: np.ndarray,
-    coords_2d: tuple[np.ndarray, ...],
-    save_dir_path: Path | None = None,
-    showfig: bool = False,
-) -> None:
-    """Generate a figure showing the localization an fit results.
-
-    Parameters
-    ----------
-    fit_results : _type_
-        _description_
-    img : _type_
-        _description_
-    coords_2d : _type_
-        _description_
-    save_dir_path : Path, optional
-        _description_, by default None
-    showfig : bool, optional
-        _description_, by default False
-
-    Returns
-    -------
-    _type_
-        _description_
-    """
-    # imports
-    import matplotlib
-    import matplotlib.pyplot as plt
-    from localize_psf.fit_psf import sxy2na
-    from localize_psf.localize import plot_bead_locations
-
-    matplotlib.use("Agg")
-
-    to_keep = fit_results["to_keep"]
-    sxy = fit_results["fit_params"][to_keep, 4]
-    amp = fit_results["fit_params"][to_keep, 0]
-    bg = fit_results["fit_params"][to_keep, 6]
-    centers = fit_results["fit_params"][to_keep][:, (3, 2, 1)]
-    cx = centers[:, 2]
-    cy = centers[:, 1]
-
-    width_ratios = [1, 0.7, 0.1, 0.1, 0.1]
-    height_ratios = [1, 0.1, 0.5, 0.5, 0.5, 0.5, 0.5]
-    figh_sum = plt.figure(figsize=(10, 8))
-    grid_sum = figh_sum.add_gridspec(
-        nrows=len(height_ratios),
-        ncols=len(width_ratios),
-        width_ratios=width_ratios,
-        height_ratios=height_ratios,
-        hspace=0.2,
-        wspace=0.3,
-    )
-
-    ax_proj_sxy = figh_sum.add_subplot(grid_sum[0, :2])
-    ax_cmap_i_sxy = figh_sum.add_subplot(grid_sum[0, 2])
-    ax_cmap_sxy = figh_sum.add_subplot(grid_sum[0, 4])
-    figh_sum = plot_bead_locations(
-        img,
-        centers,
-        weights=[fit_results["fit_params"][to_keep, 4]],
-        color_lists=["autumn"],
-        color_limits=[[0.05, 0.5]],
-        cbar_labels=[r"$\sigma_{xy}$"],
-        title="Max intensity projection with Sxy",
-        coords=coords_2d,
-        gamma=0.5,
-        axes=[ax_proj_sxy, ax_cmap_i_sxy, ax_cmap_sxy],
-    )
-    sxy_na = sxy2na(0.473, np.median(sxy))
-    ax_proj_sxy.set_title(
-        f"Sxy: mean={np.mean(sxy):.3f},"
-        f"median={np.median(sxy):.3f},"
-        f"NA (median):{sxy_na:.2f}"
-    )
-
-    # Create axes for plotting x, y specific results
-    ax_sxy_cx = figh_sum.add_subplot(grid_sum[3, 0])
-    ax_sxy_cy = figh_sum.add_subplot(grid_sum[3, 1:], sharey=ax_sxy_cx)
-    ax_amp_cx = figh_sum.add_subplot(grid_sum[4, 0], sharex=ax_sxy_cx)
-    ax_amp_cy = figh_sum.add_subplot(
-        grid_sum[4, 1:], sharey=ax_amp_cx, sharex=ax_sxy_cy
-    )
-    ax_bg_cx = figh_sum.add_subplot(grid_sum[5, 0], sharex=ax_sxy_cx)
-    ax_bg_cy = figh_sum.add_subplot(grid_sum[5, 1:], sharey=ax_bg_cx, sharex=ax_sxy_cy)
-    ax_sxy_cx.set_ylabel(r"$\sigma_{xy}$ ($\mu m$)")
-    ax_amp_cx.set_ylabel("amplitude")
-    ax_bg_cx.set_ylabel("background")
-    ax_bg_cx.set_xlabel(r"$C_x$ $\mu m$")
-    ax_bg_cy.set_xlabel(r"$C_y$ $\mu m$")
-    for ax in [ax_sxy_cy, ax_amp_cy, ax_bg_cy]:
-        ax.tick_params(labelleft=False)
-    for ax in [ax_sxy_cx, ax_sxy_cy, ax_amp_cx, ax_amp_cy]:
-        ax.tick_params(labelbottom=False)
-
-    # Set limits for visualizing sz
-    if max(amp) > 65000:
-        amp_max = 15000
-    else:
-        amp_max = np.max(amp) * 1.1
-    ax_sxy_cx.set_ylim(0, 1.0)
-    ax_sxy_cy.set_ylim(0, 1.0)
-    ax_amp_cx.set_ylim(0, amp_max)
-    ax_amp_cy.set_ylim(0, amp_max)
-    ax_bg_cx.set_ylim(0, amp_max)
-    ax_bg_cy.set_ylim(0, amp_max)
-    ax_sxy_cx.set_xlim(0, img.shape[1] * 0.115)
-    ax_sxy_cy.set_xlim(0, img.shape[0] * 0.115)
-    ax_amp_cx.set_xlim(0, img.shape[1] * 0.115)
-    ax_amp_cy.set_xlim(0, img.shape[0] * 0.115)
-    ax_bg_cx.set_xlim(0, img.shape[1] * 0.115)
-    ax_bg_cy.set_xlim(0, img.shape[0] * 0.115)
-    # Plot directional results
-    ax_sxy_cx.plot(cx, sxy, c="b", marker=".", markersize=3, linestyle="none")
-    ax_sxy_cy.plot(cy, sxy, c="b", marker=".", markersize=3, linestyle="none")
-    ax_amp_cx.plot(cx, amp, c="b", marker=".", markersize=3, linestyle="none")
-    ax_amp_cy.plot(cy, amp, c="b", marker=".", markersize=3, linestyle="none")
-    ax_bg_cx.plot(cx, bg, c="b", marker=".", markersize=3, linestyle="none")
-    ax_bg_cy.plot(cy, bg, c="b", marker=".", markersize=3, linestyle="none")
-
-    if showfig:
-        figh_sum.show()
-        plt.show()
-    else:
-        plt.close(figh_sum)
-    if save_dir_path:
-        figh_sum.savefig(save_dir_path / Path("ao_localization_results.png"), dpi=150)
-
-    figh_sum = None
-    del figh_sum
-    return None
-
-
 # -------------------------------------------------#
 # Functions for preparing data
 # -------------------------------------------------#
@@ -1804,49 +1609,6 @@ def get_cropped_image(
 # -------------------------------------------------#
 
 
-def metric_r_power_integral(
-    img: np.ndarray, integration_radius: int = 40, power: int = 2
-) -> float:
-    """TODO.
-
-    Parameters
-    ----------
-    img : np.ndarray
-        _description_
-    integration_radius : int, optional
-        _description_, by default 40
-    power : int, optional
-        _description_, by default 2
-
-    Returns
-    -------
-    float
-        _description_
-
-    Raises
-    ------
-    ValueError
-        _description_
-    """
-    h, w = img.shape
-    if min(h, w) < 2 * integration_radius:
-        raise ValueError("Radius too large for image size")
-
-    bg = np.percentile(img, 99)
-    roi_binary = np.zeros(img.shape)
-    roi_binary[img > bg] = 1
-
-    cy, cx = center_of_mass(roi_binary)
-    # print(f"Center of mass {cy},{cx}")
-
-    y, x = np.ogrid[:h, :w]
-    dist = np.sqrt((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2)
-    mask = (dist <= integration_radius).astype(int)
-
-    weighted = img * mask * (dist**power)
-    return float(weighted.sum() / mask.sum())
-
-
 def gauss2d(
     coords_xy: NDArray,
     amplitude: float,
@@ -1856,44 +1618,11 @@ def gauss2d(
     sigma_y: float,
     offset: float,
 ) -> NDArray:
-    """
-    Generate a 2D Gaussian function for curve fitting.
-
-    Parameters
-    ----------
-    coords_xy : NDArray
-        Meshgrid coordinates (x, y).
-    amplitude : float
-        Peak intensity of the Gaussian.
-    center_x : float
-        X-coordinate of the Gaussian center.
-    center_y : float
-        Y-coordinate of the Gaussian center.
-    sigma_x : float
-        Standard deviation along the x-axis.
-    sigma_y : float
-        Standard deviation along the y-axis.
-    offset : float
-        Background offset intensity.
-
-    Returns
-    -------
-    raveled_gauss2d : NDArray
-        Flattened 2D Gaussian function values.
-    """
+    """Adapt the upstream asymmetric Gaussian to an axis-aligned curve_fit model."""
     x, y = coords_xy
-    raveled_gauss2d = (
-        offset
-        + amplitude
-        * np.exp(
-            -(
-                ((x - center_x) ** 2 / (2 * sigma_x**2))
-                + ((y - center_y) ** 2 / (2 * sigma_y**2))
-            )
-        )
+    return _GAUSSIAN_2D.model(
+        (y, x), np.array([amplitude, center_x, center_y, sigma_x, sigma_y, offset, 0.0])
     ).ravel()
-
-    return raveled_gauss2d
 
 
 def compute_otf_support_px(img: NDArray, psf_radius_px: float) -> int:
@@ -1917,25 +1646,6 @@ def compute_otf_support_px(img: NDArray, psf_radius_px: float) -> int:
     cutoff = np.ceil(w / (2 * psf_radius_px)).astype(int)
 
     return cutoff
-
-
-def normL2(x: NDArray) -> float:
-    """
-    Compute the L2 norm of an n-dimensional array.
-
-    Parameters
-    ----------
-    x : NDArray
-        Input array.
-
-    Returns
-    -------
-    l2norm : float
-        L2 norm of the array.
-    """
-    l2norm = np.sqrt(np.sum(x.flatten() ** 2))
-
-    return l2norm
 
 
 def shannon(spectrum_2d: NDArray, otf_support_px: int = 100) -> float:
@@ -1978,50 +1688,6 @@ def shannon(spectrum_2d: NDArray, otf_support_px: int = 100) -> float:
     return metric
 
 
-def dct_2d(image: NDArray) -> NDArray:
-    """
-    Compute the two-dimensional discrete cosine transform of an image.
-
-    Parameters
-    ----------
-    image : NDArray
-        2D image array.
-
-    Returns
-    -------
-    dct_2d : NDArray
-        Transformed image using DCT.
-    """
-    dct_2d = dct(
-        dct(image.astype(np.float32), axis=0, norm="ortho"), axis=1, norm="ortho"
-    )
-
-    return dct_2d
-
-
-def quadratic(x: float | NDArray, a: float, b: float, c: float) -> float | NDArray:
-    """
-    Quadratic function evaluation at x.
-
-    Parameters
-    ----------
-    x : float
-        Point to evaluate.
-    a : float
-        x^2 coefficient.
-    b : float
-        x coefficient.
-    c : float
-        Offset.
-
-    Returns
-    -------
-    value : float
-        a * x^2 + b * x + c
-    """
-    return a * x**2 + b * x + c
-
-
 def quadratic_fit(x: NDArray, y: NDArray) -> Sequence[float]:
     """
     Quadratic function for curve fitting.
@@ -2042,146 +1708,6 @@ def quadratic_fit(x: NDArray, y: NDArray) -> Sequence[float]:
     coeffs = np.linalg.lstsq(A, y, rcond=None)[0]
 
     return coeffs
-
-
-def normalize_roi(
-    roi: np.ndarray, bg_percentile: float = 25.0, debug_mode: bool = False
-) -> np.ndarray:
-    """Normalize an image region to the interval from zero to one.
-
-    Scale values between the configured low percentile and the maximum.
-
-    Parameters
-    ----------
-    roi : numpy.ndarray
-        Two-dimensional image region.
-    bg_percentile : float
-        Percentile used as the background level.
-    debug_mode : bool
-        Whether to print normalization values.
-
-    Returns
-    -------
-    numpy.ndarray
-        Normalized image region.
-    """
-    assert len(roi.shape) == 2, "Error: ROI captured by camera must be 2D."
-    bg = np.percentile(roi, bg_percentile)
-    peak = roi.max()
-    if peak <= bg:
-        raise ValueError("ROI must have contrast above its background")
-    roi_normalized = (roi - bg) / (peak - bg)
-    roi_normalized = np.clip(roi_normalized, 0, 1)
-    if debug_mode:
-        print(
-            "normalize_roi() values (low_percentile, background, peak):"
-            + str(bg_percentile)
-            + ",  "
-            + f"{bg:2.3f}"
-            + ",  "
-            + f"{peak:2.3f}"
-        )
-    return roi_normalized
-
-
-# -------------------------------------------------#
-# Localization methods to generate ROIs for fitting
-# -------------------------------------------------#
-
-
-def localize_2d_img(
-    img: np.ndarray,
-    dxy: float,
-    localize_psf_filters: dict | None = None,
-    save_dir_path: Path | None = None,
-    label: str = "",
-    showfig: bool = False,
-    verbose: bool = True,
-) -> dict:
-    """TODO.
-
-    Parameters
-    ----------
-    img : _type_
-        _description_
-    dxy : _type_
-        _description_
-    localize_psf_filters : dict or None, optional
-        Localization thresholds and parameter bounds. Uses standard OPM
-        localization bounds when omitted.
-    save_dir_path : Path, optional
-        _description_, by default None
-    label : str, optional
-        _description_, by default ""
-    showfig : bool, optional
-        _description_, by default False
-    verbose : bool, optional
-        _description_, by default False
-
-    Returns
-    -------
-    _type_
-        _description_
-    """
-    from localize_psf.fit_psf import gaussian3d_psf_model
-    from localize_psf.localize import (
-        get_coords,
-        get_param_filter,
-        localize_beads_generic,
-    )
-
-    if localize_psf_filters is None:
-        localize_psf_filters = {
-            "threshold": 300,
-            "amp_bounds": (200, 50000),
-            "sxy_bounds": (0.100, 1.0),
-        }
-
-    # Define fitting model and coordinates
-    model = gaussian3d_psf_model()
-    coords_3d = get_coords((1, *img.shape), (1, dxy, dxy))
-    coords_2d = get_coords(img.shape, (dxy, dxy))
-
-    # Set fit bounds and parameter filters
-    threshold = localize_psf_filters["threshold"]
-    amp_bounds = localize_psf_filters["amp_bounds"]
-    sxy_bounds = localize_psf_filters["sxy_bounds"]
-    fit_dist_max_err = (0, dxy * 2)
-    fit_roi_size = (1, int(dxy * 9), int(dxy * 9))
-    # fit_roi_size = (1, 9, 9)
-    min_spot_sep = (0, 1)
-    dist_boundary_min = (0, 1.0)
-
-    param_filter = get_param_filter(
-        coords_3d,
-        fit_dist_max_err=fit_dist_max_err,
-        min_spot_sep=min_spot_sep,
-        amp_bounds=amp_bounds,
-        dist_boundary_min=dist_boundary_min,
-        sigma_bounds=((0, sxy_bounds[0]), (1, sxy_bounds[1])),
-    )
-    # Run localization function
-    _, r, _ = localize_beads_generic(
-        img,
-        (1, dxy, dxy),
-        threshold=threshold,
-        roi_size=fit_roi_size,
-        filter_sigma_small=None,
-        filter_sigma_large=None,
-        min_spot_sep=min_spot_sep,
-        model=model,
-        filter=param_filter,
-        max_nfit_iterations=100,
-        use_gpu_fit=False,
-        use_gpu_filter=False,
-        return_filtered_images=False,
-        fit_filtered_images=False,
-        verbose=verbose,
-    )
-    if save_dir_path:
-        plot_2d_localization_fit_summary(r, img, coords_2d, save_dir_path, showfig)
-
-    return r
 
 
 # -------------------------------------------------#
@@ -2274,7 +1800,6 @@ def metric_shannon_dct(
     entropy_metric : float
         Shannon entropy metric.
     """
-    # TODO: Test changes!
     # Crop image if necessary
     if crop_size:
         if image_center is None:
@@ -2283,14 +1808,13 @@ def metric_shannon_dct(
             center = image_center
         image = get_cropped_image(image, crop_size, center)
 
-    # if not crop_size:
-    #     crop_size = min(image.shape)-1
-
     # Compute the cutoff frequency based on OTF radius
     cutoff = compute_otf_support_px(image, psf_radius_px)
 
     # Compute DCT
-    dct_result = dct_2d(image)
+    dct_result = dct(
+        dct(image.astype(np.float32), axis=0, norm="ortho"), axis=1, norm="ortho"
+    )
 
     # Compute Shannon entropy within the cutoff radius
     shannon_dct = shannon(dct_result, cutoff)
@@ -2519,41 +2043,46 @@ def metric_gauss2d(
 
 
 def metric_localize_gauss2d(image: NDArray) -> float:
-    """TODO.
+    """Score localized spots by inverse median fitted lateral sigma."""
+    from localize_psf.fit_psf import gaussian3d_psf_model
+    from localize_psf.localize import (
+        get_coords,
+        get_param_filter,
+        localize_beads_generic,
+    )
 
-    Parameters
-    ----------
-    image : NDArray
-        _description_
-
-    Returns
-    -------
-    float
-        _description_
-    """
+    dxy = 0.115
+    spacing = (1, dxy, dxy)
     try:
-        fit_results = localize_2d_img(
+        param_filter = get_param_filter(
+            get_coords((1, *image.shape), spacing),
+            fit_dist_max_err=(0, dxy * 2),
+            min_spot_sep=(0, 1),
+            amp_bounds=(1000, 65000),
+            dist_boundary_min=(0, 1.0),
+            sigma_bounds=((0, 0.100), (1, 2.0)),
+        )
+        _, fit_results, _ = localize_beads_generic(
             image,
-            0.115,
-            {
-                "threshold": 1000,
-                "amp_bounds": (1000, 65000),
-                "sxy_bounds": (0.100, 2.0),
-            },
-            save_dir_path=None,
-            label="",
-            showfig=False,
+            spacing,
+            threshold=1000,
+            roi_size=(1, int(dxy * 9), int(dxy * 9)),
+            filter_sigma_small=None,
+            filter_sigma_large=None,
+            min_spot_sep=(0, 1),
+            model=gaussian3d_psf_model(),
+            filter=param_filter,
+            max_nfit_iterations=100,
+            use_gpu_fit=False,
+            use_gpu_filter=False,
+            return_filtered_images=False,
+            fit_filtered_images=False,
             verbose=False,
         )
-
-        to_keep = fit_results["to_keep"]
-        sxy = fit_results["fit_params"][to_keep, 4]
-        metric = 1.0 / np.median(sxy)
+        return 1.0 / np.median(fit_results["fit_params"][fit_results["to_keep"], 4])
     except Exception as e:
         print(f"2d localization and fit exceptions: {e}")
-        metric = np.nan
-
-    return metric
+        return np.nan
 
 
 # -------------------------------------------------#

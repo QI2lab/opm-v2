@@ -8,14 +8,13 @@ import pytest
 from opm_v2.utils import sensorless_ao as ao
 
 
-def test_localize_metric_fits_synthetic_spots_without_writing_figures(monkeypatch):
+def test_localize_metric_fits_synthetic_spots_without_writing_figures(
+    monkeypatch, tmp_path
+):
     """Execute the CPU localization dependency used by the GUI's legacy metric."""
     yy, xx = np.indices((64, 64), dtype=float)
 
-    def unexpected_plot(*args, **kwargs):
-        raise AssertionError("Metric-only localization must not write a plot")
-
-    monkeypatch.setattr(ao, "plot_2d_localization_fit_summary", unexpected_plot)
+    monkeypatch.chdir(tmp_path)
     metrics = []
     for sigma in (2.0, 4.0):
         image = 100 + 10000 * np.exp(
@@ -24,6 +23,18 @@ def test_localize_metric_fits_synthetic_spots_without_writing_figures(monkeypatc
         metrics.append(ao.metric_localize_gauss2d(image))
     assert np.isfinite(metrics).all()
     assert metrics[0] > 1.8 * metrics[1]
+    assert not list(tmp_path.iterdir())
+
+
+def test_upstream_gaussian_matches_axis_aligned_model():
+    y, x = np.indices((32, 40), dtype=float)
+    amplitude, cx, cy, sx, sy, offset = (1200, 13.2, 17.1, 1.4, 2.3, 100)
+    expected = offset + amplitude * np.exp(
+        -((x - cx) ** 2 / (2 * sx**2) + (y - cy) ** 2 / (2 * sy**2))
+    )
+    np.testing.assert_array_equal(
+        ao.gauss2d((x, y), amplitude, cx, cy, sx, sy, offset), expected.ravel()
+    )
 
 
 def spot(center=(25.3, 30.2), widths=(2.0, 3.0), amplitude=5000.0):
