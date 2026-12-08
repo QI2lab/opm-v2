@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 import traceback
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,7 +22,7 @@ from scipy.ndimage import center_of_mass, laplace
 from scipy.optimize import curve_fit
 
 from opm_v2.engine.debug_printing import info, warning
-from opm_v2.hardware.camera import prepare_internal_snap
+from opm_v2.hardware.camera import prepare_internal_snap, snap_with_recovery
 from opm_v2.utils.ao_cancel import AOCancelled, check_ao_stop
 from opm_v2.utils.ao_policy import PREVIOUS_Z, initial_correction
 from opm_v2.utils.metadata_serialization import json_metadata
@@ -272,39 +273,13 @@ def _snap_ao_image(
     mmc: CMMCorePlus,
     opm_nidaq: OPMNIDAQ | None,
 ) -> NDArray:
-    """Snap one AO image, recovering the camera once on a device failure.
-
-    Returns
-    -------
-    numpy.ndarray
-        Camera image from the initial snap or its single retry.
-
-    Raises
-    ------
-    RuntimeError
-        If recovery fails or the camera's retry also fails.
-    TimeoutError
-        If no DAQ recovery controller was supplied and the initial snap times out.
-    """
-    try:
-        return mmc.snap()
-    except (RuntimeError, TimeoutError) as first_error:
-        if opm_nidaq is None:
-            raise
-        _recover_ao_camera_snap(mmc, opm_nidaq, first_error)
-    try:
-        image = mmc.snap()
-    except (RuntimeError, TimeoutError) as retry_error:
-        raise RuntimeError(
-            "AO camera snap failed after one recovery attempt"
-        ) from retry_error
-
-    info(
-        "AO CAMERA RECOVERED",
-        f"DAQ mode: {opm_nidaq.scan_type}",
-        "Internal-trigger snap received after one retry",
+    """Snap an AO image, re-arming the same DAQ waveform if recovery is needed."""
+    recover = (
+        partial(_recover_ao_camera_snap, mmc, opm_nidaq)
+        if opm_nidaq is not None
+        else None
     )
-    return image
+    return snap_with_recovery(mmc, recover, label="AO")
 
 
 def acquire_metric_image(

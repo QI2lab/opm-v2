@@ -5,7 +5,11 @@ from unittest.mock import MagicMock, call
 import pytest
 from pymmcore_plus import CMMCorePlus
 
-from opm_v2.hardware.camera import camera_roi_from_center, prepare_internal_snap
+from opm_v2.hardware.camera import (
+    camera_roi_from_center,
+    prepare_internal_snap,
+    snap_with_recovery,
+)
 
 
 def test_camera_roi_preserves_odd_crop_center():
@@ -40,3 +44,13 @@ def test_internal_snap_requires_active_camera():
         prepare_internal_snap(mmc)
     mmc.stopSequenceAcquisition.assert_not_called()
     mmc.setProperty.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("camera"), TimeoutError("camera")])
+def test_snap_without_recovery_propagates_original_error(failure):
+    mmc = MagicMock(spec=CMMCorePlus)
+    mmc.snap.side_effect = failure
+    with pytest.raises(type(failure)) as error:
+        snap_with_recovery(mmc, None, label="AO")
+    assert error.value is failure
+    mmc.snap.assert_called_once_with()
