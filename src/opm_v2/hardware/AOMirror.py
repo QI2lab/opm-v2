@@ -12,10 +12,7 @@ import numpy as np
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike, NDArray
 
-try:
-    import wavekit_py as wkpy
-except ImportError:
-    wkpy = None
+wkpy = None
 
 DEBUGGING = False
 
@@ -148,7 +145,7 @@ class AOMirror:
             If a configured mirror-state array has an invalid shape.
         """
         # Set the first instance of this class as the global singleton
-        global _instance_mirror
+        global _instance_mirror, wkpy
         if _instance_mirror is not None:
             raise RuntimeError("AOMirror is already initialized; use instance()")
         self.simulate = simulate
@@ -194,10 +191,13 @@ class AOMirror:
             return
 
         if wkpy is None:
-            raise RuntimeError(
-                "wavekit_py is unavailable. Install the Imagine Optic SDK or "
-                "construct AOMirror with simulate=True."
-            )
+            try:
+                import wavekit_py as wkpy
+            except ImportError as exc:
+                raise RuntimeError(
+                    "wavekit_py is unavailable. Install the Imagine Optic SDK or "
+                    "construct AOMirror with simulate=True."
+                ) from exc
         if any(
             path is None
             for path in (

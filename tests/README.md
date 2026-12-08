@@ -18,12 +18,16 @@ The two markers are `unit` and `integration`; Qt tests use `integration`.
 `uv run pytest` runs all tests together. Windows CI isolates the Qt integration
 tests in their own process and combines coverage.
 
-GUI acquisition integration tests run the production engine with hardware
-sequencing enabled. [_simulated_opm.py](_simulated_opm.py) supplies external-device
-I/O and voltage-dependent optical feedback; the native Micro-Manager demo camera
-supplies sequenced frames. Tests execute AO probes, metrics, fits, and persistence,
-and check camera/stage ordering and indexed image storage.
+Full Qt acquisitions and Stage Explorer snaps use the production controllers
+with fake vendor SDKs in [_hardware_mocks.py](_hardware_mocks.py).
+[_simulated_opm.py](_simulated_opm.py) clocks the actual NI buffers, simulates ASI
+motion, and renders sensor-space images from illumination, exposure, focus,
+galvo samples, and actuator readback. The native MMCore runner delivers frames
+and metadata to the real storage handlers. AO metrics and optimization remain
+active.
 
-The test harness rejects instrument configurations and unmocked serial, Firmata,
-NI, Picard, and mirror connections. Device tests replace these transport and SDK
-boundaries while exercising the production control logic.
+The optical spot and linear scan are deterministic contract models, not
+calibrated diffraction, noise, or stage-acceleration simulations. Tests verify
+device commands and physical sampling separately from planned metadata.
+
+The harness blocks instrument configuration and native SDK/transport access.

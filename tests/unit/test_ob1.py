@@ -1,40 +1,39 @@
 """Exercise Arduino handshake callbacks with Firmata pins mocked."""
 
 import importlib
-from unittest.mock import MagicMock, call
 
 import pytest
+from tests._hardware_mocks import FirmataBoard
 
 from opm_v2.hardware.ElveFlow import OB1Controller
 
 
 def test_physical_ob1_pin_handshake_and_cleanup(monkeypatch, capsys):
     module = importlib.import_module("opm_v2.hardware.ElveFlow")
-    board, output, input_pin = MagicMock(), MagicMock(), MagicMock()
-    board.get_pin.side_effect = [output, input_pin]
+    board = FirmataBoard()
     monkeypatch.setattr(module.pyfirmata2, "Arduino", lambda _: board)
     ticks = iter([0.0, 0.0, 0.25, 0.5])
     monkeypatch.setattr(module, "perf_counter", lambda: next(ticks))
     controller = OB1Controller(port="mock", simulate=False)
     controller.init_board()
-    board.setSamplingInterval.assert_called_once_with(1000)
-    assert board.get_pin.call_args_list == [call("d:7:o"), call("d:8:i")]
-    input_pin.register_callback.assert_called_once_with(controller._input_callback)
-    input_pin.enable_reporting.assert_called_once()
+    assert board.intervals_ms == [1000]
+    assert board.pin_requests == ["d:7:o", "d:8:i"]
+    assert board.input.callback == controller._input_callback
+    assert board.input.reporting
     controller.trigger_OB1(0.5)
-    assert output.write.call_args_list == [call(False), call(True), call(False)]
+    assert board.output.writes == [False, True, False]
     assert controller.trigger_count == 1 and controller.last_pulse_duration == 0.5
-    board.iterate.side_effect = lambda: controller._input_callback(1, verbose=True)
+    assert board.pending_ack and board.pulses == 1
     controller.wait_for_OB1()
-    assert not controller._from_OB1_pin_high
+    assert not controller._from_OB1_pin_high and not board.pending_ack
+    controller._input_callback(1, verbose=True)
     controller._input_callback(0)
     assert not controller._from_OB1_pin_high
     assert "received trigger" in capsys.readouterr().out
     controller.set_polling_rate(25)
-    board.setSamplingInterval.assert_called_with(25)
+    assert board.intervals_ms == [1000, 25]
     controller.close_board()
-    output.write.assert_called_with(False)
-    board.exit.assert_called_once()
+    assert not board.output.writes[-1] and board.closed
     assert controller.board is None and controller.to_OB1_pin is None
 
 

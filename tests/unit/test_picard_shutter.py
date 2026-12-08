@@ -5,26 +5,17 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from tests._hardware_mocks import PicardDevice
+from tests._hardware_mocks import PicardDevice, PicardDriver, UsbError
 
 from opm_v2.hardware import PicardShutter as shutter_module
 
 
-class UsbError(RuntimeError):
-    pass
-
-
 @pytest.fixture
 def physical_shutter(monkeypatch):
-    device = PicardDevice()
-    driver = SimpleNamespace(
-        Shutter=lambda: device,
-        ShutterState=SimpleNamespace(Open="Open", Closed="Closed"),
-        UsbDeviceException=UsbError,
-    )
+    driver = PicardDriver()
     monkeypatch.setattr(shutter_module, "PiUsbNet", driver)
     shutter = shutter_module.PicardShutter(shutter_id=7, verbose=True)
-    return shutter, device
+    return shutter, driver.device
 
 
 def test_physical_shutter_uses_state_callbacks_and_verified_readback(
@@ -100,7 +91,7 @@ def test_failed_usb_open_does_not_publish_a_disconnected_shutter(
     monkeypatch.setattr(
         shutter_module,
         "PiUsbNet",
-        SimpleNamespace(Shutter=lambda: device, UsbDeviceException=UsbError),
+        PicardDriver(device),
     )
     with pytest.raises(RuntimeError, match="connect"):
         shutter_module.PicardShutter(shutter_id=7)

@@ -1,6 +1,7 @@
 """Device-boundary fakes for the serial pump, Picard SDK, and NI tasks."""
 
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -154,6 +155,81 @@ class PicardDevice:
             self.StateChanged.emit(self, SimpleNamespace(State=value))
 
 
+class UsbError(RuntimeError):
+    pass
+
+
+class PicardDriver(SimpleNamespace):
+    def __init__(self, device=None):
+        self.device = device if device is not None else PicardDevice()
+        super().__init__(
+            Shutter=lambda: self.device,
+            ShutterState=SimpleNamespace(Open="Open", Closed="Closed"),
+            UsbDeviceException=UsbError,
+        )
+
+
+class FirmataPin:
+    def __init__(self, board):
+        self.board = board
+        self.writes = []
+        self.callback = None
+        self.reporting = False
+
+    def write(self, value):
+        if self.writes and self.writes[-1] and not value:
+            self.board.pending_ack = True
+            self.board.pulses += 1
+        self.writes.append(bool(value))
+
+    def register_callback(self, callback):
+        self.callback = callback
+
+    def enable_reporting(self):
+        self.reporting = True
+
+
+class FirmataBoard:
+    """Acknowledge a complete output pulse on the enabled input pin."""
+
+    def __init__(self):
+        self.output = FirmataPin(self)
+        self.input = FirmataPin(self)
+        self.pin_requests = []
+        self.intervals_ms = []
+        self.pending_ack = False
+        self.pulses = 0
+        self.closed = False
+
+    def get_pin(self, location):
+        self.pin_requests.append(location)
+        return self.output if location.endswith(":o") else self.input
+
+    def setSamplingInterval(self, interval):
+        self.intervals_ms.append(interval)
+
+    def iterate(self):
+        assert self.pending_ack and self.input.reporting, (
+            "OB1 is waiting without a pulse"
+        )
+        self.pending_ack = False
+        self.input.callback(1)
+
+    def exit(self):
+        assert not self.output.writes[-1]
+        self.closed = True
+
+
+@dataclass(frozen=True)
+class CameraExposure:
+    """Physical outputs during one camera exposure and on its falling edge."""
+
+    rising: np.ndarray
+    falling: np.ndarray
+    galvos: np.ndarray
+    galvos_after: np.ndarray
+
+
 class DAQTask:
     """Record NI configuration and waveform writes, with injected task failures."""
 
@@ -190,6 +266,11 @@ class DAQTask:
             self.writes.append((method, np.asarray(args[4]).copy(), args[0]))
             if args[5] is not None:
                 args[5]._obj.value = args[0]
+            if args[1]:
+                if method == "WriteAnalogF64":
+                    self.driver.galvos = self.writes[-1][1][0].copy()
+                else:
+                    self.driver.digital = self.writes[-1][1][0].copy()
 
     def WriteAnalogF64(self, *args):
         self._record("WriteAnalogF64", args)
@@ -201,6 +282,8 @@ class DAQTask:
         self._record("StartTask")
         assert not self.cleared
         self.running = True
+        if self.name == "TaskDO":
+            self.driver.camera_edges = 0
 
     def StopTask(self):
         self._record("StopTask")
@@ -213,10 +296,16 @@ class DAQTask:
 
 
 class DAQDriver:
-    def __init__(self):
+    """Consume the actual SDK buffers on camera edges, not acquisition metadata."""
+
+    def __init__(self, name="Dev1"):
+        self.name = name
         self.tasks = []
         self.commands = []
         self.failure = None
+        self.galvos = np.zeros(2)
+        self.digital = np.zeros(8, dtype=np.uint8)
+        self.camera_edges = 0
         self.DAQmxFunctions = SimpleNamespace(
             InvalidTaskError=type("InvalidTaskError", (RuntimeError,), {})
         )
@@ -239,13 +328,73 @@ class DAQDriver:
         self.tasks.append(task)
         return task
 
+    def active_task(self, name):
+        for task in reversed(self.tasks):
+            if task.name == name and not task.cleared:
+                assert task.running, f"{name} is not running"
+                return task
+        raise AssertionError(f"{name} has not been programmed")
+
+    def expose(self, exposure_ms):
+        """Clock one rising/falling edge pair and return the emitted signals."""
+        di, do, ao = (self.active_task(f"Task{name}") for name in ("DI", "DO", "AO"))
+        camera = di.CreateDIChan.call_args.args[0]
+        assert camera == f"/{self.name}/PFI0"
+        assert di.CfgChangeDetectionTiming.call_args.args[:2] == (camera, camera)
+        assert di.CfgDigEdgeStartTrig.call_args.args == (camera, self.DAQmx_Val_Rising)
+        routes = dict(call.args for call in di.ExportSignal.call_args_list)
+        change = routes[self.DAQmx_Val_ChangeDetectionEvent]
+        assert change == f"/{self.name}/PFI2"
+        assert routes[self.DAQmx_Val_StartTrigger] == f"/{self.name}/PFI1"
+        clock = do.CfgSampClkTiming.call_args.args
+        assert clock[0] == change and clock[3] == self.DAQmx_Val_ContSamps
+        assert do.CreateDOChan.call_args.args == (
+            f"/{self.name}/port0/line0:7",
+            "DO_LaserControl",
+            self.DAQmx_Val_ChanForAllLines,
+        )
+        assert [entry.args[0] for entry in ao.CreateAOVoltageChan.call_args_list] == [
+            f"/{self.name}/ao0",
+            f"/{self.name}/ao1",
+        ]
+        digital = do.writes[-1][1]
+        assert len(digital) == clock[-1] and len(digital) % 2 == 0
+        index = self.camera_edges % len(digital)
+        rising, falling = digital[index : index + 2]
+        self.camera_edges += 2
+
+        galvos = self.galvos[None]
+        after = self.galvos
+        if ao.CfgSampClkTiming.called:
+            analog = ao.writes[-1][1]
+            clock = ao.CfgSampClkTiming.call_args.args
+            assert len(analog) == clock[-1]
+            if clock[0] == change:
+                assert len(analog) == len(digital)
+                galvos, after = analog[index : index + 1], analog[index + 1]
+            else:
+                assert clock[0] == "" and clock[3] == self.DAQmx_Val_FiniteSamps
+                assert ao.CfgDigEdgeStartTrig.call_args.args == (
+                    camera,
+                    self.DAQmx_Val_Rising,
+                )
+                ao.SetStartTrigRetriggerable.assert_called_with(True)
+                assert abs((len(analog) - 1) - exposure_ms * clock[1] / 1000) <= 1
+                galvos, after = analog[:-1], analog[-1]
+        self.galvos = after.copy()
+        self.digital = falling.copy()
+        return CameraExposure(
+            rising.copy(), falling.copy(), galvos.copy(), after.copy()
+        )
+
 
 class WaveKitDriver(SimpleNamespace):
     """Provide closed-loop SDK results and record cumulative mirror movement."""
 
-    def __init__(self):
+    def __init__(self, system_flat=0.1, factory_flat=0.2):
         super().__init__()
         self.voltage = np.zeros(52)
+        self.system_flat = np.full(52, system_flat)
         camera = MagicMock()
         camera.get_raw_image.return_value = np.ones((4, 4))
         wfc = MagicMock()
@@ -253,7 +402,7 @@ class WaveKitDriver(SimpleNamespace):
         wfc.move_to_relative_positions.side_effect = self.move
         wfc.move_to_absolute_positions.side_effect = self.set_voltage
         wfc.get_current_positions.side_effect = lambda: self.voltage.copy()
-        wfc.get_positions_from_file.return_value = np.full(52, 0.1)
+        wfc.get_positions_from_file.return_value = self.system_flat.copy()
         manager = MagicMock()
         manager.get_actuator_prefs.return_value = SimpleNamespace(
             min_value=-100, max_value=100
@@ -282,7 +431,7 @@ class WaveKitDriver(SimpleNamespace):
         self.E_COMPUTEPHASESET = SimpleNamespace(ZONAL="zonal")
         self.WavefrontCorrectorSet = MagicMock()
         self.WavefrontCorrectorSet.return_value.get_flat_mirror_positions.return_value = np.full(
-            52, 0.2
+            52, factory_flat
         )
         self.HasoConfig = SimpleNamespace(
             get_config=MagicMock(

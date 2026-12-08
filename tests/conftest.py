@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,19 +14,32 @@ TEST_CATEGORIES = {"unit": "unit", "gui": "integration", "integration": "integra
 def hardware_io_boundary(monkeypatch) -> None:
     """Reject instrument configuration and real device transports in every test."""
     import importlib
-    from types import ModuleType, SimpleNamespace
 
     import pyfirmata2
     import serial
 
     from opm_v2 import _app
+    from opm_v2._update_config_widget import OPMSettingsV2
 
     def unmocked_transport(*_args, **_kwargs):
         raise AssertionError("Hardware I/O must use a test mock")
 
     monkeypatch.setattr(serial, "Serial", unmocked_transport)
     monkeypatch.setattr(pyfirmata2, "Arduino", unmocked_transport)
+    # Real loaders remain testable, but can only load an explicitly installed fake.
+    for module in ("PyDAQmx", "PiUsbNet", "clr", "wavekit_py"):
+        monkeypatch.setitem(sys.modules, module, None)
+    for module, attribute in (
+        ("OPMNIDAQ", "daqmx"),
+        ("PicardShutter", "PiUsbNet"),
+        ("AOMirror", "wkpy"),
+    ):
+        monkeypatch.setattr(
+            importlib.import_module(f"opm_v2.hardware.{module}"), attribute, None
+        )
+
     initialize_store = _app.ConfigStore.__init__
+    initialize_widget = OPMSettingsV2.__init__
     create_gui = _app.create_mmgui
 
     def demo_gui(*args, **kwargs):
@@ -35,35 +49,39 @@ def hardware_io_boundary(monkeypatch) -> None:
         ), "Instrument configuration is forbidden in tests"
         return create_gui(*args, **kwargs)
 
-    def test_configuration(store, path):
+    def check_test_config(path):
         assert Path(path).resolve() != _app.DEFAULT_CONFIG_PATH.resolve(), (
             "Tests must use a temporary OPM configuration"
         )
+
+    def test_configuration(store, path):
+        check_test_config(path)
         initialize_store(store, path)
+
+    def test_widget(widget, config_path, parent=None):
+        check_test_config(config_path)
+        initialize_widget(widget, config_path, parent)
 
     monkeypatch.setattr(_app, "create_mmgui", demo_gui)
     monkeypatch.setattr(_app.ConfigStore, "__init__", test_configuration)
-    ni = importlib.import_module("opm_v2.hardware.OPMNIDAQ")
-    picard = importlib.import_module("opm_v2.hardware.PicardShutter")
-    mirror = importlib.import_module("opm_v2.hardware.AOMirror")
-    load_ni, load_picard = ni._load_daqmx, picard._load_piusb
+    monkeypatch.setattr(OPMSettingsV2, "__init__", test_widget)
 
-    def ni_driver():
-        load_ni()
-        if isinstance(ni.daqmx, ModuleType):
-            monkeypatch.setattr(ni.daqmx, "Task", unmocked_transport)
-            monkeypatch.setattr(ni.daqmx, "DAQmxResetDevice", unmocked_transport)
 
-    def picard_driver():
-        load_picard()
-        assert picard.PiUsbNet is None or isinstance(
-            picard.PiUsbNet, SimpleNamespace
-        ), "The Picard SDK must use a test mock"
+@pytest.fixture(autouse=True)
+def reset_acquisition_singletons(hardware_io_boundary):
+    """Give each test a fresh set of hardware controller instances."""
+    from opm_v2.hardware.AOMirror import AOMirror
+    from opm_v2.hardware.APump import APump
+    from opm_v2.hardware.ElveFlow import OB1Controller
+    from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
+    from opm_v2.hardware.PicardShutter import PicardShutter
 
-    monkeypatch.setattr(ni, "_load_daqmx", ni_driver)
-    monkeypatch.setattr(picard, "_load_piusb", picard_driver)
-    if mirror.wkpy is not None:
-        monkeypatch.setattr(mirror.wkpy, "WavefrontCorrector", unmocked_transport)
+    controllers = (AOMirror, APump, OB1Controller, OPMNIDAQ, PicardShutter)
+    for controller in controllers:
+        controller.reset_instance()
+    yield
+    for controller in controllers:
+        controller.reset_instance()
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

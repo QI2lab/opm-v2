@@ -2,9 +2,13 @@
 
 from tests import _fixtures
 
+ao_app = _fixtures.ao_app
+app_controller = _fixtures.app_controller
+mock_app = _fixtures.mock_app
+mock_device_drivers = _fixtures.mock_device_drivers
+mock_microscope = _fixtures.mock_microscope
 camera_frame_recorder = _fixtures.camera_frame_recorder
 demo_core = _fixtures.demo_core
 offline_icons = _fixtures.offline_icons
 opm_config_factory = _fixtures.opm_config_factory
-reset_acquisition_singletons = _fixtures.reset_acquisition_singletons
 workspace_tmp_path = _fixtures.workspace_tmp_path

@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, call
 
 import numpy as np
 import pytest
+from tests._hardware_mocks import PumpSerial
 
 from opm_v2.hardware.APump import APump
 from opm_v2.utils import fluidics_control as fluidics
@@ -47,7 +48,9 @@ def test_buffer_valves(source, port):
 def test_program_routes_valves_and_runs_the_calibrated_flow(
     monkeypatch, source, unit, port, rate, speed
 ):
-    pump = APump({"simulate_pump": True, "flip_flow_direction": False})
+    serial = PumpSerial()
+    monkeypatch.setattr("opm_v2.hardware.APump.serial.Serial", lambda **_: serial)
+    pump = APump({"simulate_pump": False, "flip_flow_direction": False})
     start = MagicMock(wraps=pump.startFlow)
     monkeypatch.setattr(pump, "startFlow", start)
     valves = MagicMock()
@@ -68,6 +71,8 @@ def test_program_routes_valves_and_runs_the_calibrated_flow(
     start.assert_called_once_with(speed, direction="Forward")
     assert sleep.call_args_list == [call(3), call(60), call(30)]
     assert pump.getStatus()[:3] == ("Stopped", 0.0, "Not Running")
+    assert f"R{int(speed * 100):04d}" in serial.commands
+    assert serial.speed == 0
 
 
 def test_uncalibrated_flow_stops_before_starting_the_pump(monkeypatch):

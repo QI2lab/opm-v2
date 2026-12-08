@@ -24,8 +24,9 @@ def physical_daq(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["2d", "projection", "mirror", "stage"])
 @pytest.mark.parametrize("simultaneous", [False, True])
+@pytest.mark.parametrize("blanking", [False, True])
 def test_physical_task_programming_preserves_waveforms_and_timing(
-    physical_daq, mode, simultaneous
+    physical_daq, mode, simultaneous, blanking
 ):
     daq, driver = physical_daq
     daq.set_acquisition_params(
@@ -35,6 +36,7 @@ def test_physical_task_programming_preserves_waveforms_and_timing(
         image_mirror_range_um=4,
         image_mirror_step_um=1,
         simultaneous=simultaneous,
+        laser_blanking=blanking,
     )
     daq.generate_waveforms()
     digital = daq.digital_waveform.copy()
@@ -69,6 +71,31 @@ def test_physical_task_programming_preserves_waveforms_and_timing(
     daq.start_waveform_playback()
     assert daq.running()
     assert all(tasks[name].running for name in ("TaskDI", "TaskDO", "TaskAO"))
+    channels = [[1, 3]] if simultaneous else [[1], [3]]
+    n_planes = 4 if mode == "mirror" else 1
+    for plane in range(n_planes):
+        for lines in channels:
+            frame = driver.expose(10)
+            assert list(np.flatnonzero(frame.rising)) == (lines if blanking else [1, 3])
+            assert list(np.flatnonzero(frame.falling)) == ([] if blanking else [1, 3])
+            if mode == "mirror":
+                assert frame.galvos[0, 0] == pytest.approx(
+                    (plane - 1.5) * daq.image_mirror_calibration
+                )
+                assert frame.galvos[0, 1] == 0
+            elif mode == "projection":
+                np.testing.assert_allclose(
+                    frame.galvos[[0, -1], 0],
+                    np.array([-2, 2]) * daq.image_mirror_calibration,
+                )
+                np.testing.assert_allclose(
+                    frame.galvos[[0, -1], 1],
+                    np.array([2, -2]) * daq.projection_mirror_calibration,
+                )
+                np.testing.assert_array_equal(frame.galvos_after, frame.galvos[0])
+            else:
+                np.testing.assert_array_equal(frame.galvos, [[0, 0]])
+    assert driver.camera_edges == 2 * n_planes * len(channels)
     daq.stop_waveform_playback()
     assert not daq.running()
     assert all(not task.running for task in tasks.values())
@@ -89,6 +116,26 @@ def test_physical_task_programming_preserves_waveforms_and_timing(
             zip(daq._address_ao_mirrors, (6.0, 1.0), strict=True)
         )
     ]
+
+
+def test_camera_clock_detects_disconnected_route_and_unarmed_tasks(physical_daq):
+    daq, driver = physical_daq
+    daq.set_acquisition_params(
+        scan_type="mirror",
+        channel_states=[True] + [False] * 4,
+        image_mirror_range_um=4,
+        image_mirror_step_um=1,
+    )
+    daq.generate_waveforms()
+    daq.program_daq_waveforms()
+    with pytest.raises(AssertionError, match="not running"):
+        driver.expose(daq.exposure_ms)
+    daq.start_waveform_playback()
+    task = driver.active_task("TaskDO")
+    clock = task.CfgSampClkTiming.call_args.args
+    task.CfgSampClkTiming("wrong-clock", *clock[1:])
+    with pytest.raises(AssertionError):
+        driver.expose(daq.exposure_ms)
 
 
 def test_failed_programming_releases_partial_tasks(physical_daq):

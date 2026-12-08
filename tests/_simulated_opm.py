@@ -1,36 +1,132 @@
-"""Device-boundary simulations used by complete GUI acquisitions.
+"""Trace real OPM commands through deterministic device and optical simulations."""
 
-The production engine, AO feedback loop, MMCore camera sequences, event runner,
-and storage remain active. Only external device I/O and optical feedback are
-substituted. Unknown device properties still fail through the native core.
-"""
-
+from dataclasses import dataclass
+from importlib import import_module
+from itertools import count
 from types import SimpleNamespace
 
 import numpy as np
 from pymmcore_plus import PropertyType
 
-from opm_v2.hardware.ElveFlow import OB1Controller
 from opm_v2.utils import elveflow_control, sensorless_ao
+from tests._hardware_mocks import (
+    CameraExposure,
+    DAQDriver,
+    FirmataBoard,
+    PicardDriver,
+    WaveKitDriver,
+)
+
+
+@dataclass
+class MockDeviceDrivers:
+    """Install SDK fakes before constructing the production controllers."""
+
+    daq: DAQDriver
+    mirror: WaveKitDriver
+    shutter: PicardDriver
+    boards: list[FirmataBoard]
+
+    @classmethod
+    def install(cls, monkeypatch):
+        drivers = cls(
+            DAQDriver("MockDev"), WaveKitDriver(0.001, 0.002), PicardDriver(), []
+        )
+        for module, attribute, driver in (
+            ("OPMNIDAQ", "daqmx", drivers.daq),
+            ("AOMirror", "wkpy", drivers.mirror),
+            ("PicardShutter", "PiUsbNet", drivers.shutter),
+        ):
+            monkeypatch.setattr(
+                import_module(f"opm_v2.hardware.{module}"), attribute, driver
+            )
+
+        def connect_board(_port):
+            board = FirmataBoard()
+            drivers.boards.append(board)
+            return board
+
+        ob1 = import_module("opm_v2.hardware.ElveFlow")
+        monkeypatch.setattr(ob1.pyfirmata2, "Arduino", connect_board)
+        monkeypatch.setattr(ob1, "perf_counter", count(step=0.25).__next__)
+        return drivers
+
+    def configure(self, config, directory):
+        config["OPM"].update(
+            simulate_hardware=False,
+            fluidics_enabled=config["acq_config"]["fluidics"] != "none",
+            circular_buffer_mb=64,
+        )
+        config["AOMirror"].update(
+            wfc_config_path=str(directory / "mirror.dat"),
+            haso_config_path=str(directory / "sensor.dat"),
+            wfc_correction_path=str(directory / "interaction.aoc"),
+            wfc_flat_path=str(directory / "flat.wcs"),
+        )
+        config["NIDAQ"]["name"] = self.daq.name
+        config["OB1"]["port"] = "mock"
+
+
+@dataclass(frozen=True)
+class FrameState:
+    """Device readbacks at an exposure, independent of the planned MDA event."""
+
+    clock: CameraExposure
+    clocked: bool
+    xyz_um: tuple[float, float, float]
+    focus_um: float
+    exposure_ms: float
+    roi: tuple[int, int, int, int]
+    powers: np.ndarray
+    coefficients: np.ndarray
+    voltage: np.ndarray
+    alignment_open: bool
 
 
 class SimulatedOPMDevices:
-    def __init__(self, controller, monkeypatch):
+    """Native demo frame delivery with SDK-clocked illumination and stage motion."""
+
+    focus_um = 0.4
+
+    def __init__(self, controller, drivers, monkeypatch):
         self.core = core = controller.mmc
+        self.drivers = drivers
         self.mirror = controller.opm_ao_mirror
         self.daq = controller.opm_nidaq
-        assert self.mirror.simulate and self.daq.simulate
+        assert not controller.opm_engine.simulate_hardware
+        assert not self.mirror.simulate and not self.daq.simulate
         self.commands = []
         self.measurements = []
+        self.frames = []
         self.sequence_starts = []
         self.scan_starts = []
         self.settling_delays = []
+        self._remaining = 0
+        self._sequence_index = 0
+        self._last_image = None
+        self._last_state = None
+        self._image_states = {}
         config = controller.config
         self.xy = core.getXYStageDevice()
         self.camera = core.getCameraDevice()
         self.o3 = config["O2O3-autofocus"]["O3_stage_name"]
         core.loadDevice(self.o3, "DemoCamera", "DStage")
         core.initializeDevice(self.o3)
+        self.laser_keys = [
+            (config["Lasers"]["name"], name + " - PowerSetpoint (%)")
+            for name in config["Lasers"]["laser_names"]
+        ]
+        roi = config["acq_config"]["camera_roi"]
+        self.spot_center = np.array([roi["center_x"], roi["center_y"]], dtype=float)
+        self.alignment_center = self.spot_center + np.array([3, -2])
+        self.galvo_neutral = np.array(
+            [
+                config["NIDAQ"]["image_mirror_neutral_v"],
+                config["NIDAQ"]["projection_mirror_neutral_v"],
+            ]
+        )
+        self.target_voltage = drivers.mirror.system_flat.copy()
+        self.target_voltage[:32] += 0.0008
         self.properties = {
             (self.xy, "MotorSpeedX-S(mm/s)"): "1.0",
             (self.xy, "MotorSpeedY-S(mm/s)"): "1.0",
@@ -46,11 +142,15 @@ class SimulatedOPMDevices:
             (self.camera, "TRIGGER SOURCE"): "INTERNAL",
             (config["PLC"]["name"], config["PLC"]["position"]): "0",
             (config["PLC"]["name"], config["PLC"]["cellconfig"]): "0",
-            **{
-                (config["Lasers"]["name"], name + " - PowerSetpoint (%)"): "0"
-                for name in config["Lasers"]["laser_names"]
-            },
+            **dict.fromkeys(self.laser_keys, "0"),
         }
+        allowed = {
+            (self.camera, "Trigger"): ("NORMAL", "START"),
+            (self.camera, "TriggerPolarity"): ("POSITIVE", "NEGATIVE"),
+            (self.camera, "TRIGGER SOURCE"): ("INTERNAL", "EXTERNAL"),
+            (self.xy, "ScanState"): ("Idle", "Running"),
+        }
+        virtual_devices = {config["Lasers"]["name"], config["PLC"]["name"]}
         native_get = core.getProperty
         native_set = core.setProperty
         native_has = core.hasProperty
@@ -59,8 +159,10 @@ class SimulatedOPMDevices:
         native_readonly = core.isPropertyReadOnly
         native_allowed = core.getAllowedPropertyValues
         native_limits = core.hasPropertyLimits
-        native_sequence = core.startSequenceAcquisition
-        virtual_devices = {config["Lasers"]["name"], config["PLC"]["name"]}
+        native_start = core.startSequenceAcquisition
+        native_stop = core.stopSequenceAcquisition
+        native_pop = core.popNextImageAndMD
+        native_image = core.getImage
 
         def get_property(device, prop):
             key = (device, prop)
@@ -74,66 +176,125 @@ class SimulatedOPMDevices:
             key = (device, prop)
             if key not in self.properties:
                 return native_set(device, prop, value)
+            if key in allowed:
+                assert value in allowed[key], f"Invalid {device}.{prop}: {value}"
+            if "MotorSpeed" in prop:
+                value = round(float(value), 4)
+                assert value > 0
+            if key in self.laser_keys:
+                assert 0 <= float(value) <= 100
             self.commands.append((device, prop, str(value)))
             if key == (self.xy, "ScanState") and value == "Running":
-                assert self.sequence_starts, "ASI started before the camera was armed"
-                assert self.daq.running(), "ASI started without a running DAQ"
+                assert self._remaining > 0, (
+                    "ASI started before a camera sequence was armed"
+                )
+                assert self.daq.running(), "ASI started without running DAQ tasks"
                 assert get_property(self.camera, "TRIGGER SOURCE") == "EXTERNAL"
+                assert get_property(self.camera, "Trigger") == "START"
+                assert get_property(self.camera, "TriggerPolarity") == "POSITIVE"
+                start = (
+                    float(get_property(self.xy, "ScanFastAxisStartPosition(mm)")) * 1000
+                )
+                stop = (
+                    float(get_property(self.xy, "ScanFastAxisStopPosition(mm)")) * 1000
+                )
+                assert abs(core.getXPosition() - start) <= 0.1
                 self.scan_starts.append(
                     {
                         "command_index": len(self.commands),
+                        "start_um": start,
+                        "stop_um": stop,
                         "speed_mm_s": float(
-                            self.properties[(self.xy, "MotorSpeedX-S(mm/s)")]
+                            get_property(self.xy, "MotorSpeedX-S(mm/s)")
                         ),
                     }
                 )
             self.properties[key] = str(value)
 
-        def property_type(device, prop):
-            if (device, prop) in self.properties:
-                return PropertyType.Float if "Speed" in prop else PropertyType.String
-            return native_type(device, prop)
-
         def start_sequence(*args):
-            assert self.daq.programmed(), (
-                "Camera sequence started before DAQ programming"
-            )
-            assert self.daq.running(), "Camera sequence started before DAQ playback"
+            assert self.daq.programmed() and self.daq.running()
+            self._remaining = int(args[-3])
+            self._sequence_index = 0
             self.sequence_starts.append((len(self.commands), args))
-            return native_sequence(*args)
+            return native_start(*args)
 
-        monkeypatch.setattr(core, "getProperty", get_property)
-        monkeypatch.setattr(core, "setProperty", set_property)
-        monkeypatch.setattr(
-            core,
-            "hasProperty",
-            lambda d, p: (d, p) in self.properties or native_has(d, p),
-        )
-        monkeypatch.setattr(
-            core,
-            "waitForDevice",
-            lambda d: None if d in virtual_devices else native_wait(d),
-        )
-        monkeypatch.setattr(core, "getPropertyType", property_type)
-        monkeypatch.setattr(
-            core,
-            "hasPropertyLimits",
-            lambda d, p: False if (d, p) in self.properties else native_limits(d, p),
-        )
-        monkeypatch.setattr(
-            core,
-            "isPropertyReadOnly",
-            lambda d, p: False if (d, p) in self.properties else native_readonly(d, p),
-        )
-        monkeypatch.setattr(
-            core,
-            "getAllowedPropertyValues",
-            lambda d, p: () if (d, p) in self.properties else native_allowed(d, p),
-        )
-        monkeypatch.setattr(core, "startSequenceAcquisition", start_sequence)
-        monkeypatch.setattr(core, "snap", self.snap)
-        # Simulate device settling without changing Python's global clock or
-        # replacing the AO probes, metrics, fitter, acceptance, or persistence.
+        def stop_sequence(*args):
+            self._remaining = 0
+            return native_stop(*args)
+
+        def pop_frame(*args, **kwargs):
+            _, metadata = native_pop(*args, **kwargs)
+            assert self._remaining > 0
+            stage_scan = self.daq.scan_type == "stage"
+            if stage_scan:
+                assert get_property(self.xy, "ScanState") == "Running", (
+                    "No ASI start pulse"
+                )
+                scan = self.scan_starts[-1]
+                direction = np.sign(scan["stop_um"] - scan["start_um"])
+                # mm/s * ms = um. Overscan frames retain the same sampling cadence.
+                x = (
+                    scan["start_um"]
+                    + direction
+                    * scan["speed_mm_s"]
+                    * core.getExposure()
+                    * self._sequence_index
+                )
+                core.setXYPosition(x, core.getYPosition())
+                core.waitForDevice(self.xy)
+            else:
+                assert get_property(self.camera, "TRIGGER SOURCE") == "INTERNAL"
+            image = self.expose()
+            self._image_states[id(image)] = self._last_state
+            self._sequence_index += 1
+            self._remaining -= 1
+            if stage_scan and self._remaining == 0:
+                core.setXYPosition(scan["stop_um"], core.getYPosition())
+                core.waitForDevice(self.xy)
+                self.properties[(self.xy, "ScanState")] = "Idle"
+            return image, metadata
+
+        def snap():
+            assert get_property(self.camera, "TRIGGER SOURCE") == "INTERNAL"
+            self.expose()
+            self.measurements.append(self._last_state)
+
+        def get_image(*args, **kwargs):
+            if self._last_image is None:
+                return native_image(*args, **kwargs)
+            image = self._last_image.copy()
+            self._image_states[id(image)] = self._last_state
+            return image
+
+        for name, method in {
+            "getProperty": get_property,
+            "setProperty": set_property,
+            "hasProperty": lambda d, p: (d, p) in self.properties or native_has(d, p),
+            "waitForDevice": lambda d: None if d in virtual_devices else native_wait(d),
+            "getPropertyType": lambda d, p: (
+                (PropertyType.Float if "Speed" in p else PropertyType.String)
+                if (d, p) in self.properties
+                else native_type(d, p)
+            ),
+            "hasPropertyLimits": lambda d, p: (
+                False if (d, p) in self.properties else native_limits(d, p)
+            ),
+            "isPropertyReadOnly": lambda d, p: (
+                False if (d, p) in self.properties else native_readonly(d, p)
+            ),
+            "getAllowedPropertyValues": lambda d, p: (
+                allowed.get((d, p), ())
+                if (d, p) in self.properties
+                else native_allowed(d, p)
+            ),
+            "startSequenceAcquisition": start_sequence,
+            "stopSequenceAcquisition": stop_sequence,
+            "popNextImageAndMD": pop_frame,
+            "_do_snap_image": snap,
+            "getImage": get_image,
+        }.items():
+            monkeypatch.setattr(core, name, method)
+
         monkeypatch.setattr(
             sensorless_ao,
             "time",
@@ -144,31 +305,84 @@ class SimulatedOPMDevices:
         monkeypatch.setattr(
             elveflow_control, "time", SimpleNamespace(sleep=self.settling_delays.append)
         )
-        self.fluidics = OB1Controller(simulate=True)
-        controller.ob1_controller = self.fluidics
-        # The engine must run the same branches used by the physical instrument.
-        controller.opm_engine.simulate_hardware = False
+        core.mda.events.frameReady.connect(self.record_frame)
 
-    def snap(self):
-        coefficients = self.mirror.current_coeffs.copy()
-        voltage = self.mirror.current_voltage.copy()
-        focus = float(self.core.getPosition(self.o3))
-        self.measurements.append((coefficients, voltage, focus))
-        _, _, width, height = self.core.getROI()
-        yy, xx = np.indices((height, width), dtype=float)
-        reference = {
-            "system_flat": self.mirror.system_flat_voltage,
-            "factory_flat": self.mirror.factory_flat_voltage,
-            "zeros_voltage": self.mirror.zeros_voltage,
-        }[self.mirror._reference_state]
-        # The simulated mirror maps modal amplitudes to actuator deltas with
-        # 0.01 V per unit. Derive the image from readback, not the requested
-        # coefficients, so lost actuator commands cannot produce good feedback.
-        optical_coefficients = (voltage - reference)[: coefficients.size] / 0.01
-        loss = float(np.sum((optical_coefficients - 0.08) ** 2)) + focus**2
-        sigma = 1.5 + loss
-        image = 100 + 14000 / (1 + loss) * np.exp(
-            -((xx - (width - 1) / 2) ** 2 + (yy - (height - 1) / 2) ** 2)
-            / (2 * sigma**2)
+    def close(self):
+        self.core.mda.events.frameReady.disconnect(self.record_frame)
+
+    def record_frame(self, image, _event, _metadata):
+        # Qt can deliver queued frameReady signals after the next exposure.
+        state = self._image_states.pop(id(image))
+        assert state.clocked, "Acquisition frame captured without DAQ clock"
+        self.frames.append(state)
+
+    def expose(self):
+        core = self.core
+        driver = self.drivers.daq
+        exposure = float(core.getExposure())
+        clocked = self.daq.running()
+        clock = (
+            driver.expose(exposure)
+            if clocked
+            else CameraExposure(
+                driver.digital.copy(),
+                driver.digital.copy(),
+                driver.galvos[None].copy(),
+                driver.galvos.copy(),
+            )
         )
-        return image.astype(np.uint16)
+        state = FrameState(
+            clock=clock,
+            clocked=clocked,
+            xyz_um=(*core.getXYPosition(), core.getZPosition()),
+            focus_um=float(core.getPosition(self.o3)),
+            exposure_ms=exposure,
+            roi=tuple(core.getROI()),
+            powers=np.array([float(self.properties[key]) for key in self.laser_keys]),
+            coefficients=self.mirror.current_coeffs.copy(),
+            voltage=self.drivers.mirror.voltage.copy(),
+            alignment_open=self.drivers.shutter.device.State == "Open",
+        )
+        self._last_state = state
+        self._last_image = self.render(state)
+        return self._last_image.copy()
+
+    def render(self, state):
+        """A fixed sensor-space spot with focus, aberration and dose dependence.
+
+        This is a deterministic optical contract, not a calibrated PSF model.
+        """
+        focus_loss = (state.focus_um - self.focus_um) ** 2
+        if state.alignment_open:
+            center = self.alignment_center
+            signal = 1400 * state.exposure_ms
+            loss = focus_loss
+        else:
+            center = self.spot_center
+            signal = (
+                14000
+                * state.exposure_ms
+                * (state.powers @ state.clock.rising[:5])
+                / 1500
+            )
+            loss = focus_loss + float(
+                np.sum(((state.voltage - self.target_voltage) / 0.01) ** 2)
+            )
+            image_offsets = (
+                state.clock.galvos[:, 0] - self.galvo_neutral[0]
+            ) / self.daq.image_mirror_calibration
+            # The specimen signal changes along the physical scan direction.
+            x = state.xyz_um[0] + image_offsets
+            signal *= 1 + 0.1 * np.mean(np.sin(x / 10))
+            if len(image_offsets) > 1:
+                projection_offsets = (
+                    state.clock.galvos[:, 1] / self.daq.projection_mirror_calibration
+                )
+                loss += float(np.mean((image_offsets + projection_offsets) ** 2))
+        x, y, width, height = state.roi
+        yy, xx = np.ogrid[y : y + height, x : x + width]
+        sigma = 1.5 + loss
+        image = 100 + signal / (1 + loss) * np.exp(
+            -((xx - center[0]) ** 2 + (yy - center[1]) ** 2) / (2 * sigma**2)
+        )
+        return np.clip(image, 0, 65535).astype(np.uint16)

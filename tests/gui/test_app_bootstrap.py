@@ -67,12 +67,10 @@ def test_camera_crop_virtual_device_declares_all_five_states() -> None:
     [(False, ()), (True, ((100.0, 200.0, 300.0),))],
 )
 def test_timelapse_planning_preserves_positions_tab_intent(
-    workspace_tmp_path,
-    positions_selected,
-    expected_positions,
+    workspace_tmp_path, positions_selected, expected_positions, app_controller
 ) -> None:
     """Remove the current-position record synthesized for an unchecked tab."""
-    controller = object.__new__(OPMAppController)
+    controller = app_controller
     positions_widget = object()
     grid_widget = object()
     tab_widget = MagicMock()
@@ -89,7 +87,6 @@ def test_timelapse_planning_preserves_positions_tab_intent(
         ),
     )
     controller.mmc = MagicMock()
-    controller.config = {}
     controller.opm_ao_mirror = SimpleNamespace(output_path=None)
     output = workspace_tmp_path / "timelapse.ome.zarr"
 
@@ -109,10 +106,10 @@ def test_timelapse_planning_preserves_positions_tab_intent(
 
 
 def test_run_captures_visible_mode_before_acquisition_dispatch(
-    workspace_tmp_path,
+    workspace_tmp_path, app_controller
 ) -> None:
     """Use the current controls rather than a stale controller mode snapshot."""
-    controller = object.__new__(OPMAppController)
+    controller = app_controller
     visible_config = {"acq_config": {"opm_mode": "mirror"}}
     requested_output = workspace_tmp_path / "mirror.ome.zarr"
     controller.opm_settings_widget = SimpleNamespace(value=lambda: visible_config)
@@ -126,19 +123,16 @@ def test_run_captures_visible_mode_before_acquisition_dispatch(
     controller.custom_execute_mda.assert_called_once_with(requested_output)
 
 
-def test_inactive_crop_edit_does_not_retile_stage_explorer() -> None:
+def test_inactive_crop_edit_does_not_retile_stage_explorer(app_controller) -> None:
     """Keep a 128-pixel settings edit from rebuilding inactive ROI grids."""
-    controller = object.__new__(OPMAppController)
-    controller.config_store = MagicMock()
-    controller.config = {"acq_config": {"camera_roi": {"crop_y": 256}}}
-    controller.opm_engine = None
-    controller._opm_scan_footprint_active = False
+    controller = app_controller
+    controller.config["acq_config"]["camera_roi"]["crop_y"] = 256
     controller.refresh_stage_explorer_footprint = MagicMock()
     updated = {"acq_config": {"camera_roi": {"crop_y": 128}}}
 
     controller.update_config_snapshot(updated)
 
-    controller.config_store.replace.assert_called_once_with(updated)
+    assert controller.config == updated
     controller.refresh_stage_explorer_footprint.assert_not_called()
 
 
@@ -709,15 +703,31 @@ def test_stage_explorer_uses_mirror_footprint_only_while_acquiring(
         window.close()
 
 
+def _load_demo_live_controls(demo_core, live_mode="1-Projection"):
+    for label, state in (
+        ("OPM-live-mode", live_mode),
+        ("ImageCameraCrop", "32"),
+        ("Laser", "488nm"),
+    ):
+        demo_core.loadDevice(label, "DemoCamera", "DStateDevice")
+        demo_core.initializeDevice(label)
+        demo_core.defineStateLabel(label, 0, state)
+    demo_core.loadDevice("ImageGalvoMirrorRange", "DemoCamera", "DStage")
+    demo_core.initializeDevice("ImageGalvoMirrorRange")
+    demo_core.setPosition("ImageGalvoMirrorRange", 32 * demo_core.getPixelSizeUm())
+    demo_core.waitForDevice("ImageGalvoMirrorRange")
+
+
 @pytest.mark.parametrize("polygon", [False, True], ids=["rectangle", "polygon"])
 def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
     demo_core,
     workspace_tmp_path,
     qtbot,
-    offline_icons,
     opm_config_factory,
     camera_frame_recorder,
     polygon,
+    mock_app,
+    mock_microscope,
 ) -> None:
     """Run an unsaved native preview with the current MM channel preset."""
     preview_config = opm_config_factory(
@@ -733,22 +743,25 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
             }
         },
     )
-    config_path = opm_config_factory.write(
-        preview_config,
-        workspace_tmp_path / "opm_explorer_scan.json",
-    )
-    with pytest.warns(RuntimeWarning, match="not MMQApplication"):
-        window = launch_opm_app(
-            config_path=config_path,
-            mm_config=False,
-            mmcore=demo_core,
-            exec_app=False,
-            simulate_hardware=True,
+    _load_demo_live_controls(demo_core)
+    demo_core.defineStateLabel("Laser", 1, "405nm")
+    for preset in demo_core.getAvailableConfigs("Channel"):
+        demo_core.defineConfig(
+            "Channel",
+            preset,
+            "Laser",
+            "Label",
+            "488nm" if preset == "FITC" else "405nm",
         )
-    qtbot.addWidget(window)
+    demo_core.setExposure(150)
+    controller, _ = mock_app(preview_config, "opm_explorer_scan.json")
+    window = controller.win
+    devices = mock_microscope(controller)
+    demo_core.setProperty(*devices.laser_keys[1], 25)
+    started_events = []
+    demo_core.mda.events.eventStarted.connect(started_events.append)
 
     try:
-        qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
         demo_core.setConfig("Channel", "FITC")
         demo_core.waitForConfig("Channel", "FITC")
         # Match OPM_mmgr.cfg: Channel is a normal Config Groups entry but is not
@@ -781,7 +794,11 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
 
         controller = window.opm_controller
         with (
-            patch.object(controller, "prepare_stage_explorer_preview") as prepare,
+            patch.object(
+                controller,
+                "prepare_stage_explorer_preview",
+                wraps=controller.prepare_stage_explorer_preview,
+            ) as prepare,
             qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=10000),
         ):
             explorer.toolBar().scan_action.trigger()
@@ -791,10 +808,16 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
         assert all("g" in event.index for event in camera_frame_recorder.events)
         assert all(event.channel is None for event in camera_frame_recorder.events)
         assert all(event.exposure is None for event in camera_frame_recorder.events)
-        actions = controller.opm_engine.simulated_custom_actions
+        qtbot.waitUntil(
+            lambda: len(devices.frames) == len(camera_frame_recorder.events)
+        )
+        assert all(
+            list(np.flatnonzero(frame.clock.rising)) == [1] for frame in devices.frames
+        )
+        assert all(frame.powers[1] == 25 for frame in devices.frames)
+        actions = [getattr(event.action, "name", None) for event in started_events]
         assert ACTION_DAQ not in actions
         assert ACTION_STAGE_MOVE not in actions
-        assert controller.opm_engine.simulated_laser_powers == {}
         assert explorer.blending_enabled is True
         assert explorer.mosaic_tile_count > 0
         assert (
@@ -806,6 +829,7 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
         assert scratch_path.parent == workspace_tmp_path / "stage_explorer_scratch"
         assert (scratch_path / "manifest.json").is_file()
     finally:
+        demo_core.mda.events.eventStarted.disconnect(started_events.append)
         window.close()
 
 
@@ -927,26 +951,21 @@ def test_stage_explorer_canvas_double_click_moves_and_snaps_demo_hardware(
     demo_core,
     workspace_tmp_path,
     qtbot,
-    offline_icons,
     opm_config_factory,
+    mock_app,
+    mock_microscope,
 ) -> None:
     """Exercise the real canvas signal through async stage motion and snap."""
-    config_path = opm_config_factory.write(
-        opm_config_factory(mode="projection"),
-        workspace_tmp_path / "opm_double_click.json",
+    _load_demo_live_controls(demo_core)
+    demo_core.setExposure(150)
+    controller, _ = mock_app(
+        opm_config_factory(mode="projection"), "opm_double_click.json"
     )
-    with pytest.warns(RuntimeWarning, match="not MMQApplication"):
-        window = launch_opm_app(
-            config_path=config_path,
-            mm_config=False,
-            mmcore=demo_core,
-            exec_app=False,
-            simulate_hardware=True,
-        )
-    qtbot.addWidget(window)
+    window = controller.win
+    devices = mock_microscope(controller)
+    demo_core.setProperty(*devices.laser_keys[1], 25)
 
     try:
-        qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
         explorer = window.get_widget(WidgetAction.STAGE_EXPLORER)
         window.opm_controller._configure_stage_explorer()
         explorer.show()
@@ -958,13 +977,6 @@ def test_stage_explorer_canvas_double_click_moves_and_snaps_demo_hardware(
         assert explorer.snap_on_double_click is True
         assert explorer.roi_manager.mode != "create-poly"
         assert not demo_core.isSequenceRunning()
-        controller.opm_nidaq.set_acquisition_params(
-            scan_type="projection",
-            channel_states=[False, True, False, False, False],
-            image_mirror_range_um=100.0,
-            exposure_ms=300.0,
-            laser_blanking=True,
-        )
         target_xy = (25.0, 15.0)
         canvas_xy = explorer._stage_viewer.world_to_canvas(target_xy)
 
@@ -995,6 +1007,11 @@ def test_stage_explorer_canvas_double_click_moves_and_snaps_demo_hardware(
         assert explorer._stage_controller.snap_on_finish is False
         assert not controller.opm_nidaq.running()
         assert not controller.opm_nidaq.programmed()
+        assert devices.measurements
+        snap = devices.measurements[-1]
+        assert snap.clocked and list(np.flatnonzero(snap.clock.rising)) == [1]
+        assert snap.powers[1] == 25
+        assert snap.xyz_um[:2] == pytest.approx(target_xy, abs=0.1)
     finally:
         window.close()
 
@@ -1082,30 +1099,14 @@ def test_stage_explorer_arms_projection_from_mm_config_groups(
     ],
 )
 def test_live_preview_updates_roi_center_and_width_without_height_change(
-    demo_core,
-    opm_config_factory,
-    live_mode,
-    field,
-    value,
-    offset,
+    demo_core, opm_config_factory, live_mode, field, value, offset, app_controller
 ):
     """Read back the native camera ROI after a change at constant crop height."""
     from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
 
-    for label, device, state in (
-        ("OPM-live-mode", "DStateDevice", live_mode),
-        ("ImageCameraCrop", "DStateDevice", "32"),
-        ("Laser", "DStateDevice", "488nm"),
-    ):
-        demo_core.loadDevice(label, "DemoCamera", device)
-        demo_core.initializeDevice(label)
-        demo_core.defineStateLabel(label, 0, state)
-    demo_core.loadDevice("ImageGalvoMirrorRange", "DemoCamera", "DStage")
-    demo_core.initializeDevice("ImageGalvoMirrorRange")
-    demo_core.setPosition("ImageGalvoMirrorRange", 32 * demo_core.getPixelSizeUm())
+    _load_demo_live_controls(demo_core, live_mode)
 
-    controller = object.__new__(OPMAppController)
-    controller.config = opm_config_factory(mode="projection")
+    controller = app_controller
     controller.config["acq_config"]["camera_roi"].update(
         center_x=128, center_y=128, crop_x=64, crop_y=32
     )
@@ -1165,9 +1166,9 @@ def test_projection_settings_identify_stage_explorer_blending_session() -> None:
     assert controller.prepare_stage_explorer_preview.call_count == 2
 
 
-def test_user_live_request_programs_and_starts_preview_daq() -> None:
+def test_user_live_request_programs_and_starts_preview_daq(app_controller) -> None:
     """Drive the production preview callback through the stateful DAQ backend."""
-    controller = object.__new__(OPMAppController)
+    controller = app_controller
     controller.mmc = MagicMock()
     daq = MockOPMNIDAQ()
     daq.clear_tasks()
@@ -1221,9 +1222,11 @@ def test_live_preview_tick_terminates_while_camera_keeps_refilling() -> None:
     preview.append.assert_called_once_with(MAX_LIVE_FRAMES_PER_TICK - 1)
 
 
-def test_live_sequence_suspends_and_restores_stage_explorer_polling() -> None:
+def test_live_sequence_suspends_and_restores_stage_explorer_polling(
+    app_controller,
+) -> None:
     """Avoid serial stage polling contention during continuous camera Live."""
-    controller = object.__new__(OPMAppController)
+    controller = app_controller
     controller.mmc = MagicMock()
     controller.mmc.mda.is_running.return_value = False
     controller._opm_acquisition_active = False
@@ -1244,9 +1247,9 @@ def test_live_sequence_suspends_and_restores_stage_explorer_polling() -> None:
     controller.mmc.clearCircularBuffer.assert_called_once_with()
 
 
-def test_fast_live_exposure_is_coalesced_to_display_rate() -> None:
+def test_fast_live_exposure_is_coalesced_to_display_rate(app_controller) -> None:
     """Acquire at camera speed without repainting the GUI at 200 Hz."""
-    controller = object.__new__(OPMAppController)
+    controller = app_controller
     controller.mmc = MagicMock()
     controller.mmc.isSequenceRunning.return_value = True
     controller.mmc.mda.is_running.return_value = False
@@ -1336,9 +1339,11 @@ def test_real_live_preview_excludes_stage_explorer_updates(
         window.close()
 
 
-def test_opm_preview_coalesces_frames_and_restores_native_follow_mode() -> None:
+def test_opm_preview_coalesces_frames_and_restores_native_follow_mode(
+    app_controller,
+) -> None:
     """Refresh NDV once per timer interval instead of once per camera frame."""
-    controller = object.__new__(OPMAppController)
+    controller = app_controller
     current_index = {"t": 0, "p": 0, "c": 0, "z": 0}
     data_changed = MagicMock()
     wrapper = SimpleNamespace(data_changed=SimpleNamespace(emit=data_changed))

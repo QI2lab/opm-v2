@@ -9,7 +9,6 @@ from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox, QWidget
 from pymmcore_widgets.control._rois.roi_model import RectangleROI
 from useq import MDAEvent
 
-from opm_v2._app import OPMAppController
 from opm_v2.widgets._stage_explorer import StageExplorer
 
 
@@ -59,8 +58,10 @@ def test_toolbar_scanning_blending_and_close_use_real_qt_signals(
 @pytest.mark.parametrize(
     "answer", [QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel]
 )
-def test_fluidics_readiness_requires_the_selected_dialog_answer(qtbot, answer):
-    controller = object.__new__(OPMAppController)
+def test_fluidics_readiness_requires_the_selected_dialog_answer(
+    qtbot, answer, app_controller
+):
+    controller = app_controller
     controller.mda_widget = QWidget()
     qtbot.addWidget(controller.mda_widget)
     clicked = []

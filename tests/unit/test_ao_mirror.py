@@ -3,7 +3,6 @@
 import importlib
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -143,12 +142,9 @@ def test_deformable_mirror_arrays_are_written_with_neutral_names(
     )
 
 
-def test_physical_ao_mirror_disconnect_is_idempotent() -> None:
+def test_physical_ao_mirror_disconnect_is_idempotent(physical_mirror) -> None:
     """Release the WaveKit connection only once during layered teardown."""
-    mirror = object.__new__(AOMirror)
-    mirror.simulate = False
-    mirror._wfc_connected = True
-    mirror.wfc = MagicMock()
+    mirror, _, _ = physical_mirror
 
     mirror.disconnect()
     mirror.disconnect()
@@ -202,41 +198,22 @@ def test_failed_position_restore_returns_false_and_keeps_voltage():
 
 
 @pytest.fixture
-def physical_mirror(monkeypatch):
+def physical_mirror(monkeypatch, tmp_path):
     module = importlib.import_module("opm_v2.hardware.AOMirror")
-    mirror = AOMirror(simulate=True, n_modes=4)
-    state = SimpleNamespace(
-        coefficients=mirror.current_coeffs.copy(),
-        voltage=mirror.current_voltage.copy(),
+    driver = WaveKitDriver()
+    monkeypatch.setattr(module, "wkpy", driver)
+    mirror = AOMirror(
+        wfc_config_file_path=tmp_path / "mirror.dat",
+        haso_config_file_path=tmp_path / "sensor.dat",
+        interaction_matrix_file_path=tmp_path / "interaction.aoc",
+        n_modes=4,
     )
-
-    def set_coefficients(coef_array, index_array):
-        np.testing.assert_array_equal(index_array, mirror._mode_indices)
-        state.coefficients = np.asarray(coef_array, dtype=np.float32).copy()
-
-    mirror.modal_coeff = MagicMock()
-    mirror.modal_coeff.set_coefs_values.side_effect = set_coefficients
-    mirror.modal_coeff.get_coefs_values.side_effect = lambda: (state.coefficients,)
-    mirror.wfc = MagicMock()
-    mirror.wfc.get_current_positions.side_effect = lambda: state.voltage.copy()
-    mirror.wfc.move_to_absolute_positions.side_effect = lambda value: setattr(
-        state, "voltage", value.copy()
-    )
-    mirror.corr_data_manager = MagicMock()
-
-    def coefficient_voltages(**kwargs):
-        delta = np.zeros(mirror.n_actuators, dtype=np.float32)
-        delta[:4] = state.coefficients * 0.01
-        return delta
-
-    mirror.corr_data_manager.compute_delta_command_from_delta_slopes.side_effect = (
-        coefficient_voltages
-    )
-    monkeypatch.setattr(module, "wkpy", SimpleNamespace(HasoSlopes=MagicMock()))
-    mirror.simulate = False
-    mirror._wait_after_move = False
-    yield mirror, state, module
-    mirror.simulate = True
+    mirror.wfc.move_to_absolute_positions.reset_mock()
+    driver.HasoSlopes.reset_mock()
+    try:
+        yield mirror, driver, module
+    finally:
+        mirror.disconnect()
 
 
 def test_physical_modal_conversion_applies_and_verifies_device_readback(

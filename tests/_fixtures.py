@@ -22,13 +22,11 @@ import tensorstore as ts
 from useq import AbsolutePosition, CustomAction, GridFromEdges, MDAEvent, MDASequence
 
 from opm_v2.hardware.AOMirror import AOMirror
-from opm_v2.hardware.APump import APump
-from opm_v2.hardware.ElveFlow import OB1Controller
 from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
-from opm_v2.hardware.PicardShutter import PicardShutter
 from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
 from tests._hardware_mocks import DemoCore
+from tests._simulated_opm import MockDeviceDrivers, SimulatedOPMDevices
 
 if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
@@ -615,6 +613,88 @@ def opm_config_factory(demo_core: CMMCorePlus) -> OpmConfigFactory:
     )
 
 
+def channel_widgets(settings):
+    """Return slider, power, exposure and checkbox for each physical laser."""
+    return [
+        (
+            getattr(settings, f"sldr_{channel}_power"),
+            getattr(settings, f"spbx_{channel}_power"),
+            getattr(settings, f"spbx_{channel}_exp"),
+            getattr(settings, f"chx_{channel}_state"),
+        )
+        for channel in ("405", "488", "561", "638", "705")
+    ]
+
+
+@pytest.fixture
+def app_controller(opm_config_factory, workspace_tmp_path):
+    """Construct a controller without opening its GUI or hardware."""
+    from opm_v2._app import OPMAppController
+
+    path = opm_config_factory.write(
+        opm_config_factory(mode="projection"), workspace_tmp_path / "controller.json"
+    )
+    return OPMAppController(path, exec_app=False)
+
+
+@pytest.fixture
+def mock_device_drivers(monkeypatch):
+    return MockDeviceDrivers.install(monkeypatch)
+
+
+@pytest.fixture
+def mock_app(
+    qtbot,
+    demo_core,
+    offline_icons,
+    workspace_tmp_path,
+    opm_config_factory,
+    mock_device_drivers,
+):
+    """Launch the production GUI against demo adapters and fake vendor SDKs."""
+    from opm_v2._app import launch_opm_app
+
+    def launch(config, name="mock.json"):
+        mock_device_drivers.configure(config, workspace_tmp_path)
+        path = opm_config_factory.write(config, workspace_tmp_path / name)
+        with pytest.warns(RuntimeWarning, match="not MMQApplication"):
+            window = launch_opm_app(
+                config_path=path,
+                mm_config=False,
+                mmcore=demo_core,
+                exec_app=False,
+                simulate_hardware=False,
+            )
+
+        def shutdown(window):
+            controller = window.opm_controller
+            controller.request_shutdown()
+            qtbot.waitUntil(lambda: controller._shutdown_complete, timeout=30000)
+
+        qtbot.addWidget(window, before_close_func=shutdown)
+        qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
+        return window.opm_controller, path
+
+    return launch
+
+
+@pytest.fixture
+def ao_app(mock_app, opm_config_factory):
+    return mock_app(opm_config_factory(mode="projection"), "mirror.json")
+
+
+@pytest.fixture
+def mock_microscope(request, monkeypatch, mock_device_drivers):
+    """Attach optical and ASI feedback to a fully initialized mock app."""
+
+    def attach(controller):
+        devices = SimulatedOPMDevices(controller, mock_device_drivers, monkeypatch)
+        request.addfinalizer(devices.close)
+        return devices
+
+    return attach
+
+
 @pytest.fixture(params=("projection", "mirror", "stage", "timelapse"))
 def acquisition_mode(request: pytest.FixtureRequest) -> str:
     """Parameterize every top-level OPM imaging mode.
@@ -773,34 +853,6 @@ def sequence_for_scenario() -> Callable[[Mapping[str, Any]], MDASequence]:
         return MDASequence(**kwargs)
 
     return _build
-
-
-@pytest.fixture(autouse=True)
-def reset_acquisition_singletons() -> Iterator[None]:
-    """Isolate the process-wide OPM acquisition hardware instances per test.
-
-    Yields
-    ------
-    None
-        Control while all hardware singleton slots belong to the active test.
-    """
-    for hardware_class in (
-        AOMirror,
-        APump,
-        OB1Controller,
-        OPMNIDAQ,
-        PicardShutter,
-    ):
-        hardware_class.reset_instance()
-    yield
-    for hardware_class in (
-        AOMirror,
-        APump,
-        OB1Controller,
-        OPMNIDAQ,
-        PicardShutter,
-    ):
-        hardware_class.reset_instance()
 
 
 @pytest.fixture

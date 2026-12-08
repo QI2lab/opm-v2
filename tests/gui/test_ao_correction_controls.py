@@ -7,39 +7,8 @@ import pytest
 from pymmcore_gui._qt.QtCore import Qt
 from useq import MDASequence
 
-from opm_v2._app import launch_opm_app
 from opm_v2._update_config_widget import OPMSettingsV2
 from opm_v2.utils.ao_policy import PREVIOUS_AO, PREVIOUS_Z, USE_START
-
-
-@pytest.fixture
-def ao_app(
-    qtbot,
-    workspace_tmp_path,
-    opm_config_factory,
-    demo_core,
-    offline_icons,
-):
-    """Launch the production GUI with a stateful simulated mirror controller."""
-    config = opm_config_factory(mode="projection")
-    path = opm_config_factory.write(config, workspace_tmp_path / "mirror.json")
-    with pytest.warns(RuntimeWarning, match="not MMQApplication"):
-        window = launch_opm_app(
-            config_path=path,
-            mm_config=False,
-            mmcore=demo_core,
-            exec_app=False,
-            simulate_hardware=True,
-        )
-
-    def shutdown(window):
-        controller = window.opm_controller
-        controller.request_shutdown()
-        qtbot.waitUntil(lambda: controller._shutdown_complete, timeout=30000)
-
-    qtbot.addWidget(window, before_close_func=shutdown)
-    qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
-    return window.opm_controller, path
 
 
 @pytest.mark.parametrize(
@@ -51,20 +20,18 @@ def ao_app(
         ("last optimized", "factory_flat"),
     ],
 )
-def test_gui_mirror_selection_applies_correction(ao_app, qtbot, selection, reference):
+def test_gui_mirror_selection_applies_correction(
+    ao_app, qtbot, selection, reference, mock_device_drivers
+):
     """Drive the real GUI connection and verify voltage and coefficient readback."""
     controller, path = ao_app
     settings = controller.opm_settings_widget
     mirror = controller.opm_ao_mirror
-    assert mirror.simulate
+    assert not mirror.simulate
     combo = settings.cmbx_ao_starting_correction
     if selection == "system flat":
         qtbot.keyClick(combo, Qt.Key.Key_End)
     assert combo.currentText() != selection
-    # Default simulation flats are all zero; distinguish them so a missing
-    # command or a command for the wrong correction cannot pass this test.
-    mirror.system_flat_voltage[:] = np.linspace(-0.1, 0.1, mirror.n_actuators)
-    mirror.factory_flat_voltage[:] = np.linspace(0.2, 0.3, mirror.n_actuators)
     assert mirror.apply_factory_flat_voltage()
     optimized_coefficients = np.linspace(
         -0.15, 0.15, mirror.current_coeffs.size, dtype=np.float32
@@ -90,6 +57,7 @@ def test_gui_mirror_selection_applies_correction(ao_app, qtbot, selection, refer
     }[selection]
     assert not np.allclose(before, expected_voltage)
     np.testing.assert_allclose(mirror.current_voltage, expected_voltage)
+    np.testing.assert_allclose(mock_device_drivers.mirror.voltage, expected_voltage)
     np.testing.assert_allclose(
         mirror.current_coeffs,
         optimized_coefficients if selection == "last optimized" else 0,
@@ -126,6 +94,26 @@ def test_gui_reports_rejected_mirror_correction(ao_app, qtbot, caplog):
 
     assert combo.currentText() == "factory flat"
     np.testing.assert_array_equal(mirror.current_voltage, before)
+    assert "AO MIRROR UPDATE FAILED" in caplog.text
+    assert "AO MIRROR STATE UPDATED" not in caplog.text
+
+
+def test_gui_rejects_unacknowledged_actuator_command(
+    ao_app, mock_device_drivers, qtbot, caplog
+):
+    controller, _ = ao_app
+    mirror = controller.opm_ao_mirror
+    combo = controller.opm_settings_widget.cmbx_ao_starting_correction
+    combo.setCurrentText("last optimized")
+    assert mirror.set_modal_coefficients(np.full(32, 0.5))
+    before = mock_device_drivers.mirror.voltage.copy()
+    mirror.wfc.move_to_absolute_positions.side_effect = lambda _: None
+    caplog.clear()
+
+    qtbot.keyClick(combo, Qt.Key.Key_Down)
+
+    assert combo.currentText() == "factory flat"
+    np.testing.assert_array_equal(mock_device_drivers.mirror.voltage, before)
     assert "AO MIRROR UPDATE FAILED" in caplog.text
     assert "AO MIRROR STATE UPDATED" not in caplog.text
 
