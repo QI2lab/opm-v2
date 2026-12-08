@@ -39,6 +39,7 @@ from opm_v2.engine.opm_custom_events import (
     TILE_RETRY_ATTEMPT_METADATA_KEY,
 )
 from opm_v2.hardware.AOMirror import AOMirror
+from opm_v2.hardware.camera import STAGE_TRIGGER_PROPERTIES, prepare_internal_snap
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
 from opm_v2.utils.ao_policy import PREVIOUS_Z, AOCorrectionHistory
@@ -235,43 +236,31 @@ class OPMEngineV2(MDAEngine):
         """
         self._tile_retry_prepare = callback
 
-    def configure_camera(self, data_dict: dict, setting: str | None = None) -> None:
-        """Set the camera ROI and exposure.
-
-        Parameters
-        ----------
-        data_dict : dict
-            Custom action data dict
-        setting : str or None
-            Camera configuration context.
+    def configure_camera(self, roi: Sequence[int], exposure_ms: float) -> None:
+        """Set the camera ROI and exposure from resolved acquisition settings.
 
         Raises
         ------
         ValueError
-            If a DAQ event has no enabled channel with a positive exposure or
-            a non-DAQ camera exposure is not positive.
+            If the exposure is not positive.
         """
-        roi = tuple(data_dict["Camera"]["camera_crop"])
-        if tuple(self.mmcore.getROI()) != roi:
+        camera = str(self._config["Camera"]["camera_id"])
+        if tuple(self.mmcore.getROI()) != tuple(roi):
             self.mmcore.clearROI()
-            self.mmcore.waitForDevice(str(self._config["Camera"]["camera_id"]))
+            self.mmcore.waitForDevice(camera)
             self.mmcore.setROI(*roi)
 
-        if setting == "DAQ":
-            exposure_ms = max(self._active_daq_exposures(data_dict))
-        else:
-            exposure_ms = float(data_dict["Camera"]["exposure_ms"])
-            if exposure_ms <= 0:
-                raise ValueError(
-                    f"Camera exposure must be greater than 0 ms; received {exposure_ms}"
-                )
+        exposure_ms = float(exposure_ms)
+        if exposure_ms <= 0:
+            raise ValueError(
+                f"Camera exposure must be greater than 0 ms; received {exposure_ms}"
+            )
         self.mmcore.setProperty(
-            str(self._config["Camera"]["camera_id"]),
+            camera,
             "Exposure",
-            np.round(float(exposure_ms), 2),
+            np.round(exposure_ms, 2),
         )
-        self.mmcore.waitForDevice(str(self._config["Camera"]["camera_id"]))
-        self.mmcore.getROI()
+        self.mmcore.waitForDevice(camera)
 
     @staticmethod
     def _active_daq_exposures(data_dict: dict) -> list[float]:
@@ -330,12 +319,7 @@ class OPMEngineV2(MDAEngine):
     def configure_stage_camera_trigger(self) -> None:
         """Configure the camera hardware to accept the ASI stage-sync trigger."""
         camera = str(self._config["Camera"]["camera_id"])
-        trigger_properties = (
-            ("Trigger", "START"),
-            ("TriggerPolarity", "POSITIVE"),
-            ("TRIGGER SOURCE", "EXTERNAL"),
-        )
-        for property_name, value in trigger_properties:
+        for property_name, value in STAGE_TRIGGER_PROPERTIES:
             if not self.mmcore.hasProperty(camera, property_name):
                 continue
             self.mmcore.setProperty(camera, property_name, value)
@@ -345,71 +329,29 @@ class OPMEngineV2(MDAEngine):
                 self.mmcore.setProperty(camera, property_name, value)
                 self.mmcore.waitForDevice(camera)
 
-    def configure_lasers(self, data_dict: dict, setting: str) -> float | None:
-        """Set laser powers.
-
-        Parameters
-        ----------
-        data_dict : dict
-            Custom action data dict
-        setting : str
-            Payload section used to configure the lasers.
-
-        Returns
-        -------
-        float or None
-            Active camera exposure for DAQ setup, otherwise ``None``.
-
-        Raises
-        ------
-        Exception
-            If ``setting`` is not a supported laser configuration context.
-        """
-        if (
-            not (setting == "AO")
-            and not (setting == "DAQ")
-            and not (setting == "AO_grid")
-        ):
-            raise Exception("Engine laser configuration missing setting")
-        if setting == "DAQ":
-            self._active_daq_exposures(data_dict)
-        if setting == "AO_grid":
-            enumerator = enumerate(data_dict["AO"]["ao_dict"]["channel_states"])
-        else:
-            enumerator = enumerate(data_dict[setting]["channel_states"])
-        exposure_ms = 0.0
-        for chan_idx, chan_bool in enumerator:
-            laser_name = str(self._config["Lasers"]["laser_names"][chan_idx])
-            if chan_bool:
-                if setting == "DAQ":
-                    exposure_ms = float(
-                        data_dict["Camera"]["exposure_channels"][chan_idx]
-                    )
-                if setting == "AO_grid":
-                    laser_power = float(
-                        data_dict["AO"]["ao_dict"]["channel_powers"][chan_idx]
-                    )
-                else:
-                    laser_power = float(data_dict[setting]["channel_powers"][chan_idx])
-                if self.simulate_hardware:
-                    self.simulated_laser_powers[laser_name] = laser_power
-                else:
-                    self.mmcore.setProperty(
-                        self._config["Lasers"]["name"],
-                        laser_name + " - PowerSetpoint (%)",
-                        laser_power,
-                    )
+    def _set_laser_powers(self, powers: Iterable[float]) -> None:
+        """Write one power per physical laser in configured channel order."""
+        lasers = self._config["Lasers"]
+        for name, power in zip(lasers["laser_names"], powers, strict=True):
+            if self.simulate_hardware:
+                self.simulated_laser_powers[name] = power
             else:
-                if self.simulate_hardware:
-                    self.simulated_laser_powers[laser_name] = 0.0
-                else:
-                    self.mmcore.setProperty(
-                        self._config["Lasers"]["name"],
-                        laser_name + " - PowerSetpoint (%)",
-                        0.0,
-                    )
-        if setting == "DAQ":
-            return exposure_ms
+                self.mmcore.setProperty(lasers["name"], name + POWER_STR, power)
+
+    def configure_lasers(self, settings: dict) -> None:
+        """Apply channel powers, setting disabled lasers to zero."""
+        self._set_laser_powers(
+            float(power) if enabled else 0.0
+            for enabled, power in zip(
+                settings["channel_states"], settings["channel_powers"], strict=True
+            )
+        )
+
+    def _configure_ao_imaging(self, camera: dict, settings: dict) -> None:
+        """Prepare camera and illumination for AO measurements."""
+        self.opmDAQ.clear_tasks()
+        self.configure_camera(camera["camera_crop"], camera["exposure_ms"])
+        self.configure_lasers(settings)
 
     def setup_sequence(self, sequence: MDASequence) -> SummaryMetaV1 | None:
         """Set up system state before an MDA sequence.
@@ -897,11 +839,7 @@ class OPMEngineV2(MDAEngine):
         elif action_name == ACTION_AO_OPTIMIZE:
             # apply optimized mirror position
             if not data_dict["AO"]["apply_existing"]:
-                # Clear DAQ tasks to re-program
-                self.opmDAQ.clear_tasks()
-                self.configure_camera(data_dict)
-                # Set laser powers
-                self.configure_lasers(data_dict, setting="AO")
+                self._configure_ao_imaging(data_dict["Camera"], data_dict["AO"])
 
         elif action_name == ACTION_AO_GRID:
             # apply optimized position
@@ -910,32 +848,22 @@ class OPMEngineV2(MDAEngine):
 
             # run adaptive optics over a grid of positions.
             else:
-                # Clear DAQ tasks to re-program
-                self.opmDAQ.clear_tasks()
-                self.configure_camera(data_dict)
-
-                # Set laser powers
-                self.configure_lasers(data_dict, setting="AO_grid")
+                self._configure_ao_imaging(
+                    data_dict["Camera"], data_dict["AO"]["ao_dict"]
+                )
 
                 # Set ASI stage speed for moves
                 stage_move_speed = self._config["OPM"]["stage_move_speed"]
                 xy_stage = self.mmcore.getXYStageDevice()
-                if self.mmcore.hasProperty(xy_stage, "MotorSpeedX-S(mm/s)"):
-                    self.mmcore.setProperty(
-                        xy_stage, "MotorSpeedX-S(mm/s)", stage_move_speed
-                    )
-                if self.mmcore.hasProperty(xy_stage, "MotorSpeedY-S(mm/s)"):
-                    self.mmcore.setProperty(
-                        xy_stage, "MotorSpeedY-S(mm/s)", stage_move_speed
-                    )
+                for prop in XY_SPEED_PROPERTIES.values():
+                    if self.mmcore.hasProperty(xy_stage, prop):
+                        self.mmcore.setProperty(xy_stage, prop, stage_move_speed)
 
         elif action_name == ACTION_DAQ:
             # Update daq waveform values and setup daq for playback
             self._setup_daq(data_dict)
 
         elif action_name == ACTION_MIRROR_MOVE:
-            # Update daq waveform values and setup daq for playback
-            self.opmDAQ.stop_waveform_playback()
             self.opmDAQ.clear_tasks()
 
             # Modify the image neutral position
@@ -950,8 +878,6 @@ class OPMEngineV2(MDAEngine):
             )
             self.opmDAQ.generate_waveforms()
             self.opmDAQ.program_daq_waveforms()
-            if not self.opmDAQ.programmed():
-                raise RuntimeError("Could not program the image mirror move")
         self._remember_tile_setup_event(event)
 
     def _setup_stage_move(self, event: MDAEvent, data_dict: dict) -> None:
@@ -1160,14 +1086,11 @@ class OPMEngineV2(MDAEngine):
 
     def _setup_daq(self, data_dict: dict) -> None:
         """Program DAQ waveforms before configuring camera exposure and ROI."""
-        self.opmDAQ.stop_waveform_playback()
         self.opmDAQ.clear_tasks()
 
-        exposure_ms = np.round(
-            float(self.configure_lasers(data_dict, setting="DAQ")), 2
-        )
-
         daq = data_dict["DAQ"]
+        exposure_ms = np.round(self._active_daq_exposures(data_dict)[-1], 2)
+        self.configure_lasers(daq)
         mirror_params = {}
         if daq["mode"] in {"projection", "mirror"}:
             mirror_params["image_mirror_range_um"] = float(daq["image_mirror_range_um"])
@@ -1183,16 +1106,9 @@ class OPMEngineV2(MDAEngine):
         )
         self.opmDAQ.generate_waveforms()
         self.opmDAQ.program_daq_waveforms()
-        if not self.opmDAQ.programmed():
-            raise RuntimeError("Could not program the acquisition DAQ")
 
         # Setup camera properties
-        self.configure_camera(data_dict, setting="DAQ")
-
-        self.mmcore.setProperty(
-            str(self._config["Camera"]["camera_id"]), "Exposure", exposure_ms
-        )
-        self.mmcore.waitForDevice(str(self._config["Camera"]["camera_id"]))
+        self.configure_camera(data_dict["Camera"]["camera_crop"], exposure_ms)
 
         # Wait for MM core
         self.mmcore.waitForSystem()
@@ -1448,8 +1364,6 @@ class OPMEngineV2(MDAEngine):
 
             elif action_name == ACTION_DAQ:
                 self.opmDAQ.start_waveform_playback()
-                if not self.opmDAQ.running():
-                    raise RuntimeError("Could not start the acquisition DAQ")
 
             elif action_name == ACTION_FLUIDICS:
                 info(
@@ -1614,7 +1528,6 @@ class OPMEngineV2(MDAEngine):
         # The upstream timeout handler has already stopped the camera.  Stop
         # every remaining trigger source before touching storage or moving back
         # to the tile origin.
-        self.opmDAQ.stop_waveform_playback()
         self.opmDAQ.clear_tasks()
         self.opmDAQ.reset()
         self._prepare_xy_for_point_move()
@@ -1662,25 +1575,7 @@ class OPMEngineV2(MDAEngine):
         recovery cannot silently continue into hardware-triggered acquisition.
         """
         core = self.mmcore
-        camera = str(self._config["Camera"]["camera_id"])
-        if core.isSequenceRunning():
-            core.stopSequenceAcquisition()
-
-        recovery_properties = (
-            ("Trigger", "NORMAL"),
-            ("TriggerPolarity", "POSITIVE"),
-            ("TRIGGER SOURCE", "INTERNAL"),
-        )
-        for property_name, value in recovery_properties:
-            if not core.hasProperty(camera, property_name):
-                continue
-            allowed = tuple(core.getAllowedPropertyValues(camera, property_name))
-            if allowed and value not in allowed:
-                continue
-            core.setProperty(camera, property_name, value)
-            core.waitForDevice(camera)
-
-        core.clearCircularBuffer()
+        prepare_internal_snap(core, str(self._config["Camera"]["camera_id"]))
         try:
             core.snapImage()
             core.getImage()
@@ -1748,15 +1643,9 @@ class OPMEngineV2(MDAEngine):
             # their laser-power properties.  Saved OPM acquisitions retain their
             # existing zero-emission cleanup behavior.
             if not is_stage_explorer_preview:
-                for laser in self._config["Lasers"]["laser_names"]:
-                    if self.simulate_hardware:
-                        self.simulated_laser_powers[laser] = 0.0
-                    else:
-                        self.mmcore.setProperty(
-                            self._config["Lasers"]["name"],
-                            laser + " - PowerSetpoint (%)",
-                            0.0,
-                        )
+                self._set_laser_powers(
+                    [0.0] * len(self._config["Lasers"]["laser_names"])
+                )
 
             try:
                 self._save_ao_position_arrays()

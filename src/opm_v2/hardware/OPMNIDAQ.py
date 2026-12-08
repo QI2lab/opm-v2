@@ -601,15 +601,17 @@ class OPMNIDAQ:
 
     def reset(self) -> None:
         """Reset the device."""
-        if self.simulate:
-            self.clear_tasks()
-            self.reset_ao_channels()
-            self.reset_do_channels()
-            return
-
-        daqmx.DAQmxResetDevice(self._dev_name)
+        if not self.simulate:
+            daqmx.DAQmxResetDevice(self._dev_name)
         self.reset_ao_channels()
         self.reset_do_channels()
+
+    def reset_outputs(self) -> None:
+        """Turn off illumination before returning galvos to neutral positions."""
+        try:
+            self.reset_do_channels()
+        finally:
+            self.reset_ao_channels()
 
     def _create_ao_channels(self, task: daqmx.Task, names: tuple[str, str]) -> None:
         """Configure the image and projection galvo outputs in hardware order."""
@@ -620,6 +622,21 @@ class OPMNIDAQ:
                 address, name, -limit, limit, daqmx.DAQmx_Val_Volts, None
             )
 
+    def _write_static_galvos(
+        self, task: daqmx.Task, position: Sequence[float], names: tuple[str, str]
+    ) -> None:
+        """Write a stationary image and projection galvo voltage pair."""
+        self._create_ao_channels(task, names)
+        task.WriteAnalogF64(
+            1,
+            True,
+            1,
+            daqmx.DAQmx_Val_GroupByScanNumber,
+            np.tile(np.asarray(position, dtype=float), (2, 1)),
+            ct.byref(ct.c_int32()),
+            None,
+        )
+
     def reset_ao_channels(self) -> None:
         """Stop tasks and reset analog outputs to neutral mirror positions."""
         self.clear_tasks()
@@ -628,25 +645,10 @@ class OPMNIDAQ:
             self._ao_waveform = np.asarray([self._ao_neutral_positions], dtype=float)
             return
 
-        _ao_waveform = np.column_stack(
-            (
-                np.full(2, self._ao_neutral_positions[0]),
-                np.full(2, self._ao_neutral_positions[1]),
-            )
-        )
-
-        samples_per_ch_ct = ct.c_int32()
         try:
             with daqmx.Task("ResetAO") as _task:
-                self._create_ao_channels(_task, ("reset_ao0", "reset_ao1"))
-                _task.WriteAnalogF64(
-                    1,
-                    True,
-                    1,
-                    daqmx.DAQmx_Val_GroupByScanNumber,
-                    _ao_waveform,
-                    ct.byref(samples_per_ch_ct),
-                    None,
+                self._write_static_galvos(
+                    _task, self._ao_neutral_positions, ("reset_ao0", "reset_ao1")
                 )
                 _task.StopTask()
                 _task.ClearTask()
@@ -757,7 +759,7 @@ class OPMNIDAQ:
         self._ao_waveform = analog
 
     def program_daq_waveforms(self) -> None:
-        """Create DAQ tasks for synchronizing camera output triggers to lasers and galvo mirrors."""
+        """Program the camera-clocked waveforms or raise if task creation fails."""
         if self.simulate:
             if any(
                 np.asarray(waveform).ndim != 2
@@ -840,24 +842,9 @@ class OPMNIDAQ:
             # -------------------------------------------------#
             # Create AO tasks, dependent on acquisition scan mode
             # first, set the scan and projection galvo to the initial point if it is not already
-            samples_per_ch_ct = ct.c_int32()
             with daqmx.Task("TaskInitAO") as _task:
-                # Create a 2d array that sets the initial AO voltage to the start of the scan.
-                initial_ao_waveform = np.column_stack(
-                    (
-                        np.full(2, self._ao_waveform[0, 0]),
-                        np.full(2, self._ao_waveform[0, 1]),
-                    )
-                )
-                self._create_ao_channels(_task, ("initialize_ao0", "initialize_ao1"))
-                _task.WriteAnalogF64(
-                    1,
-                    True,
-                    1,
-                    daqmx.DAQmx_Val_GroupByScanNumber,
-                    initial_ao_waveform,
-                    ct.byref(samples_per_ch_ct),
-                    None,
+                self._write_static_galvos(
+                    _task, self._ao_waveform[0], ("initialize_ao0", "initialize_ao1")
                 )
                 _task.StartTask()
                 _task.StopTask()
@@ -910,11 +897,18 @@ class OPMNIDAQ:
                     ct.byref(ct.c_int32()),
                     None,
                 )
-        except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
+        except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError) as exc:
             self.clear_tasks()
+            raise RuntimeError("Could not program DAQ waveforms") from exc
         else:
             self._programmed = True
             self._programmed_signature = self._acquisition_signature()
+
+    def prepare_waveforms(self) -> None:
+        """Replace existing tasks with waveforms for the current settings."""
+        self.clear_tasks()
+        self.generate_waveforms()
+        self.program_daq_waveforms()
 
     def start_waveform_playback(self) -> None:
         """Start each configured DAQ task."""
@@ -927,13 +921,13 @@ class OPMNIDAQ:
             self._running = True
             return
         try:
-            for _task in [self._task_di, self._task_do, self._task_ao]:
-                if _task:
-                    _task.StartTask()
+            for _task in (self._task_di, self._task_do, self._task_ao):
+                _task.StartTask()
             # set running flag
             self._running = True
-        except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
+        except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError) as exc:
             self.clear_tasks()
+            raise RuntimeError("Could not start DAQ waveform playback") from exc
 
     def stop_waveform_playback(self) -> None:
         """Stop any tasks that exist."""

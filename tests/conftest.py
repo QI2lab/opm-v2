@@ -84,6 +84,26 @@ def reset_acquisition_singletons(hardware_io_boundary):
         controller.reset_instance()
 
 
+@pytest.fixture
+def physical_daq(monkeypatch):
+    """Run the production NI-DAQ controller against the shared SDK fake."""
+    import importlib
+
+    from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
+    from tests._hardware_mocks import DAQDriver
+
+    driver = DAQDriver()
+    module = importlib.import_module("opm_v2.hardware.OPMNIDAQ")
+    monkeypatch.setattr(module, "daqmx", driver)
+    daq = OPMNIDAQ(simulate=False)
+    yield daq, driver
+    driver.failure = None
+    driver.hold_reset = False
+    driver.reset_in_progress = False
+    daq.reset()
+    daq.simulate = True
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Mark each test using its immediate category directory.
 

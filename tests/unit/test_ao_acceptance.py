@@ -16,8 +16,8 @@ from opm_v2.utils import sensorless_ao
 
 
 @pytest.fixture
-def ao_loop(monkeypatch):
-    """Provide a real simulated mirror with isolated camera and DAQ boundaries.
+def ao_loop(monkeypatch, physical_daq):
+    """Exercise AO policy against a simulated mirror and NI SDK fake.
 
     Returns
     -------
@@ -31,8 +31,7 @@ def ao_loop(monkeypatch):
     output_path.mkdir(parents=True)
     seed = np.zeros_like(mirror.current_coeffs)
     seed[7] = 0.1
-    daq = MagicMock()
-    daq.running.return_value = True
+    daq, driver = physical_daq
     mmc = MagicMock()
     for method in ("getXPosition", "getYPosition", "getZPosition"):
         getattr(mmc, method).return_value = 0.0
@@ -68,6 +67,7 @@ def ao_loop(monkeypatch):
         mirror=mirror,
         seed=seed,
         daq=daq,
+        driver=driver,
         acquire=acquire,
         real_acquire=real_acquire,
         real_verify=real_verify,
@@ -201,7 +201,8 @@ def test_alignment_autofocus_stop_keeps_mirror_and_stops_daq(ao_loop, monkeypatc
         is False
     )
     np.testing.assert_array_equal(ao_loop.mirror.current_coeffs, ao_loop.seed)
-    ao_loop.daq.stop_waveform_playback.assert_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
     ao_loop.saved.assert_not_called()
 
 
@@ -224,7 +225,8 @@ def test_restoration_verification_failure_stops_with_correction_retained(
         with pytest.raises(RuntimeError, match="Failed to verify restored"):
             sensorless_ao.run_ao_optimization(**ao_loop.kwargs)
     np.testing.assert_array_equal(ao_loop.mirror.current_coeffs, ao_loop.seed)
-    ao_loop.daq.stop_waveform_playback.assert_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
     ao_loop.saved.assert_not_called()
 
 
@@ -378,7 +380,8 @@ def test_failed_iteration_baseline_stops_with_retained_correction(ao_loop, failu
     expected = ao_loop.seed.copy()
     expected[7] += 0.2
     np.testing.assert_allclose(ao_loop.mirror.current_coeffs, expected)
-    ao_loop.daq.stop_waveform_playback.assert_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
     ao_loop.saved.assert_not_called()
 
 
@@ -527,7 +530,8 @@ def test_invalid_ao_updates_restore_the_accepted_correction(
     np.testing.assert_array_equal(saved["optimal_coeffs"], [ao_loop.seed])
     np.testing.assert_array_equal(saved["optimal_metrics"], [1.0])
     assert len(saved["all_metrics"]) == 5
-    ao_loop.daq.stop_waveform_playback.assert_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
 
 
 @pytest.mark.parametrize(
@@ -586,7 +590,8 @@ def test_failed_restoration_stops_ao_without_saving(ao_loop, monkeypatch, raises
             **ao_loop.kwargs, mode_acceptance="accept all"
         )
 
-    ao_loop.daq.stop_waveform_playback.assert_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
     update_optimized.assert_not_called()
     ao_loop.saved.assert_not_called()
 
@@ -601,7 +606,8 @@ def test_nonfinite_initial_metric_stops_before_probing(ao_loop, monkeypatch):
         sensorless_ao.run_ao_optimization(**ao_loop.kwargs)
 
     assert apply.call_count == 1
-    ao_loop.daq.stop_waveform_playback.assert_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
     ao_loop.saved.assert_not_called()
 
 
@@ -669,7 +675,8 @@ def test_failed_final_application_never_publishes_optimized_state(ao_loop, monke
             **ao_loop.kwargs, mode_acceptance="accept all"
         )
 
-    ao_loop.daq.stop_waveform_playback.assert_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
     update_optimized.assert_not_called()
     ao_loop.saved.assert_not_called()
 
@@ -714,4 +721,5 @@ def test_failed_starting_state_stops_before_imaging(ao_loop, monkeypatch):
         sensorless_ao.run_ao_optimization(**ao_loop.kwargs)
 
     ao_loop.acquire.assert_not_called()
-    ao_loop.daq.stop_waveform_playback.assert_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)

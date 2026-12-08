@@ -76,13 +76,27 @@ def _camera_with_transient_snap_failure(image: np.ndarray) -> MagicMock:
     return mmc
 
 
-def test_ao_snap_recovery_preserves_projection_waveform() -> None:
+@pytest.fixture
+def projection_daq(physical_daq):
+    daq, driver = physical_daq
+    daq.set_acquisition_params(
+        scan_type="projection",
+        channel_states=[False, True, False, False, False],
+        image_mirror_range_um=20,
+        exposure_ms=10,
+    )
+    daq.prepare_waveforms()
+    daq.start_waveform_playback()
+    return daq, driver
+
+
+def test_ao_snap_recovery_preserves_projection_waveform(projection_daq) -> None:
     """Reset the camera and retry without replacing projection with a 2D scan."""
     expected = np.arange(12, dtype=np.uint16).reshape(3, 4)
     mmc = _camera_with_transient_snap_failure(expected)
-    daq = MagicMock(scan_type="projection")
-    daq.programmed.return_value = True
-    daq.running.return_value = True
+    daq, driver = projection_daq
+    tasks = list(driver.tasks)
+    waveform = daq.analog_waveform.copy()
 
     image = sensorless_ao._snap_ao_image(mmc, daq)
 
@@ -94,42 +108,58 @@ def test_ao_snap_recovery_preserves_projection_waveform() -> None:
         call("OrcaFusionBT", "TriggerPolarity", "POSITIVE"),
         call("OrcaFusionBT", "TRIGGER SOURCE", "INTERNAL"),
     ]
-    daq.stop_waveform_playback.assert_called_once_with()
-    daq.start_waveform_playback.assert_called_once_with()
-    daq.clear_tasks.assert_not_called()
-    daq.generate_waveforms.assert_not_called()
+    assert driver.tasks == tasks
+    assert daq.running() and daq.programmed()
+    np.testing.assert_array_equal(driver.expose(10).galvos, waveform[:-1])
     assert daq.scan_type == "projection"
 
 
-def test_ao_snap_recovery_rebuilds_invalid_projection_tasks() -> None:
+def test_ao_snap_recovery_rebuilds_invalid_projection_tasks(projection_daq) -> None:
     """Rebuild invalid tasks from the DAQ's retained projection parameters."""
     mmc = _camera_with_transient_snap_failure(np.ones((2, 2), dtype=np.uint16))
-    daq = MagicMock(scan_type="projection")
-    daq.programmed.side_effect = (False, True)
-    daq.running.return_value = True
+    daq, driver = projection_daq
+    old_tasks = list(driver.tasks)
+    waveform = daq.analog_waveform.copy()
+    driver.failure = ("TaskDI", "StopTask")
 
     sensorless_ao._snap_ao_image(mmc, daq)
 
-    daq.clear_tasks.assert_called_once_with()
-    daq.generate_waveforms.assert_called_once_with()
-    daq.program_daq_waveforms.assert_called_once_with()
-    daq.start_waveform_playback.assert_called_once_with()
+    assert all(task.cleared for task in old_tasks)
+    assert len(driver.tasks) > len(old_tasks)
+    assert daq.running() and daq.programmed()
+    np.testing.assert_array_equal(driver.expose(10).galvos, waveform[:-1])
     assert daq.scan_type == "projection"
 
 
-def test_ao_snap_propagates_after_one_failed_recovery() -> None:
+def test_ao_snap_propagates_after_one_failed_recovery(projection_daq) -> None:
     """Bound recovery to one retry when the camera remains unavailable."""
     mmc = _camera_with_transient_snap_failure(np.ones((2, 2), dtype=np.uint16))
     mmc.snap.side_effect = [RuntimeError("first"), RuntimeError("second")]
-    daq = MagicMock(scan_type="projection")
-    daq.programmed.return_value = True
-    daq.running.return_value = True
+    daq, driver = projection_daq
+    starts = driver.commands.count(("TaskDI", "StartTask"))
 
     with pytest.raises(RuntimeError, match="after one recovery attempt"):
         sensorless_ao._snap_ao_image(mmc, daq)
 
     assert mmc.snap.call_count == 2
-    daq.start_waveform_playback.assert_called_once_with()
+    assert driver.commands.count(("TaskDI", "StartTask")) == starts + 1
+
+
+@pytest.mark.parametrize(
+    "failure", [("TaskDO", "WriteDigitalLines"), ("TaskDO", "StartTask")]
+)
+def test_ao_snap_does_not_retry_after_failed_daq_rearm(projection_daq, failure):
+    mmc = _camera_with_transient_snap_failure(np.ones((2, 2), dtype=np.uint16))
+    daq, driver = projection_daq
+    daq.clear_tasks()
+    driver.failure = failure
+
+    with pytest.raises(RuntimeError, match=r"Could not (program|start) DAQ") as error:
+        sensorless_ao._snap_ao_image(mmc, daq)
+
+    assert isinstance(error.value.__cause__, driver.DAQmxFunctions.InvalidTaskError)
+    assert mmc.snap.call_count == 1
+    assert not daq.running() and not daq.programmed()
 
 
 def test_ao_grid_passes_gui_integer_counts(

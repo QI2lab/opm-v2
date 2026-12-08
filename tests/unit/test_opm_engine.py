@@ -339,15 +339,27 @@ def test_camera_recovery_snap_clears_buffer_when_snap_fails() -> None:
     mmcore.startContinuousSequenceAcquisition.assert_not_called()
 
 
-def test_tile_restart_replays_full_hardware_startup_order() -> None:
+def test_tile_restart_replays_full_hardware_startup_order(physical_daq) -> None:
     """Reset DAQ/camera, return to origin, and re-arm the original sequence."""
     engine = make_mock_engine()
     mmcore = engine.mmcore
     engine._config = {"Camera": {"camera_id": "Camera"}}
-    engine.opmDAQ = MagicMock()
+    daq, driver = physical_daq
+    engine.opmDAQ = daq
+    daq.set_acquisition_params(channel_states=[True, False, False, False, False])
+    daq.prepare_waveforms()
+    daq.start_waveform_playback()
+    tasks = [driver.active_task(f"Task{name}") for name in ("DI", "DO", "AO")]
     engine._prepare_xy_for_point_move = MagicMock()
     engine._snap_camera_for_retry = MagicMock()
-    engine._tile_retry_prepare = MagicMock()
+
+    def prepare_storage(*_args):
+        assert not daq.running() and not daq.programmed()
+        assert all(task.cleared and not task.running for task in tasks)
+        assert not driver.digital.any()
+        np.testing.assert_array_equal(driver.galvos, daq._ao_neutral_positions)
+
+    engine._tile_retry_prepare = MagicMock(side_effect=prepare_storage)
     stage_event = create_stage_event({"x": 1, "y": 2, "z": 3})
     daq_event = MDAEvent(action=CustomAction(name=ACTION_DAQ, data={}))
     asi_event = create_asi_scan_setup_event(
@@ -372,9 +384,10 @@ def test_tile_restart_replays_full_hardware_startup_order() -> None:
     ):
         engine._restart_hardware_tile(event, attempt=1)
 
-    engine.opmDAQ.stop_waveform_playback.assert_called_once_with()
-    engine.opmDAQ.clear_tasks.assert_called_once_with()
-    engine.opmDAQ.reset.assert_called_once_with()
+    driver.DAQmxResetDevice.assert_called_once_with(daq._dev_name)
+    for task in tasks:
+        assert driver.commands.count((task.name, "StopTask")) == 1
+        assert driver.commands.count((task.name, "ClearTask")) == 1
     engine._prepare_xy_for_point_move.assert_called_once_with()
     engine._tile_retry_prepare.assert_called_once_with(image_events, 1, None)
     engine._snap_camera_for_retry.assert_called_once_with()

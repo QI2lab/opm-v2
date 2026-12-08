@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from useq import CustomAction, MDAEvent
 
+from opm_v2.hardware.camera import INTERNAL_TRIGGER_PROPERTIES, camera_roi_from_center
 from opm_v2.utils.laser_modes import is_simultaneous
 
 if TYPE_CHECKING:
@@ -56,19 +57,6 @@ def _custom_event(
     )
 
 
-def _camera_crop_from_center(
-    camera_center: Sequence[float],
-    camera_crop: Sequence[float],
-) -> list[int]:
-    """Convert camera center and crop dimensions to an integer ROI."""
-    return [
-        int(camera_center[0] - camera_crop[0] // 2),
-        int(camera_center[1] - camera_crop[1] // 2),
-        int(camera_crop[0]),
-        int(camera_crop[1]),
-    ]
-
-
 def _ao_camera_payload(config: dict) -> dict:
     """Resolve the AO exposure and ROI from the camera settings and scan mode."""
     acq_config = config["acq_config"]
@@ -86,7 +74,7 @@ def _ao_camera_payload(config: dict) -> dict:
 
     return {
         "exposure_ms": int(ao_config["exposure_ms"]),
-        "camera_crop": _camera_crop_from_center(
+        "camera_crop": camera_roi_from_center(
             [int(roi["center_x"]), int(roi["center_y"])],
             [int(roi["crop_x"]), camera_crop_y],
         ),
@@ -297,16 +285,14 @@ def create_o2o3_autofocus_event(
     MDAEvent
         Autofocus event.
     """
-    roi = _camera_crop_from_center(camera_center, camera_crop)
+    roi = camera_roi_from_center(camera_center, camera_crop)
     return _custom_event(
         ACTION_O2O3_AUTOFOCUS,
         {},
         exposure=float(exposure_ms),
         roi=roi,
         properties=[
-            (str(camera_id), "Trigger", "NORMAL"),
-            (str(camera_id), "TriggerPolarity", "POSITIVE"),
-            (str(camera_id), "TRIGGER SOURCE", "INTERNAL"),
+            (str(camera_id), prop, value) for prop, value in INTERNAL_TRIGGER_PROPERTIES
         ],
     )
 
@@ -404,7 +390,7 @@ def create_daq_event(
             },
             "Camera": {
                 "exposure_channels": channel_exposures_ms,
-                "camera_crop": _camera_crop_from_center(camera_center, camera_crop),
+                "camera_crop": camera_roi_from_center(camera_center, camera_crop),
             },
         },
     )

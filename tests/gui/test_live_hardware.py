@@ -348,11 +348,11 @@ def test_acquisition_applies_entire_roi_when_height_is_unchanged(
 @pytest.mark.parametrize(
     "failure,message",
     [
-        ("write", "Could not program the acquisition DAQ"),
-        ("start", "Could not start the acquisition DAQ"),
+        ("write", "Could not program DAQ waveforms"),
+        ("start", "Could not start DAQ waveform playback"),
         ("mirror", "Could not apply the acquisition AO coefficients"),
-        ("ao_write", "Could not program the AO DAQ"),
-        ("ao_start", "Could not start the AO DAQ"),
+        ("ao_write", "Could not program DAQ waveforms"),
+        ("ao_start", "Could not start DAQ waveform playback"),
     ],
 )
 def test_saved_acquisition_hardware_failure_aborts_before_camera(
@@ -390,6 +390,10 @@ def test_saved_acquisition_hardware_failure_aborts_before_camera(
     assert devices.core.mda.status.finish_reason.name == "ERRORED"
     assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
     assert message in str(errors[0])
+    if failure != "mirror":
+        assert isinstance(
+            errors[0].__cause__, devices.drivers.daq.DAQmxFunctions.InvalidTaskError
+        )
     assert (
         not devices.sequence_attempts
         and not devices.measurements

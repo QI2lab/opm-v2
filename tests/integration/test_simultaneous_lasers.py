@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -94,7 +95,19 @@ def test_simultaneous_planning_and_engine_powers(
     ]
     assert daq_events
     for event in daq_events:
-        engine.setup_event(event)
+        with patch.object(
+            demo_core, "setProperty", wraps=demo_core.setProperty
+        ) as set_property:
+            engine.setup_event(event)
+        exposure_writes = [
+            entry.args
+            for entry in set_property.call_args_list
+            if entry.args[1] == "Exposure"
+        ]
+        assert exposure_writes == [
+            (demo_core.getCameraDevice(), "Exposure", engine.opmDAQ.exposure_ms)
+        ]
+        assert demo_core.getExposure() == engine.opmDAQ.exposure_ms
         waveform = engine.opmDAQ.digital_waveform
         np.testing.assert_array_equal(waveform[:, first], waveform[:, second])
         assert waveform[::2, first].all()

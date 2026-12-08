@@ -21,6 +21,7 @@ from scipy.ndimage import center_of_mass, laplace
 from scipy.optimize import curve_fit
 
 from opm_v2.engine.debug_printing import info, warning
+from opm_v2.hardware.camera import prepare_internal_snap
 from opm_v2.utils.ao_cancel import AOCancelled, check_ao_stop
 from opm_v2.utils.metadata_serialization import json_metadata
 from opm_v2.utils.position_tools import (
@@ -234,44 +235,6 @@ def get_metric(
     return np.nan
 
 
-def _prepare_camera_for_ao_snap(mmc: CMMCorePlus) -> str:
-    """Put the active camera in internal-trigger mode for software AO snaps.
-
-    Returns
-    -------
-    str
-        Active Micro-Manager camera label.
-
-    Raises
-    ------
-    RuntimeError
-        If Micro-Manager has no active camera.
-    """
-    camera_label = mmc.getCameraDevice()
-    if not camera_label:
-        raise RuntimeError("No active camera is configured for adaptive optics")
-    camera = str(camera_label)
-    if mmc.isSequenceRunning():
-        mmc.stopSequenceAcquisition()
-
-    recovery_properties = (
-        ("Trigger", "NORMAL"),
-        ("TriggerPolarity", "POSITIVE"),
-        ("TRIGGER SOURCE", "INTERNAL"),
-    )
-    for property_name, value in recovery_properties:
-        if not mmc.hasProperty(camera, property_name):
-            continue
-        allowed = tuple(mmc.getAllowedPropertyValues(camera, property_name))
-        if allowed and value not in allowed:
-            continue
-        mmc.setProperty(camera, property_name, value)
-        mmc.waitForDevice(camera)
-
-    mmc.clearCircularBuffer()
-    return camera
-
-
 def _recover_ao_camera_snap(
     mmc: CMMCorePlus,
     opm_nidaq: OPMNIDAQ,
@@ -292,26 +255,16 @@ def _recover_ao_camera_snap(
         "Resetting internal trigger state and retrying once",
     )
     opm_nidaq.stop_waveform_playback()
-    _prepare_camera_for_ao_snap(mmc)
+    prepare_internal_snap(mmc)
 
     # Stopping and restarting valid tasks preserves every acquisition
     # parameter, including the two-galvo projection waveform.  If the tasks
     # were invalidated, rebuild them from the parameters already held by the
     # DAQ object rather than falling back to a different scan type.
     if not opm_nidaq.programmed():
-        opm_nidaq.clear_tasks()
-        opm_nidaq.generate_waveforms()
-        opm_nidaq.program_daq_waveforms()
-    if not opm_nidaq.programmed():
-        raise RuntimeError(
-            f"Could not reprogram the {scan_type!r} AO waveform after camera error"
-        )
+        opm_nidaq.prepare_waveforms()
 
     opm_nidaq.start_waveform_playback()
-    if not opm_nidaq.running():
-        raise RuntimeError(
-            f"Could not restart the {scan_type!r} AO waveform after camera error"
-        )
 
 
 def _snap_ao_image(
@@ -826,7 +779,7 @@ def run_ao_optimization(
     # This routine executes the feedback loop behind the AO custom event.  Use
     # the active camera and the Core exposure API; only adapter-specific
     # trigger properties require direct property access.
-    _prepare_camera_for_ao_snap(mmc)
+    prepare_internal_snap(mmc)
     mmc.setExposure(float(exposure_ms))
 
     # get the current stage position
@@ -838,7 +791,6 @@ def run_ao_optimization(
 
     if "projection" not in daq_mode:
         image_mirror_range_um = None
-    daq.stop_waveform_playback()
     daq.clear_tasks()
     daq.set_acquisition_params(
         scan_type=daq_mode,
@@ -849,11 +801,7 @@ def run_ao_optimization(
     )
     daq.generate_waveforms()
     daq.program_daq_waveforms()
-    if not daq.programmed():
-        raise RuntimeError("Could not program the AO DAQ")
     daq.start_waveform_playback()
-    if not daq.running():
-        raise RuntimeError("Could not start the AO DAQ")
 
     if not isinstance(modes_to_optimize, str):
         raise ValueError("modes_to_optimize must be a valid string")

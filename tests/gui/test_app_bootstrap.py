@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -287,7 +288,9 @@ def test_window_close_releases_application_owned_resources(
     mirror = controller.opm_ao_mirror
     with (
         patch.object(
-            controller, "reset_preview_outputs", wraps=controller.reset_preview_outputs
+            controller.opm_nidaq,
+            "reset_outputs",
+            wraps=controller.opm_nidaq.reset_outputs,
         ) as reset_daq,
         patch.object(shutter, "shutDown", wraps=shutter.shutDown) as close_shutter,
         patch.object(mirror, "disconnect", wraps=mirror.disconnect) as close_mirror,
@@ -786,22 +789,36 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
         poll_action = explorer.toolBar().poll_stage_action
 
         controller = window.opm_controller
+        exposing = Event()
+        exposure_finished = Event()
+        expose = devices.expose
+
+        def hold_exposure(*args, **kwargs):
+            exposing.set()
+            assert exposure_finished.wait(10), "GUI did not release camera exposure"
+            return expose(*args, **kwargs)
+
         with (
             patch.object(
                 controller,
                 "prepare_stage_explorer_preview",
                 wraps=controller.prepare_stage_explorer_preview,
             ) as prepare,
-            qtbot.waitSignal(
-                demo_core.mda.events.sequenceStarted,
-                check_params_cb=lambda *_: (
-                    not explorer.poll_stage_position and not poll_action.isEnabled()
-                ),
-                timeout=5000,
-            ),
+            patch.object(devices, "expose", side_effect=hold_exposure),
             qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=10000),
         ):
-            explorer.toolBar().scan_action.trigger()
+            try:
+                with qtbot.waitSignal(
+                    demo_core.mda.events.sequenceStarted, timeout=5000
+                ):
+                    explorer.toolBar().scan_action.trigger()
+                # Observe Qt controls during a camera exposure, not after a
+                # queued sequenceStarted signal for an already-finished scan.
+                qtbot.waitUntil(exposing.is_set, timeout=5000)
+                assert demo_core.mda.is_running()
+                assert not explorer.poll_stage_position and not poll_action.isEnabled()
+            finally:
+                exposure_finished.set()
 
         prepare.assert_called_once_with()
         qtbot.waitUntil(lambda: controller._opm_mda_thread is None)
@@ -923,7 +940,7 @@ def test_stage_explorer_speed_property_failure_does_not_disable_interaction() ->
         _stage_explorer_polling_was_enabled=None,
         _opm_acquisition_active=False,
         prepare_stage_explorer_preview=MagicMock(),
-        reset_preview_outputs=MagicMock(),
+        opm_nidaq=SimpleNamespace(reset_outputs=MagicMock()),
     )
     controller.mmc.isSequenceRunning.return_value = False
     controller.mmc.mda.is_running.return_value = False
@@ -1172,8 +1189,7 @@ def test_live_sequence_suspends_and_restores_stage_explorer_polling(
         call(False),
         call(True),
     ]
-    controller.opm_nidaq.reset_do_channels.assert_called_once_with()
-    controller.opm_nidaq.reset_ao_channels.assert_called_once_with()
+    controller.opm_nidaq.reset_outputs.assert_called_once_with()
     controller.mmc.clearCircularBuffer.assert_called_once_with()
 
 

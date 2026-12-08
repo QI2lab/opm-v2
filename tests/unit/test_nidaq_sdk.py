@@ -1,27 +1,9 @@
 """Run the physical NI task-programming paths against a device-boundary fake."""
 
-import importlib
 from unittest.mock import call
 
 import numpy as np
 import pytest
-from tests._hardware_mocks import DAQDriver
-
-from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
-
-
-@pytest.fixture
-def physical_daq(monkeypatch):
-    module = importlib.import_module("opm_v2.hardware.OPMNIDAQ")
-    driver = DAQDriver()
-    monkeypatch.setattr(module, "daqmx", driver)
-    daq = OPMNIDAQ(simulate=False)
-    yield daq, driver
-    driver.failure = None
-    driver.hold_reset = False
-    driver.reset_in_progress = False
-    daq.reset()
-    daq.simulate = True
 
 
 @pytest.mark.parametrize("mode", ["2d", "projection", "mirror", "stage"])
@@ -140,6 +122,30 @@ def test_camera_clock_detects_disconnected_route_and_unarmed_tasks(physical_daq)
         driver.expose(daq.exposure_ms)
 
 
+def test_reset_outputs_disables_lasers_before_returning_galvos(physical_daq):
+    daq, driver = physical_daq
+    daq.set_acquisition_params(
+        scan_type="mirror",
+        channel_states=[True, False, False, False, False],
+        laser_blanking=False,
+        image_mirror_range_um=4,
+        image_mirror_step_um=1,
+    )
+    daq.prepare_waveforms()
+    daq.start_waveform_playback()
+    driver.expose(daq.exposure_ms)
+    assert driver.digital.any()
+    assert np.any(driver.galvos != daq._ao_neutral_positions)
+    daq.reset_outputs()
+    assert not daq.running() and not daq.programmed()
+    assert all(task.cleared for task in driver.tasks)
+    assert not driver.digital.any()
+    np.testing.assert_array_equal(driver.galvos, daq._ao_neutral_positions)
+    assert driver.commands.index(("ResetDO", "WriteDigitalLines")) < (
+        driver.commands.index(("ResetAO", "WriteAnalogF64"))
+    )
+
+
 def test_failed_programming_releases_partial_tasks(physical_daq):
     daq, driver = physical_daq
     daq.set_acquisition_params(
@@ -150,7 +156,9 @@ def test_failed_programming_releases_partial_tasks(physical_daq):
     )
     daq.generate_waveforms()
     driver.failure = ("TaskDO", "WriteDigitalLines")
-    daq.program_daq_waveforms()
+    with pytest.raises(RuntimeError, match="Could not program DAQ waveforms") as error:
+        daq.program_daq_waveforms()
+    assert isinstance(error.value.__cause__, driver.DAQmxFunctions.InvalidTaskError)
     assert not daq.programmed()
     assert daq._task_di is None and daq._task_do is None and daq._task_ao is None
     assert all(task.cleared for task in driver.tasks)
@@ -174,7 +182,8 @@ def test_reset_invalidates_tasks_and_routing_waits_for_device(physical_daq):
     with pytest.raises(driver.DAQmxFunctions.InvalidTaskError, match="cleared task"):
         old_tasks[0].StartTask()
     daq.generate_waveforms()
-    daq.program_daq_waveforms()
+    with pytest.raises(RuntimeError, match="Could not program DAQ waveforms"):
+        daq.program_daq_waveforms()
     assert driver.task_attempts[-1] == "TaskDI"
     assert not daq.programmed()
     driver.reset_in_progress = False
@@ -207,7 +216,11 @@ def test_failed_start_stops_tasks_already_started(physical_daq):
     daq.generate_waveforms()
     daq.program_daq_waveforms()
     driver.failure = ("TaskAO", "StartTask")
-    daq.start_waveform_playback()
+    with pytest.raises(
+        RuntimeError, match="Could not start DAQ waveform playback"
+    ) as error:
+        daq.start_waveform_playback()
+    assert isinstance(error.value.__cause__, driver.DAQmxFunctions.InvalidTaskError)
     assert not daq.running()
     assert all(not task.running for task in driver.tasks)
 
