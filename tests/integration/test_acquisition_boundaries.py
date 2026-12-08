@@ -1,7 +1,6 @@
 """Drive acquisition refusal, cooperative STOP, and hardware errors through Qt."""
 
 import json
-import threading
 
 import numpy as np
 import pytest
@@ -9,7 +8,7 @@ from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtWidgets import QMessageBox
 from pymmcore_plus import FocusDirection
 from pymmcore_plus.mda._thread_relay import MDARelayThread
-from tests._fixtures import run_saved_acquisition
+from tests._fixtures import hold_exposure, run_saved_acquisition, wait_for_acquisition
 from tests._hardware_mocks import FirmataBoard
 from useq import GridFromEdges, MDASequence
 
@@ -66,29 +65,15 @@ def test_stop_finishes_the_active_image_block_only(
         MDASequence(**spatial, time_plan={"loops": 2, "interval": 0})
     )
     controller.mda_widget.save_info.setValue(workspace_tmp_path / "stop.ome.zarr")
-    entering = threading.Event()
-    release = threading.Event()
-    expose = devices.expose
-
-    def hold_first_exposure(*args, **kwargs):
-        if not entering.is_set():
-            entering.set()
-            assert release.wait(10), "GUI did not release the simulated exposure"
-        return expose(*args, **kwargs)
-
-    monkeypatch.setattr(devices, "expose", hold_first_exposure)
     settings = controller.opm_settings_widget
-    with qtbot.waitSignal(core.mda.events.sequenceFinished, timeout=30000):
-        try:
-            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
-            qtbot.waitUntil(entering.is_set, timeout=5000)
-            assert (
-                settings.stop_button.isEnabled() and not settings.run_button.isEnabled()
-            )
-            qtbot.mouseClick(settings.stop_button, Qt.MouseButton.LeftButton)
-        finally:
-            release.set()
-    qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=5000)
+    with (
+        wait_for_acquisition(controller, qtbot),
+        hold_exposure(devices, monkeypatch) as entering,
+    ):
+        qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(entering.is_set, timeout=5000)
+        assert settings.stop_button.isEnabled() and not settings.run_button.isEnabled()
+        qtbot.mouseClick(settings.stop_button, Qt.MouseButton.LeftButton)
     assert core.mda.status.finish_reason.name == "CANCELED"
     assert len(devices.frames) == len(camera_frame_recorder.events) == frames_in_tile
     assert all(event.index["p"] == 0 for event in camera_frame_recorder.events)
@@ -185,35 +170,20 @@ def test_stop_during_a_real_ao_probe_restores_the_retained_mirror(
     devices = mock_microscope(controller)
     core = controller.mmc
     retained = devices.drivers.mirror.voltage.copy()
-    entering = threading.Event()
-    release = threading.Event()
-    expose = devices.expose
-    count = 0
-
-    def hold_trial(*args, **kwargs):
-        nonlocal count
-        count += 1
-        if count == 2:
-            entering.set()
-            assert release.wait(10), "GUI did not release the AO measurement"
-        return expose(*args, **kwargs)
-
-    monkeypatch.setattr(devices, "expose", hold_trial)
     if ao_mode == "optimize now":
         controller.mda_widget.save_info.setChecked(False)
     else:
         controller.mda_widget.setValue(MDASequence(stage_positions=[(0, 0, 0)]))
         controller.mda_widget.save_info.setValue(workspace_tmp_path / "stopao.ome.zarr")
     settings = controller.opm_settings_widget
-    with qtbot.waitSignal(core.mda.events.sequenceFinished, timeout=30000):
-        try:
-            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
-            qtbot.waitUntil(entering.is_set, timeout=5000)
-            assert np.any(devices.drivers.mirror.voltage != retained)
-            qtbot.mouseClick(settings.stop_button, Qt.MouseButton.LeftButton)
-        finally:
-            release.set()
-    qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=5000)
+    with (
+        wait_for_acquisition(controller, qtbot),
+        hold_exposure(devices, monkeypatch, number=2) as entering,
+    ):
+        qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(entering.is_set, timeout=5000)
+        assert np.any(devices.drivers.mirror.voltage != retained)
+        qtbot.mouseClick(settings.stop_button, Qt.MouseButton.LeftButton)
     assert core.mda.status.finish_reason.name == "CANCELED"
     np.testing.assert_allclose(devices.drivers.mirror.voltage, retained, atol=1e-8)
     assert devices.measurements and not devices.frames and not devices.sequence_attempts
@@ -347,6 +317,7 @@ def test_rejected_stored_ao_correction_aborts_before_imaging(
     qtbot,
     workspace_tmp_path,
     monkeypatch,
+    thread_errors,
 ):
     config = opm_config_factory(
         mode="mirror",
@@ -387,24 +358,19 @@ def test_rejected_stored_ao_correction_aborts_before_imaging(
         finally:
             sdk.side_effect = original
 
-    errors = []
-    monkeypatch.setattr(
-        threading, "excepthook", lambda args: errors.append(args.exc_value)
-    )
     monkeypatch.setattr(
         devices.mirror, "apply_positions_array", reapply_with_rejected_sdk_write
     )
-    with qtbot.waitSignal(core.mda.events.sequenceFinished, timeout=30000):
+    with wait_for_acquisition(controller, qtbot):
         qtbot.mouseClick(
             controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
         )
-    qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=5000)
     assert attempts == [0]
     assert core.mda.status.finish_reason.name == "ERRORED"
     assert (
-        len(errors) == 1
-        and "apply" in str(errors[0])
-        and "correction" in str(errors[0])
+        len(thread_errors) == 1
+        and "apply" in str(thread_errors[0])
+        and "correction" in str(thread_errors[0])
     )
     assert devices.measurements and not devices.frames and not devices.sequence_attempts
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()
@@ -421,6 +387,7 @@ def test_fluidics_boundary_does_not_acquire_the_next_round(
     qtbot,
     workspace_tmp_path,
     monkeypatch,
+    thread_errors,
 ):
     config = opm_config_factory(
         mode="projection",
@@ -450,17 +417,12 @@ def test_fluidics_boundary_does_not_acquire_the_next_round(
             raise OSError("mock OB1 input transport disconnected")
 
         monkeypatch.setattr(FirmataBoard, "iterate", disconnect)
-        errors = []
-        monkeypatch.setattr(
-            threading, "excepthook", lambda args: errors.append(args.exc_value)
-        )
-        with qtbot.waitSignal(core.mda.events.sequenceFinished, timeout=30000):
+        with wait_for_acquisition(controller, qtbot):
             qtbot.mouseClick(
                 controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
             )
-        qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=5000)
         assert core.mda.status.finish_reason.name == "ERRORED"
-        assert len(errors) == 1 and isinstance(errors[0], OSError)
+        assert len(thread_errors) == 1 and isinstance(thread_errors[0], OSError)
         assert len(devices.frames) == 1
         assert len(devices.drivers.boards) == 1
         assert (
@@ -474,4 +436,5 @@ def test_fluidics_boundary_does_not_acquire_the_next_round(
             not controller._acquisition_is_running() and controller.data_handler is None
         )
         assert not devices.frames and not devices.drivers.boards
+        assert not thread_errors
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()

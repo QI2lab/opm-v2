@@ -7,9 +7,12 @@ import json
 import os
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -495,6 +498,45 @@ class CameraFrameRecorder:
                 np.testing.assert_array_equal(array[index], image)
 
 
+@contextmanager
+def wait_for_acquisition(controller, qtbot, *, timeout=30000):
+    """Observe the runner's terminal signal and wait for GUI worker cleanup."""
+    from pymmcore_gui._qt.QtCore import QCoreApplication
+
+    with qtbot.waitSignal(controller.mmc.mda.events.sequenceFinished, timeout=timeout):
+        yield
+    # Pump the GUI's cleanup timer without repeatedly nesting QEventLoops.
+    # Short qtbot.waitUntil loops can stall in native Qt on Windows.
+    deadline = monotonic() + 5
+    while controller._opm_mda_thread is not None:
+        assert monotonic() < deadline, "GUI did not release the acquisition worker"
+        QCoreApplication.processEvents()
+        sleep(0.01)
+
+
+@contextmanager
+def hold_exposure(devices, monkeypatch, *, number=1):
+    """Pause one real simulated exposure until the surrounding Qt assertions finish."""
+    entering, release = Event(), Event()
+    expose = devices.expose
+    count = 0
+
+    def capture(*args, **kwargs):
+        nonlocal count
+        count += 1
+        if count == number:
+            entering.set()
+            assert release.wait(10), "GUI did not release the simulated exposure"
+        return expose(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(devices, "expose", capture)
+        try:
+            yield entering
+        finally:
+            release.set()
+
+
 def run_saved_acquisition(controller, qtbot, sequence, output: Path, *, timeout=30000):
     """Dispatch from the real Run button and wait for completed hardware and storage."""
     from pymmcore_gui._qt.QtCore import Qt
@@ -506,11 +548,10 @@ def run_saved_acquisition(controller, qtbot, sequence, output: Path, *, timeout=
     started = []
     core.mda.events.eventStarted.connect(started.append)
     try:
-        with qtbot.waitSignal(core.mda.events.sequenceFinished, timeout=timeout):
+        with wait_for_acquisition(controller, qtbot, timeout=timeout):
             qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=5000)
         assert core.mda.status.finish_reason.name == "COMPLETED"
-        qtbot.waitUntil(lambda: controller.data_handler.is_finalized, timeout=5000)
+        assert controller.data_handler.is_finalized
         assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
     finally:
         core.mda.events.eventStarted.disconnect(started.append)

@@ -1,11 +1,11 @@
 """Validate the physical dependencies of the shared microscope simulation."""
 
 import json
-import threading
 
 import numpy as np
 import pytest
 from pymmcore_gui._qt.QtCore import Qt
+from tests._fixtures import wait_for_acquisition
 from useq import GridFromEdges, MDASequence
 
 from opm_v2.engine.opm_custom_events import TILE_RETRY_ATTEMPT_METADATA_KEY
@@ -121,6 +121,7 @@ def test_short_camera_tile_restarts_the_real_device_clock(
     read_tensorstore_array,
     qtbot,
     monkeypatch,
+    thread_errors,
 ):
     config = opm_config_factory(
         mode=mode,
@@ -160,15 +161,10 @@ def test_short_camera_tile_restarts_the_real_device_clock(
         return start_sequence(*args)
 
     monkeypatch.setattr(core, "startSequenceAcquisition", short_first_sequence)
-    errors = []
-    monkeypatch.setattr(
-        threading, "excepthook", lambda args: errors.append(args.exc_value)
-    )
-    with qtbot.waitSignal(core.mda.events.sequenceFinished, timeout=30000):
+    with wait_for_acquisition(controller, qtbot):
         qtbot.mouseClick(
             controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
         )
-    qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=5000)
     assert counts == [4, 4]
     if mode == "stage":
         assert len(devices.scan_starts) == 2
@@ -179,7 +175,7 @@ def test_short_camera_tile_restarts_the_real_device_clock(
         assert not devices.scan_starts
     if persistent:
         assert core.mda.status.finish_reason.name == "ERRORED"
-        assert len(errors) == 1
+        assert len(thread_errors) == 1
         assert not controller.data_handler.is_finalized
         assert len(devices.frames) == 2
         assert all(event.index["p"] == 0 for event in camera_frame_recorder.events)
@@ -191,7 +187,7 @@ def test_short_camera_tile_restarts_the_real_device_clock(
     qtbot.waitUntil(lambda: controller.data_handler.is_finalized, timeout=5000)
     qtbot.waitUntil(lambda: len(devices.frames) == 5, timeout=5000)
     assert core.mda.status.finish_reason.name == "COMPLETED"
-    assert not errors
+    assert not thread_errors
     assert [list(np.flatnonzero(frame.clock.rising)) for frame in devices.frames] == [
         [1],
         [1],

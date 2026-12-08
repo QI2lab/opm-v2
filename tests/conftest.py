@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
 TEST_CATEGORIES = {"unit": "unit", "gui": "integration", "integration": "integration"}
+
+
+@pytest.fixture
+def thread_errors(monkeypatch):
+    """Collect worker exceptions for explicit failure-path assertions."""
+    errors = []
+    monkeypatch.setattr(
+        threading, "excepthook", lambda args: errors.append(args.exc_value)
+    )
+    return errors
 
 
 @pytest.fixture(autouse=True)

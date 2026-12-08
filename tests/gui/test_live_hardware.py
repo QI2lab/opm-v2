@@ -1,7 +1,5 @@
 """Exercise the native GUI controls against the microscope's SDK boundaries."""
 
-import threading
-
 import numpy as np
 import pytest
 from pymmcore_gui import WidgetAction
@@ -9,7 +7,11 @@ from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui.actions import CoreAction
 from pymmcore_plus import FocusDirection
 from pymmcore_widgets.control._rois.roi_model import RectangleROI
-from tests._fixtures import channel_widgets, load_demo_live_controls
+from tests._fixtures import (
+    channel_widgets,
+    load_demo_live_controls,
+    wait_for_acquisition,
+)
 from tests._hardware_mocks import UsbError
 from useq import MDASequence
 
@@ -269,7 +271,7 @@ def test_live_to_mda_and_back_preserves_device_ownership(
         controller, workspace_tmp_path / "handoff.ome.zarr", loops=2
     )
     live_starts = len(devices.live_starts)
-    with qtbot.waitSignal(core.mda.events.sequenceFinished, timeout=20000):
+    with wait_for_acquisition(controller, qtbot, timeout=20000):
         with qtbot.waitSignal(core.mda.events.sequenceStarted, timeout=5000):
             qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
         assert not live.isEnabled() and not snap.isEnabled()
@@ -338,7 +340,7 @@ def test_acquisition_applies_entire_roi_when_height_is_unchanged(
         64,
         32,
     )
-    with qtbot.waitSignal(devices.core.mda.events.sequenceFinished, timeout=20000):
+    with wait_for_acquisition(controller, qtbot, timeout=20000):
         qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
     assert devices.core.mda.status.finish_reason.name == "COMPLETED"
     assert len(devices.frames) == 2
@@ -356,7 +358,7 @@ def test_acquisition_applies_entire_roi_when_height_is_unchanged(
     ],
 )
 def test_saved_acquisition_hardware_failure_aborts_before_camera(
-    live_microscope, qtbot, workspace_tmp_path, monkeypatch, failure, message
+    live_microscope, qtbot, workspace_tmp_path, thread_errors, failure, message
 ):
     controller, devices = live_microscope
     settings = _prepare_mirror_acquisition(
@@ -378,21 +380,16 @@ def test_saved_acquisition_hardware_failure_aborts_before_camera(
             "TaskDO",
             "WriteDigitalLines" if failure.endswith("write") else "StartTask",
         )
-    errors = []
-    monkeypatch.setattr(
-        threading, "excepthook", lambda args: errors.append(args.exc_value)
-    )
-    with qtbot.waitSignal(devices.core.mda.events.sequenceFinished, timeout=20000):
+    with wait_for_acquisition(controller, qtbot, timeout=20000):
         qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(
-        lambda: not controller._acquisition_is_running() and bool(errors), timeout=5000
-    )
+    assert not controller._acquisition_is_running()
     assert devices.core.mda.status.finish_reason.name == "ERRORED"
-    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
-    assert message in str(errors[0])
+    assert len(thread_errors) == 1 and isinstance(thread_errors[0], RuntimeError)
+    assert message in str(thread_errors[0])
     if failure != "mirror":
         assert isinstance(
-            errors[0].__cause__, devices.drivers.daq.DAQmxFunctions.InvalidTaskError
+            thread_errors[0].__cause__,
+            devices.drivers.daq.DAQmxFunctions.InvalidTaskError,
         )
     assert (
         not devices.sequence_attempts

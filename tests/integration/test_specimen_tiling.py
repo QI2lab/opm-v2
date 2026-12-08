@@ -4,8 +4,8 @@ import json
 
 import numpy as np
 import pytest
-from pymmcore_gui._qt.QtCore import Qt
 from scipy import ndimage as ndi
+from tests._fixtures import run_saved_acquisition
 from tests._specimen import FluorescentBeads, assert_landmarks
 from useq import AbsolutePosition, GridFromEdges, GridFromPolygon, MDASequence
 
@@ -174,16 +174,13 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
         z=0,
         sequence=MDASequence(grid_plan=grid),
     )
-    controller.mda_widget.setValue(
-        MDASequence(stage_positions=[region], time_plan={"loops": 2, "interval": 0})
+    run_saved_acquisition(
+        controller,
+        qtbot,
+        MDASequence(stage_positions=[region], time_plan={"loops": 2, "interval": 0}),
+        workspace_tmp_path / "specimen.ome.zarr",
+        timeout=60000,
     )
-    controller.mda_widget.save_info.setValue(workspace_tmp_path / "specimen.ome.zarr")
-    with qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=60000):
-        qtbot.mouseClick(
-            controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
-        )
-    qtbot.waitUntil(lambda: controller.data_handler.is_finalized, timeout=5000)
-    assert demo_core.mda.status.finish_reason.name == "COMPLETED"
     output = controller.data_handler.path
     manifest = json.loads((output.parent / "specimen.manifest.json").read_text())
     tiles = list(_read_tiles(output, read_tensorstore_array))
@@ -292,16 +289,12 @@ def test_saved_projection_tiles_recover_planar_specimen(
         if polygon
         else positions
     )
-    controller.mda_widget.setValue(
-        MDASequence(stage_positions=plan, time_plan={"loops": 2, "interval": 0})
+    run_saved_acquisition(
+        controller,
+        qtbot,
+        MDASequence(stage_positions=plan, time_plan={"loops": 2, "interval": 0}),
+        workspace_tmp_path / "projection.ome.zarr",
     )
-    controller.mda_widget.save_info.setValue(workspace_tmp_path / "projection.ome.zarr")
-    with qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=30000):
-        qtbot.mouseClick(
-            controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
-        )
-    qtbot.waitUntil(lambda: controller.data_handler.is_finalized, timeout=5000)
-    assert demo_core.mda.status.finish_reason.name == "COMPLETED"
     tiles = list(
         _read_tiles(controller.data_handler.path, read_tensorstore_array, axes="tcyx")
     )

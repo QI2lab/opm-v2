@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -14,7 +13,7 @@ from pymmcore_gui import CoreAction, WidgetAction
 from pymmcore_gui._qt.QtCore import QEvent, Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
-from tests._fixtures import load_demo_live_controls
+from tests._fixtures import hold_exposure, load_demo_live_controls, wait_for_acquisition
 from useq import GridFromPolygon, MDASequence
 
 from opm_v2._app import (
@@ -727,6 +726,7 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
     lines,
     mock_app,
     mock_microscope,
+    monkeypatch,
 ) -> None:
     """Run an unsaved native preview with the current MM channel preset."""
     preview_config = opm_config_factory(
@@ -789,39 +789,24 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
         poll_action = explorer.toolBar().poll_stage_action
 
         controller = window.opm_controller
-        exposing = Event()
-        exposure_finished = Event()
-        expose = devices.expose
-
-        def hold_exposure(*args, **kwargs):
-            exposing.set()
-            assert exposure_finished.wait(10), "GUI did not release camera exposure"
-            return expose(*args, **kwargs)
-
         with (
             patch.object(
                 controller,
                 "prepare_stage_explorer_preview",
                 wraps=controller.prepare_stage_explorer_preview,
             ) as prepare,
-            patch.object(devices, "expose", side_effect=hold_exposure),
-            qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=10000),
+            wait_for_acquisition(controller, qtbot, timeout=10000),
+            hold_exposure(devices, monkeypatch) as exposing,
         ):
-            try:
-                with qtbot.waitSignal(
-                    demo_core.mda.events.sequenceStarted, timeout=5000
-                ):
-                    explorer.toolBar().scan_action.trigger()
-                # Observe Qt controls during a camera exposure, not after a
-                # queued sequenceStarted signal for an already-finished scan.
-                qtbot.waitUntil(exposing.is_set, timeout=5000)
-                assert demo_core.mda.is_running()
-                assert not explorer.poll_stage_position and not poll_action.isEnabled()
-            finally:
-                exposure_finished.set()
+            with qtbot.waitSignal(demo_core.mda.events.sequenceStarted, timeout=5000):
+                explorer.toolBar().scan_action.trigger()
+            # Observe Qt controls during a camera exposure, not after a
+            # queued sequenceStarted signal for an already-finished scan.
+            qtbot.waitUntil(exposing.is_set, timeout=5000)
+            assert demo_core.mda.is_running()
+            assert not explorer.poll_stage_position and not poll_action.isEnabled()
 
         prepare.assert_called_once_with()
-        qtbot.waitUntil(lambda: controller._opm_mda_thread is None)
         assert explorer.poll_stage_position and poll_action.isEnabled()
         assert camera_frame_recorder.frames
         assert all("g" in event.index for event in camera_frame_recorder.events)

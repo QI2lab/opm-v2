@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-from math import prod
-from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -12,7 +10,7 @@ import zarr
 from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtWidgets import QMessageBox
 from pymmcore_plus.core._sequencing import SequencedEvent
-from tests._fixtures import channel_widgets
+from tests._fixtures import channel_widgets, run_saved_acquisition, wait_for_acquisition
 
 from opm_v2.engine.opm_custom_events import (
     ACTION_AO_GRID,
@@ -24,45 +22,6 @@ from opm_v2.engine.opm_custom_events import (
 from opm_v2.engine.opm_engine import OPMEngineV2
 from opm_v2.utils.laser_modes import is_simultaneous
 from opm_v2.utils.sensorless_ao import load_optimization_results
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
-
-def _read_json_after_close(path: Path, qtbot) -> dict[str, Any]:
-    """Wait for a finalized JSON document to become readable on Windows.
-
-    Parameters
-    ----------
-    path : Path
-        JSON document written during ome-writers finalization.
-    qtbot : pytestqt.qtbot.QtBot
-        Qt test helper used to process queued finalization callbacks.
-
-    Returns
-    -------
-    dict[str, Any]
-        Parsed finalized JSON document.
-    """
-    documents: list[dict[str, Any]] = []
-
-    def json_is_available() -> bool:
-        """Attempt one non-blocking read of the finalized document.
-
-        Returns
-        -------
-        bool
-            Whether a complete JSON document was read.
-        """
-        try:
-            document = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return False
-        documents[:] = [document]
-        return True
-
-    qtbot.waitUntil(json_is_available, timeout=5000)
-    return documents[0]
 
 
 def assert_physical_frames(devices, recorder, scenario, powers):
@@ -143,9 +102,9 @@ def test_optimize_now_button_runs_the_production_optimizer(
         controller.mmc.setPosition(devices.o3, 1.2)
     settings.config["acq_config"]["AO"]["save_dir_path"] = str(workspace_tmp_path)
     controller.mda_widget.save_info.setChecked(False)
-    with qtbot.waitSignal(controller.mmc.mda.events.sequenceFinished, timeout=30000):
+    with wait_for_acquisition(controller, qtbot):
         qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: not controller._acquisition_is_running(), timeout=5000)
+    assert not controller._acquisition_is_running()
     qtbot.waitUntil(lambda: not controller._opm_acquisition_active, timeout=5000)
     assert controller.mmc.mda.status.finish_reason.name == "COMPLETED"
     assert not controller.opm_engine.simulate_hardware
@@ -204,8 +163,6 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
     config = opm_config_from_scenario(scenario)
     controller, config_path = mock_app(config, f"{scenario['name']}_gui.json")
     window = controller.win
-    started_events = []
-    demo_core.mda.events.eventStarted.connect(started_events.append)
 
     try:
         settings = controller.opm_settings_widget
@@ -316,40 +273,27 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
             assert persisted["acq_config"]["AO"][option] == value
 
         sequence = sequence_for_scenario(scenario)
-        controller.mda_widget.setValue(sequence)
         requested_output = workspace_tmp_path / "data.ome.zarr"
-        controller.mda_widget.save_info.setValue(requested_output)
         monkeypatch.setattr(
             QMessageBox, "information", lambda *_args: QMessageBox.StandardButton.Yes
         )
-        with qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=30000):
-            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(
-            lambda: controller.data_handler.is_finalized,
-            timeout=5000,
+        started_events = run_saved_acquisition(
+            controller, qtbot, sequence, requested_output
         )
 
         output = controller.data_handler.path
         assert output.name == requested_output.name
         assert output.parent.parent == workspace_tmp_path
-        stored_array = read_tensorstore_array(output / "0")
-        assert tuple(stored_array.shape) == tuple(scenario["expected_shape"])
+        array_metadata = json.loads((output / "0" / "zarr.json").read_text())
+        assert tuple(array_metadata["shape"]) == tuple(scenario["expected_shape"])
         assert isinstance(demo_core.mda.engine, OPMEngineV2)
 
-        root_metadata = _read_json_after_close(output / "zarr.json", qtbot)
+        root_metadata = json.loads((output / "zarr.json").read_text())
         opm_metadata = root_metadata["attributes"]["opm_v2"]
         assert (
             opm_metadata["acquisition_order"] == scenario["expected_acquisition_order"]
         )
-        qtbot.waitUntil(
-            lambda: len(camera_frame_recorder.frames) == prod(stored_array.shape[:-2]),
-            timeout=5000,
-        )
         camera_frame_recorder.assert_matches_dataset(output, read_tensorstore_array)
-        qtbot.waitUntil(
-            lambda: len(devices.frames) == len(camera_frame_recorder.events),
-            timeout=5000,
-        )
         assert_physical_frames(
             devices, camera_frame_recorder, scenario, expected_powers
         )
@@ -529,7 +473,6 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
         elif scenario["ao_mode"] != "none":
             assert ACTION_AO_OPTIMIZE in actions
     finally:
-        demo_core.mda.events.eventStarted.disconnect(started_events.append)
         window.opm_controller.request_shutdown()
         qtbot.waitUntil(lambda: window.opm_controller._shutdown_complete, timeout=30000)
         window.close()
