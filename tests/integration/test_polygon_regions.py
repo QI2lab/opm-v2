@@ -166,7 +166,10 @@ def test_polygon_parser_retains_processed_shape_and_coverslip_metadata():
     payload = json.loads(position.model_dump_json())
     original = deepcopy(payload)
     (region,) = parse_mda_position_plan([payload])
+    (native_region,) = parse_mda_position_plan([position])
     assert payload == original
+    assert native_region == region
+    assert native_region.polygon is position.sequence.grid_plan
     assert region.polygon == polygon
     assert region.coverslip_plane == plane
     assert (region.x_min, region.y_min, region.x_max, region.y_max) == pytest.approx(

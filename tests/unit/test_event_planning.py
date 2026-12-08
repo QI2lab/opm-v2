@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from useq import AbsolutePosition, GridFromEdges, MDAEvent, MDASequence
+from useq import AbsolutePosition, GridFromEdges, GridRowsColumns, MDAEvent, MDASequence
 
 from opm_v2.engine.setup_events import (
+    StageExplorerRegion,
     apply_timepoint_timing,
     get_sequence_plans,
+    parse_mda_position_plan,
     resolve_ao_spatial_geometry,
 )
 
@@ -17,7 +19,7 @@ def test_ao_geometry_uses_requested_bounds_separately_from_camera_support() -> N
     positions = [{"x": 100.0, "y": 200.0, "z": 0.0}]
     geometry = resolve_ao_spatial_geometry(
         stage_positions=positions,
-        mda_positions_plan=None,
+        spatial_items=[],
         mda_grid_plan={"bottom": 100.0, "top": 1000.0, "left": 180.0, "right": 220.0},
         opm_mode="stage",
         scan_displacement_um=900.0,
@@ -40,7 +42,7 @@ def test_ao_geometry_uses_requested_bounds_separately_from_camera_support() -> N
 def test_ao_geometry_declares_degenerate_requested_axis_expansion() -> None:
     geometry = resolve_ao_spatial_geometry(
         stage_positions=[{"x": 100.0, "y": 200.0, "z": 0.0}],
-        mda_positions_plan=None,
+        spatial_items=[],
         mda_grid_plan={"bottom": 100.0, "top": 1000.0, "left": 200.0, "right": 200.0},
         opm_mode="stage",
         scan_displacement_um=900.0,
@@ -56,7 +58,7 @@ def test_ao_geometry_declares_degenerate_requested_axis_expansion() -> None:
 def test_literal_position_ao_geometry_uses_declared_full_footprint_fallback() -> None:
     geometry = resolve_ao_spatial_geometry(
         stage_positions=[{"x": 100.0, "lab_scan_um": 50.0, "y": 200.0, "z": 30.0}],
-        mda_positions_plan=None,
+        spatial_items=[],
         mda_grid_plan=None,
         opm_mode="mirror",
         scan_displacement_um=100.0,
@@ -82,10 +84,9 @@ def test_sequence_plans_preserve_exported_regions_and_native_timing() -> None:
     plans = get_sequence_plans(sequence)
 
     assert plans["grid"] is None
-    assert plans["positions"][0]["z"] == 7
-    assert plans["positions"][0]["sequence"]["grid_plan"] == grid.model_dump(
-        mode="json"
-    )
+    assert plans["positions"] == [
+        StageExplorerRegion(x_min=10, x_max=20, y_min=30, y_max=40, z=7)
+    ]
     assert plans["time"]["interval"] == 2.5
     assert plans["time"]["loops"] == 3
     assert plans["z"]["range"] == 4
@@ -121,3 +122,28 @@ def test_absolute_grid_ignores_native_z_only_position():
     plans = get_sequence_plans(sequence)
     assert plans["positions"] == []
     assert plans["grid"]["bottom"] == 0 and plans["grid"]["top"] == 30
+
+
+@pytest.mark.parametrize(
+    "position,message",
+    [
+        (AbsolutePosition(x=1, y=2), "missing coordinates"),
+        (
+            AbsolutePosition(
+                sequence=MDASequence(
+                    grid_plan=GridFromEdges(left=0, right=4, top=4, bottom=0)
+                )
+            ),
+            "no Z coordinate",
+        ),
+        (
+            AbsolutePosition(
+                z=0, sequence=MDASequence(grid_plan=GridRowsColumns(rows=2, columns=2))
+            ),
+            "requires absolute grid bounds",
+        ),
+    ],
+)
+def test_native_position_validation(position, message):
+    with pytest.raises(ValueError, match=message):
+        parse_mda_position_plan([position])

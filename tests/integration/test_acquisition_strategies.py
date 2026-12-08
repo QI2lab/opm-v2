@@ -235,6 +235,7 @@ def test_imaging_metadata_matches_daq_plan(
     names = (config["OPM"]["channel_ids"][1], config["OPM"]["channel_ids"][4])
     daq = None
     image_count = 0
+    previous_image = None
     try:
         for event in events:
             if isinstance(event.action, CustomAction):
@@ -259,6 +260,20 @@ def test_imaging_metadata_matches_daq_plan(
                 metadata["exposure_channels_ms"] == daq["Camera"]["exposure_channels"]
             )
             assert event.exposure == camera["exposure_ms"] == 20
+            if event.index["c"] == 1:
+                assert previous_image.index["c"] == 0
+                assert {k: v for k, v in event.index.items() if k != "c"} == {
+                    k: v for k, v in previous_image.index.items() if k != "c"
+                }
+                assert (
+                    event.metadata["Stage"]["physical_stage_command_um"]
+                    is not previous_image.metadata["Stage"]["physical_stage_command_um"]
+                )
+                assert (
+                    metadata["channel_states"]
+                    is not previous_image.metadata["DAQ"]["channel_states"]
+                )
+            previous_image = event
         assert image_count > 0
     finally:
         handler.close()

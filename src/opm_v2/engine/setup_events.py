@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
     from typing import Any
 
     from numpy.typing import NDArray
@@ -30,6 +31,8 @@ from pymmcore_plus import CMMCorePlus
 from shapely import box
 from tqdm import trange
 from useq import (
+    AbsolutePosition,
+    GridFromEdges,
     GridFromPolygon,
     MDAEvent,
     MDASequence,
@@ -109,6 +112,9 @@ class StageExplorerRegion:
     polygon: GridFromPolygon | None = None
 
 
+type SpatialItem = LiteralStagePosition | StageExplorerRegion
+
+
 def debug(header: str, *lines: object) -> None:
     """Log a debug message when module-level debugging is enabled.
 
@@ -136,7 +142,6 @@ def stage_positions_from_grid(
     tile_axis_overlap: float | None = 0.2,
     z_axis_overlap: float | None = 0.2,
     angle_deg: float = 30.0,
-    coverslip_max_dz: float | None = None,
     coverslip_slope_x: float | None = 0,
     coverslip_slope_y: float | None = 0,
     mmc: CMMCorePlus | None = None,
@@ -167,8 +172,6 @@ def stage_positions_from_grid(
         Fractional Z-axis overlap.
     angle_deg : float, optional
         OPM sheet angle in degrees.
-    coverslip_max_dz : Optional[float], optional
-        Maximum allowed coverslip Z change in micrometers.
     coverslip_slope_x : Optional[float], optional
         Coverslip slope along X.
     coverslip_slope_y : Optional[float], optional
@@ -312,8 +315,8 @@ def stage_positions_from_grid(
 
 
 def parse_mda_position_plan(
-    mda_positions_plan: list[dict] | tuple[dict, ...],
-) -> list[LiteralStagePosition | StageExplorerRegion]:
+    positions: Sequence[AbsolutePosition | dict],
+) -> list[SpatialItem]:
     """Convert native MDA positions into explicit points or Stage Explorer regions.
 
     A Stage Explorer ROI is represented by an ``AbsolutePosition`` whose nested
@@ -324,8 +327,8 @@ def parse_mda_position_plan(
 
     Parameters
     ----------
-    mda_positions_plan : list or tuple of dict
-        JSON-compatible stage positions from the native MDA widget.
+    positions : sequence of AbsolutePosition or dict
+        Native or serialized MDA positions.
 
     Returns
     -------
@@ -337,48 +340,31 @@ def parse_mda_position_plan(
     ValueError
         If a position is incomplete or an exported ROI has invalid geometry.
     """
-    items: list[LiteralStagePosition | StageExplorerRegion] = []
-    for index, stage_pos in enumerate(mda_positions_plan):
-        nested_sequence = stage_pos.get("sequence")
-        nested_grid = (
-            nested_sequence.get("grid_plan")
-            if isinstance(nested_sequence, dict)
-            else None
-        )
-        name = stage_pos.get("name")
-        z_value = stage_pos.get("z")
+    items: list[SpatialItem] = []
+    for index, stage_pos in enumerate(positions):
+        position = AbsolutePosition.model_validate(stage_pos)
+        nested_sequence = position.sequence
+        nested_grid = nested_sequence.grid_plan if nested_sequence is not None else None
 
         if nested_grid is not None:
-            polygon = None
-            if "vertices" in nested_grid:
-                polygon = GridFromPolygon.model_validate(nested_grid)
+            polygon = nested_grid if isinstance(nested_grid, GridFromPolygon) else None
+            if polygon is not None:
                 geometry = polygon.poly
                 if geometry.is_empty or not np.isfinite(geometry.bounds).all():
                     raise ValueError(
                         f"Stage Explorer ROI at MDA position {index} has empty or nonfinite polygon geometry."
                     )
                 left, top, right, bottom = geometry.bounds
+            elif isinstance(nested_grid, GridFromEdges):
+                left, right = nested_grid.left, nested_grid.right
+                top, bottom = nested_grid.top, nested_grid.bottom
             else:
-                missing_bounds = {
-                    key
-                    for key in ("left", "right", "top", "bottom")
-                    if key not in nested_grid
-                }
-                if missing_bounds:
-                    raise ValueError(
-                        "Stage Explorer ROI is missing grid bounds: "
-                        f"{sorted(missing_bounds)}"
-                    )
-                left = float(nested_grid["left"])
-                right = float(nested_grid["right"])
-                top = float(nested_grid["top"])
-                bottom = float(nested_grid["bottom"])
-            if z_value is None:
+                raise ValueError("Stage Explorer ROI requires absolute grid bounds")
+            if position.z is None:
                 raise ValueError(
                     f"Stage Explorer ROI at MDA position {index} has no Z coordinate."
                 )
-            nested_metadata = nested_sequence.get("metadata") or {}
-            plane_payload = nested_metadata.get(COVERSLIP_METADATA_KEY)
+            plane_payload = nested_sequence.metadata.get(COVERSLIP_METADATA_KEY)
             try:
                 coverslip_plane = (
                     CoverslipPlane.from_metadata(plane_payload)
@@ -396,17 +382,16 @@ def parse_mda_position_plan(
                     x_max=max(left, right),
                     y_min=min(top, bottom),
                     y_max=max(top, bottom),
-                    z=float(z_value),
-                    name=str(name) if name is not None else None,
+                    z=position.z,
+                    name=position.name,
                     coverslip_plane=coverslip_plane,
                     polygon=polygon,
                 )
             )
             continue
 
-        coordinates = {axis: stage_pos.get(axis) for axis in ("x", "y", "z")}
         missing_coordinates = [
-            axis for axis, value in coordinates.items() if value is None
+            axis for axis in ("x", "y", "z") if getattr(position, axis) is None
         ]
         if missing_coordinates:
             raise ValueError(
@@ -415,17 +400,17 @@ def parse_mda_position_plan(
             )
         items.append(
             LiteralStagePosition(
-                x=float(coordinates["x"]),
-                y=float(coordinates["y"]),
-                z=float(coordinates["z"]),
-                name=str(name) if name is not None else None,
+                x=float(position.x),
+                y=float(position.y),
+                z=float(position.z),
+                name=position.name,
             )
         )
     return items
 
 
 def stage_positions_from_position_plan(
-    mda_positions_plan: list[dict] | tuple[dict, ...],
+    spatial_items: Sequence[SpatialItem],
     *,
     mda_z_plan: dict | None,
     opm_mode: str,
@@ -452,9 +437,8 @@ def stage_positions_from_position_plan(
     ValueError
         If Stage Explorer regions are combined with a top-level Z plan.
     """
-    items = parse_mda_position_plan(mda_positions_plan)
     if mda_z_plan is not None and any(
-        isinstance(item, StageExplorerRegion) for item in items
+        isinstance(item, StageExplorerRegion) for item in spatial_items
     ):
         raise ValueError(
             "A top-level MDA Z plan cannot be combined with Stage Explorer ROI "
@@ -462,7 +446,7 @@ def stage_positions_from_position_plan(
         )
 
     stage_positions: list[dict[str, float]] = []
-    for item in items:
+    for item in spatial_items:
         if isinstance(item, LiteralStagePosition):
             stage_positions.append({"x": item.x, "y": item.y, "z": item.z})
             continue
@@ -550,7 +534,7 @@ def _coordinate_range(
 def resolve_ao_spatial_geometry(
     *,
     stage_positions: list[dict[str, float]],
-    mda_positions_plan: list[dict] | tuple[dict, ...] | None,
+    spatial_items: Sequence[SpatialItem],
     mda_grid_plan: dict | None,
     opm_mode: str,
     scan_displacement_um: float,
@@ -583,8 +567,7 @@ def resolve_ao_spatial_geometry(
         "x": [float(np.min(footprints[:, 0])), float(np.max(footprints[:, 1]))],
         "y": [float(np.min(footprints[:, 2])), float(np.max(footprints[:, 3]))],
     }
-    items = parse_mda_position_plan(mda_positions_plan) if mda_positions_plan else []
-    regions = [item for item in items if isinstance(item, StageExplorerRegion)]
+    regions = [item for item in spatial_items if isinstance(item, StageExplorerRegion)]
     requested = None
     if regions:
         requested = {
@@ -650,10 +633,8 @@ def configure_ao_grid_geometry(event: MDAEvent, geometry: dict, config: dict) ->
 
 def resolved_spatial_plan_summary(
     *,
-    mda_positions_plan: list[dict] | tuple[dict, ...] | None,
+    spatial_items: Sequence[SpatialItem],
     stage_positions: list[dict[str, float]],
-    coverslip_slope_x: float,
-    coverslip_slope_y: float,
     ao_mode: str,
     config: dict,
     ao_geometry: dict | None = None,
@@ -669,9 +650,9 @@ def resolved_spatial_plan_summary(
     dict
         JSON-compatible source-plane and resolved-position summary.
     """
-    spatial_items = (
-        parse_mda_position_plan(mda_positions_plan) if mda_positions_plan else []
-    )
+    positions_config = config["acq_config"]["Positions"]
+    coverslip_slope_x = float(positions_config["coverslip_slope_x"])
+    coverslip_slope_y = float(positions_config["coverslip_slope_y"])
     regions = [item for item in spatial_items if isinstance(item, StageExplorerRegion)]
     fallback_is_sloped = bool(coverslip_slope_x or coverslip_slope_y)
     region_summaries: list[dict] = []
@@ -816,18 +797,7 @@ def resolved_spatial_plan_summary(
 
 
 def get_sequence_plans(sequence: MDASequence) -> dict:
-    """Extract active MDA sequence plans.
-
-    Parameters
-    ----------
-    sequence : MDASequence
-        Sequence from the MDA widget.
-
-    Returns
-    -------
-    dict
-        Grid, time, position, and Z plans.
-    """
+    """Extract the active plans and parse spatial positions once."""
     if sequence.grid_plan is not None and any(
         position.sequence is not None and position.sequence.grid_plan is not None
         for position in sequence.stage_positions
@@ -836,16 +806,20 @@ def get_sequence_plans(sequence: MDASequence) -> dict:
             "A top-level MDA grid cannot be combined with Stage Explorer ROI "
             "regions. Re-export the ROIs or disable the Grid tab."
         )
-    sequence_dict = sequence.model_dump(mode="json")
     return {
-        "grid": sequence_dict["grid_plan"],
-        "time": sequence_dict["time_plan"],
+        **{
+            name: plan.model_dump(mode="json") if plan is not None else None
+            for name, plan in (
+                ("grid", sequence.grid_plan),
+                ("time", sequence.time_plan),
+                ("z", sequence.z_plan),
+            )
+        },
         # An absolute grid owns XY. MDAWidget may supply a synthetic position
         # with only Z populated when its Positions tab is unchecked.
         "positions": []
         if sequence.grid_plan is not None
-        else sequence_dict["stage_positions"],
-        "z": sequence_dict["z_plan"],
+        else parse_mda_position_plan(sequence.stage_positions),
     }
 
 
@@ -896,6 +870,41 @@ def _resolve_image_positions(
         pixel_size_um=pixel_size_um,
         mda_z_plan=plans["z"],
     )
+
+
+def _resolve_image_spatial_plan(
+    mmc: CMMCorePlus,
+    config: dict,
+    plans: dict,
+    camera_crop_x: int,
+    camera_crop_y: int,
+    pixel_size_um: float,
+    ao_mode: str,
+) -> tuple[list[dict], NDArray, dict, dict]:
+    """Resolve projection/mirror tiles and their shared AO geometry."""
+    stage_positions, depths = _resolve_image_positions(
+        mmc, config, plans, camera_crop_x, camera_crop_y, pixel_size_um
+    )
+    acq = config["acq_config"]
+    geometry = resolve_ao_spatial_geometry(
+        stage_positions=stage_positions,
+        spatial_items=plans["positions"],
+        mda_grid_plan=plans["grid"],
+        opm_mode=acq["opm_mode"],
+        scan_displacement_um=float(acq["DAQ"]["scan_range_um"]),
+        camera_scan_extent_um=oblique_camera_extents_um(
+            camera_crop_y, pixel_size_um, float(config["OPM"]["angle_deg"])
+        )[0],
+        tile_width_um=camera_crop_x * pixel_size_um,
+    )
+    summary = resolved_spatial_plan_summary(
+        spatial_items=plans["positions"],
+        stage_positions=stage_positions,
+        ao_mode=ao_mode,
+        config=config,
+        ao_geometry=geometry,
+    )
+    return stage_positions, depths, geometry, summary
 
 
 def _timepoint_plan(
@@ -1323,10 +1332,24 @@ class AOEventScheduler:
             )
         events.append(event)
 
-    def append_position_optimization(
-        self, events: list[MDAEvent], time_idx: int, pos_idx: int
+    def append_position_setup(
+        self,
+        events: list[MDAEvent],
+        time_idx: int,
+        pos_idx: int,
+        autofocus_event: MDAEvent | None,
     ) -> None:
-        """Optimize each XYZ position on the first timepoint, then reuse it."""
+        """Schedule tile corrections and focus in the scan mode's command order."""
+        if not self._projection and (
+            "start" in self.ao_mode
+            or self.ao_mode in ("at timepoints", "grid at timepoints")
+        ):
+            self.append_position_update(events, pos_idx)
+        if autofocus_event is not None:
+            events.append(autofocus_event)
+        if self._projection and "grid" in self.ao_mode:
+            self.append_position_update(events, pos_idx)
+
         if self.ao_mode != "at xyz position":
             return
         if time_idx == 0:
@@ -1434,7 +1457,7 @@ def annotate_ao_positions(
         payload["logical_position_idx"] = lateral_idx
 
 
-def create_opm_image_event(
+def create_opm_image_events(
     *,
     index: dict[str, int],
     config: dict,
@@ -1445,14 +1468,11 @@ def create_opm_image_event(
     mirror_voltage: float | None = None,
     mirror_step: float | None = None,
     is_excess_image: bool = False,
-) -> MDAEvent:
-    """Describe an indexed frame using the DAQ event that configures it."""
+) -> Iterator[MDAEvent]:
+    """Describe every channel at one plane using its DAQ configuration."""
     daq = daq_event.action.data["DAQ"]
     camera = daq_event.action.data["Camera"]
     daq_mode = daq["mode"]
-    source_channel = channel_plan["active_indices"][index["c"]]
-    current_channel = channel_plan["active_names"][index["c"]]
-    exposure_ms = float(camera["exposure_channels"][source_channel])
     offset, e_to_ADU = camera_conversion
     camera_x, camera_y, camera_crop_x, camera_crop_y = camera["camera_crop"]
     opm = config["OPM"]
@@ -1515,10 +1535,8 @@ def create_opm_image_event(
             "interleaved": daq["interleaved"],
             "laser_mode": daq["laser_mode"],
             "blanking": daq["blanking"],
-            "current_channel": current_channel,
         },
         "Camera": {
-            "exposure_ms": exposure_ms,
             "camera_center_x": camera_x,
             "camera_center_y": camera_y,
             "camera_crop_x": int(camera_crop_x),
@@ -1533,7 +1551,17 @@ def create_opm_image_event(
         stage["excess_image"] = is_excess_image
     else:
         metadata["AO_mirror"] = {"modal_coeffs": None, "voltages": None}
-    return MDAEvent(index=index, exposure=exposure_ms, metadata=metadata)
+    for chan_idx, (source_channel, current_channel) in enumerate(
+        zip(channel_plan["active_indices"], channel_plan["active_names"], strict=True)
+    ):
+        exposure_ms = float(camera["exposure_channels"][source_channel])
+        frame_metadata = deepcopy(metadata)
+        frame_metadata["DAQ"]["current_channel"] = current_channel
+        frame_metadata["Camera"]["exposure_ms"] = exposure_ms
+        frame_index = {"t": index["t"], "p": index["p"], "c": chan_idx}
+        if "z" in index:
+            frame_index["z"] = index["z"]
+        yield MDAEvent(index=frame_index, exposure=exposure_ms, metadata=frame_metadata)
 
 
 def _configured_autofocus_event(config: dict) -> MDAEvent:
@@ -1593,47 +1621,13 @@ def setup_timelapse(
     sequence: MDASequence,
     output: Path,
 ) -> tuple[list[MDAEvent], OpmDataHandler]:
-    """Timelapse acquisition with optional multiple scan mirror positions.
-
-    This imaging mode holds the mirror static and acquires the N timepoints,
-    then moves to a new scan or stage position. Intended for acquiring
-    fast static 2D images in sequence.
-
-    For a static 2D timelapse, set image mirror range to 0.
-    Produces an event structure where for each scan mirror position,
-    N timepoints are acquired for each active channel.
-
-    t / c / z / p
-
-
-    Parameters
-    ----------
-    mmc : CMMCorePlus
-        MMC core in use
-    config : dict
-        OPM config loaded from disk
-    sequence : MDASequence
-        MDA sequence to run
-    output : Path
-        Output path from MDA widget
-
-    Returns
-    -------
-    tuple[list[MDAEvent], OpmDataHandler]
-        Camera acquisition events and TensorStore-backed output handler.
-
-    Raises
-    ------
-    ValueError
-        If the required MDA time or spatial plan is missing or invalid.
-    """
+    """Plan plane-major (p/z/t/c) timelapses; zero interval allows only initial setup."""
     debug("SETUP TIMELAPSE", "Setting up a timelapse acquisition.")
 
     OPMdaq_setup = OPMNIDAQ.instance()
 
     acq_config = config["acq_config"]
     daq_config = acq_config["DAQ"]
-    positions_config = acq_config["Positions"]
     ao_mode = acq_config["AO"]["ao_mode"]
     o2o3_mode = acq_config["o2o3_mode"]
     if acq_config["fluidics"] != "none":
@@ -1686,7 +1680,7 @@ def setup_timelapse(
 
     sequence_plans = get_sequence_plans(sequence)
     mda_grid_plan = sequence_plans["grid"]
-    mda_positions_plan = sequence_plans["positions"]
+    spatial_items = sequence_plans["positions"]
     mda_time_plan = sequence_plans["time"]
 
     if mda_time_plan is None:
@@ -1738,9 +1732,7 @@ def setup_timelapse(
     # Resolve the native useq spatial plan with the same physical-coordinate
     # translation used by mirror acquisitions.  A timelapse holds the image
     # mirror at each scan plane, so its stage tiling footprint is mirror-like.
-    coverslip_slope_x = float(positions_config["coverslip_slope_x"])
-    coverslip_slope_y = float(positions_config["coverslip_slope_y"])
-    has_explicit_spatial_plan = mda_grid_plan is not None or bool(mda_positions_plan)
+    has_explicit_spatial_plan = mda_grid_plan is not None or bool(spatial_items)
     current_stage_position: dict[str, float] | None = None
     if not has_explicit_spatial_plan:
         current_x, current_y = mmc.getXYPosition()
@@ -1764,10 +1756,8 @@ def setup_timelapse(
     if ao_mode != "none":
         AOmirror_setup.n_positions = n_stage_positions
     spatial_plan = resolved_spatial_plan_summary(
-        mda_positions_plan=mda_positions_plan,
+        spatial_items=spatial_items,
         stage_positions=stage_positions,
-        coverslip_slope_x=coverslip_slope_x,
-        coverslip_slope_y=coverslip_slope_y,
         ao_mode=ao_mode,
         config=config,
     )
@@ -1858,15 +1848,9 @@ def setup_timelapse(
                     # at the first exposure as before.
                     timepoint_start_index = len(opm_events)
 
-                # Create the timelapse image events
-                for chan_idx in range(n_active_channels):
-                    image_event = create_opm_image_event(
-                        index={
-                            "t": time_idx,
-                            "p": pos_idx,
-                            "c": chan_idx,
-                            "z": scan_idx,
-                        },
+                opm_events.extend(
+                    create_opm_image_events(
+                        index={"t": time_idx, "p": pos_idx, "z": scan_idx},
                         config=config,
                         stage_position=stage_positions[pos_idx],
                         daq_event=daq_event,
@@ -1875,7 +1859,7 @@ def setup_timelapse(
                         mirror_voltage=mirror_voltages[scan_idx],
                         mirror_step=scan_step_um,
                     )
-                    opm_events.append(image_event)
+                )
                 apply_timepoint_timing(
                     opm_events,
                     timepoint_start_index,
@@ -1910,40 +1894,11 @@ def setup_projection(
     sequence: MDASequence,
     output: Path,
 ) -> tuple[list[MDAEvent], OpmDataHandler]:
-    """OPM projection scan acquisition.
-
-    Creates an event structure:
-    t / p / c
-
-    Parameters
-    ----------
-    mmc : CMMCorePlus
-        MMC core in use
-    config : dict
-        OPM config loaded from disk
-    sequence : MDASequence
-        MDA sequence to run
-    output : Path
-        Output path from MDA widget
-
-    Returns
-    -------
-    tuple[list[MDAEvent], OpmDataHandler]
-        Camera acquisition events and TensorStore-backed output handler.
-
-    Raises
-    ------
-    Exception
-        If neither grid nor position plans are configured.
-    ValueError
-        If exported Stage Explorer regions conflict with another spatial plan.
-    """
+    """Plan t/p/c projection acquisitions from resolved spatial tiles."""
     AOmirror_setup = AOMirror.instance()
 
     acq_config = config["acq_config"]
     daq_config = acq_config["DAQ"]
-    positions_config = acq_config["Positions"]
-    opm_mode = acq_config["opm_mode"]
     ao_mode = acq_config["AO"]["ao_mode"]
     o2o3_mode = acq_config["o2o3_mode"]
     fluidics_mode = acq_config["fluidics"]
@@ -1952,8 +1907,6 @@ def setup_projection(
     pixel_size_um = np.round(float(mmc.getPixelSizeUm()), 3)  # unit: um
 
     # Get the scan range, coverslip slope and overlaps
-    coverslip_slope_x = positions_config["coverslip_slope_x"]
-    coverslip_slope_y = positions_config["coverslip_slope_y"]
     scan_range_um = float(daq_config["scan_range_um"])
 
     camera_crop_y = int(scan_range_um / pixel_size_um)
@@ -1965,37 +1918,20 @@ def setup_projection(
     camera_conversion = get_camera_conversion(mmc, config)
 
     sequence_plans = get_sequence_plans(sequence)
-    mda_grid_plan = sequence_plans["grid"]
     mda_time_plan = sequence_plans["time"]
-    mda_positions_plan = sequence_plans["positions"]
 
-    if (mda_grid_plan is None) and (mda_positions_plan is None):
-        raise ValueError("Must select MDA grid or Positions plan")
-
-    stage_positions, sample_depths_um = _resolve_image_positions(
-        mmc, config, sequence_plans, camera_crop_x, camera_crop_y, pixel_size_um
+    stage_positions, sample_depths_um, ao_geometry, spatial_plan = (
+        _resolve_image_spatial_plan(
+            mmc,
+            config,
+            sequence_plans,
+            camera_crop_x,
+            camera_crop_y,
+            pixel_size_um,
+            ao_mode,
+        )
     )
     n_stage_positions = len(stage_positions)
-    ao_geometry = resolve_ao_spatial_geometry(
-        stage_positions=stage_positions,
-        mda_positions_plan=mda_positions_plan,
-        mda_grid_plan=mda_grid_plan,
-        opm_mode=opm_mode,
-        scan_displacement_um=scan_range_um,
-        camera_scan_extent_um=oblique_camera_extents_um(
-            camera_crop_y, pixel_size_um, float(config["OPM"]["angle_deg"])
-        )[0],
-        tile_width_um=camera_crop_x * pixel_size_um,
-    )
-    spatial_plan = resolved_spatial_plan_summary(
-        mda_positions_plan=mda_positions_plan,
-        stage_positions=stage_positions,
-        coverslip_slope_x=coverslip_slope_x,
-        coverslip_slope_y=coverslip_slope_y,
-        ao_mode=ao_mode,
-        config=config,
-        ao_geometry=ao_geometry,
-    )
 
     # Define the time indexing, check for fluidics
     n_time_steps, time_interval = _timepoint_plan(mda_time_plan, fluidics_mode)
@@ -2080,30 +2016,26 @@ def setup_projection(
             # Move stage to position
             opm_events.append(create_stage_event(stage_positions[pos_idx]))
 
-            # Auto-focus event at xyz positions
-            if o2o3_mode == "per xyz position":
-                opm_events.append(o2o3_event)
-
-            # AO mirror events
-
-            if "grid" in ao_mode:
-                ao_scheduler.append_position_update(opm_events, pos_idx)
-            ao_scheduler.append_position_optimization(opm_events, time_idx, pos_idx)
+            ao_scheduler.append_position_setup(
+                opm_events,
+                time_idx,
+                pos_idx,
+                o2o3_event if o2o3_mode == "per xyz position" else None,
+            )
 
             # Handle acquiring images
 
             opm_events.append(daq_event.model_copy(deep=True))
-            for chan_idx in range(n_active_channels):
-                # Create image event for current t / p / c
-                image_event = create_opm_image_event(
-                    index={"t": time_idx, "p": pos_idx, "c": chan_idx},
+            opm_events.extend(
+                create_opm_image_events(
+                    index={"t": time_idx, "p": pos_idx},
                     config=config,
                     stage_position=stage_positions[pos_idx],
                     daq_event=daq_event,
                     channel_plan=channel_plan,
                     camera_conversion=camera_conversion,
                 )
-                opm_events.append(image_event)
+            )
 
         apply_timepoint_timing(
             opm_events,
@@ -2135,49 +2067,16 @@ def setup_mirrorscan(
     sequence: MDASequence,
     output: Path,
 ) -> tuple[list[MDAEvent], OpmDataHandler]:
-    """Create an OPM mirror-scan acquisition.
-
-    For a static mirror acquisition set image range to 0.
-    When mirror scan range == 0, produces an image sequence similar to Timelapse
-
-    t / p / c / z
-
-    Parameters
-    ----------
-    mmc : CMMCorePlus
-        MMC core in use
-    config : dict
-        OPM config loaded from disk
-    sequence : MDASequence
-        MDA sequence to run
-    output : Path
-        Output path from MDA widget
-
-    Returns
-    -------
-    tuple[list[MDAEvent], OpmDataHandler]
-        Camera acquisition events and TensorStore-backed output handler.
-
-    Raises
-    ------
-    Exception
-        If neither grid nor position plans are configured.
-    ValueError
-        If exported Stage Explorer regions conflict with another spatial plan.
-    """
+    """Plan t/p/z/c mirror scans, using 2D DAQ mode for zero sweep."""
     OPMdaq_setup = OPMNIDAQ.instance()
 
     acq_config = config["acq_config"]
     daq_config = acq_config["DAQ"]
-    positions_config = acq_config["Positions"]
-    opm_mode = acq_config["opm_mode"]
     ao_mode = acq_config["AO"]["ao_mode"]
     o2o3_mode = acq_config["o2o3_mode"]
     fluidics_mode = acq_config["fluidics"]
 
     # Get the scan range, coverslip slope and overlaps
-    coverslip_slope_x = positions_config["coverslip_slope_x"]
-    coverslip_slope_y = positions_config["coverslip_slope_y"]
     scan_range_um = float(daq_config["scan_range_um"])
     scan_step_um = float(daq_config["scan_axis_step_um"])
 
@@ -2205,12 +2104,7 @@ def setup_mirrorscan(
     camera_conversion = get_camera_conversion(mmc, config)
 
     sequence_plans = get_sequence_plans(sequence)
-    mda_grid_plan = sequence_plans["grid"]
     mda_time_plan = sequence_plans["time"]
-    mda_positions_plan = sequence_plans["positions"]
-
-    if (mda_grid_plan is None) and (mda_positions_plan is None):
-        raise ValueError("Must select MDA grid or positions plan for mirror scanning")
 
     # Create DAQ event
     # Keep every scan plane paired with all its camera channels.
@@ -2239,37 +2133,18 @@ def setup_mirrorscan(
         ao_mode, o2o3_mode = _continuous_optimization_modes(ao_mode, o2o3_mode)
     else:
         need_to_setup_daq = True
-    stage_positions, sample_depths_um = _resolve_image_positions(
-        mmc,
-        config,
-        sequence_plans,
-        camera_crop_x,
-        camera_crop_y,
-        float(mmc.getPixelSizeUm()),
-    )
-    n_stage_positions = len(stage_positions)
-    ao_geometry = resolve_ao_spatial_geometry(
-        stage_positions=stage_positions,
-        mda_positions_plan=mda_positions_plan,
-        mda_grid_plan=mda_grid_plan,
-        opm_mode=opm_mode,
-        scan_displacement_um=scan_range_um,
-        camera_scan_extent_um=oblique_camera_extents_um(
+    stage_positions, sample_depths_um, ao_geometry, spatial_plan = (
+        _resolve_image_spatial_plan(
+            mmc,
+            config,
+            sequence_plans,
+            camera_crop_x,
             camera_crop_y,
             float(mmc.getPixelSizeUm()),
-            float(config["OPM"]["angle_deg"]),
-        )[0],
-        tile_width_um=camera_crop_x * float(mmc.getPixelSizeUm()),
+            ao_mode,
+        )
     )
-    spatial_plan = resolved_spatial_plan_summary(
-        mda_positions_plan=mda_positions_plan,
-        stage_positions=stage_positions,
-        coverslip_slope_x=coverslip_slope_x,
-        coverslip_slope_y=coverslip_slope_y,
-        ao_mode=ao_mode,
-        config=config,
-        ao_geometry=ao_geometry,
-    )
+    n_stage_positions = len(stage_positions)
 
     ao_scheduler.ao_mode = ao_mode
     ao_scheduler.set_positions(stage_positions, ao_geometry, config)
@@ -2316,18 +2191,12 @@ def setup_mirrorscan(
                 stage_event = create_stage_event(stage_positions[pos_idx])
                 opm_events.append(stage_event)
 
-            # Create mirror state update events for 'start' and 'time-point' ao modes
-            if ("start" in ao_mode) or ao_mode in (
-                "at timepoints",
-                "grid at timepoints",
-            ):
-                ao_scheduler.append_position_update(opm_events, pos_idx)
-
-            # Create 'xyz' optimization events
-            if o2o3_mode == "per xyz position":
-                opm_events.append(o2o3_event)
-
-            ao_scheduler.append_position_optimization(opm_events, time_idx, pos_idx)
+            ao_scheduler.append_position_setup(
+                opm_events,
+                time_idx,
+                pos_idx,
+                o2o3_event if o2o3_mode == "per xyz position" else None,
+            )
 
             # Handle acquiring images
 
@@ -2335,14 +2204,9 @@ def setup_mirrorscan(
                 opm_events.append(daq_event.model_copy(deep=True))
 
             for scan_idx in range(n_scan_steps):
-                for chan_idx in range(n_active_channels):
-                    image_event = create_opm_image_event(
-                        index={
-                            "t": time_idx,
-                            "p": pos_idx,
-                            "c": chan_idx,
-                            "z": scan_idx,
-                        },
+                opm_events.extend(
+                    create_opm_image_events(
+                        index={"t": time_idx, "p": pos_idx, "z": scan_idx},
                         config=config,
                         stage_position=stage_positions[pos_idx],
                         daq_event=daq_event,
@@ -2350,7 +2214,7 @@ def setup_mirrorscan(
                         camera_conversion=camera_conversion,
                         mirror_step=scan_step_um,
                     )
-                    opm_events.append(image_event)
+                )
 
         apply_timepoint_timing(
             opm_events,
@@ -2393,34 +2257,7 @@ def setup_stagescan(
     sequence: MDASequence,
     output: Path,
 ) -> tuple[list[MDAEvent], OpmDataHandler]:
-    """Set up an OPM stage-scan acquisition.
-
-    t / p / z / c
-
-    Parameters
-    ----------
-    mmc : CMMCorePlus
-        MMC core in use
-    config : dict
-        OPM config loaded from disk
-    sequence : MDASequence
-        MDA sequence to run
-    output : Path
-        Output path from MDA widget
-
-    Returns
-    -------
-    tuple[list[MDAEvent], OpmDataHandler]
-        Camera acquisition events and TensorStore-backed output handler.
-
-    Raises
-    ------
-    Exception
-        If neither grid nor position plans are configured.
-    ValueError
-        If spatial plans conflict, exported positions cannot define a scan, or the
-        transposed grid does not define a nonzero physical X scan span.
-    """
+    """Plan t/p/z/c ASI scans from physical-X trajectories and Y/Z tiles."""
     acq_config = config["acq_config"]
     daq_config = acq_config["DAQ"]
     positions_config = acq_config["Positions"]
@@ -2467,12 +2304,9 @@ def setup_stagescan(
 
     sequence_plans = get_sequence_plans(sequence)
     mda_grid_plan = sequence_plans["grid"]
-    mda_positions_plan = sequence_plans["positions"]
+    spatial_items = sequence_plans["positions"]
     mda_time_plan = sequence_plans["time"]
     mda_z_plan = sequence_plans["z"]
-
-    if (mda_grid_plan is None) and (mda_positions_plan is None):
-        raise ValueError("Must select MDA grid or positions plan for stage scanning")
 
     # Create DAQ event
     daq_event = _imaging_daq_event(
@@ -2496,7 +2330,6 @@ def setup_stagescan(
     region: StageExplorerRegion | None = None
 
     if mda_grid_plan is None:
-        spatial_items = parse_mda_position_plan(mda_positions_plan)
         regions = [
             item for item in spatial_items if isinstance(item, StageExplorerRegion)
         ]
@@ -2805,7 +2638,7 @@ def setup_stagescan(
     n_stage_positions = len(stage_positions)
     ao_geometry = resolve_ao_spatial_geometry(
         stage_positions=stage_positions,
-        mda_positions_plan=mda_positions_plan,
+        spatial_items=spatial_items,
         mda_grid_plan=mda_grid_plan,
         opm_mode="stage",
         scan_displacement_um=float(scan_axis_end_pos_mm[0] - scan_axis_start_pos_mm[0])
@@ -2842,10 +2675,8 @@ def setup_stagescan(
             "planned retained frame centers with camera support; not measured readbacks"
         )
     spatial_plan = resolved_spatial_plan_summary(
-        mda_positions_plan=mda_positions_plan,
+        spatial_items=spatial_items,
         stage_positions=stage_positions,
-        coverslip_slope_x=float(positions_config["coverslip_slope_x"]),
-        coverslip_slope_y=float(positions_config["coverslip_slope_y"]),
         ao_mode=ao_mode,
         config=config,
         ao_geometry=ao_geometry,
@@ -2868,6 +2699,10 @@ def setup_stagescan(
         f"o2o3 focus frequency: {o2o3_mode}",
     )
 
+    # The retained tiles repeat in scan-major order at each Z level.
+    tile_scan_indices = np.nonzero(spatial_tile_mask)[0]
+    z_level_count = n_z_positions * len(sample_depths_um)
+
     for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
         timepoint_start_index = len(opm_events)
         _append_scan_timepoint_events(
@@ -2882,97 +2717,68 @@ def setup_stagescan(
             o2o3_mode=o2o3_mode,
         )
 
-        # iterate over stage positions
-        pos_idx = 0
-        for z_idx in trange(
-            n_z_positions * len(sample_depths_um),
-            desc="Z-axis-tiles:",
-            leave=False,
-        ):
-            for scan_idx in trange(
-                n_scan_positions, desc="Scan-axis-tiles:", leave=False
-            ):
-                for tile_idx in trange(
-                    n_tile_positions, desc="Tile-axis-tiles:", leave=False
-                ):
-                    if not spatial_tile_mask[scan_idx, tile_idx]:
-                        continue
-                    ao_scheduler.append_grid_for_position(opm_events, time_idx, pos_idx)
+        for pos_idx, position in enumerate(stage_positions):
+            z_idx, tile_idx = divmod(pos_idx, len(tile_scan_indices))
+            scan_idx = tile_scan_indices[tile_idx]
+            ao_scheduler.append_grid_for_position(opm_events, time_idx, pos_idx)
 
-                    # Move stage to position
-                    current_stage_event = create_stage_event(stage_positions[pos_idx])
-                    opm_events.append(current_stage_event)
+            # Move stage to position
+            current_stage_event = create_stage_event(position)
+            opm_events.append(current_stage_event)
 
-                    # Create mirror state update events for 'start' and 'time-point' AO
-                    # NOTE: Update mirror every time-point and stage-position
-                    # NOTE: for single position optimization, only refer to pos_idx==0,
-                    #       Currently not filling the entire position array!
-                    if ("start" in ao_mode) or (
-                        ao_mode in ("at timepoints", "grid at timepoints")
-                    ):
-                        ao_scheduler.append_position_update(opm_events, pos_idx)
+            ao_scheduler.append_position_setup(
+                opm_events,
+                time_idx,
+                pos_idx,
+                o2o3_event if o2o3_mode == "per xyz position" else None,
+            )
 
-                    # Create 'xyz' optimization events
-                    if o2o3_mode == "per xyz position":
-                        opm_events.append(o2o3_event)
+            # Handle acquiring images
+            opm_events.append(daq_event)
 
-                    ao_scheduler.append_position_optimization(
-                        opm_events, time_idx, pos_idx
+            # Set ASI controller for stage scanning and Camera for external Trig
+            raw_scan_start_mm = float(position["x"]) / 1000.0
+            raw_scan_length_mm = float(
+                scan_axis_end_pos_mm[scan_idx] - scan_axis_start_pos_mm[scan_idx]
+            )
+            current_asi_setup_event = create_asi_scan_setup_event(
+                start_mm=raw_scan_start_mm,
+                end_mm=raw_scan_start_mm + raw_scan_length_mm,
+                speed_mm_s=float(scan_axis_speed),
+                progress={
+                    "time_index": int(time_idx),
+                    "time_count": int(n_time_steps),
+                    "position_index": int(pos_idx),
+                    "position_count": int(n_stage_positions),
+                    "z_level_index": int(z_idx),
+                    "z_level_count": int(z_level_count),
+                    "x_um": float(position["x"]),
+                    "y_um": float(position["y"]),
+                    "z_um": float(position["z"]),
+                },
+            )
+            opm_events.append(current_asi_setup_event)
+
+            # The DAQ fixes physical camera-frame arrival order: every
+            # scan plane contains all enabled OPM channels.  Native MDA
+            # c/z ordering must not alter this hardware sequence.
+            for scan_axis_idx in range(n_scan_axis_indices):
+                is_excess_image = not (
+                    excess_start_images
+                    <= scan_axis_idx
+                    < scan_axis_positions + excess_start_images
+                )
+                opm_events.extend(
+                    create_opm_image_events(
+                        index={"t": time_idx, "p": pos_idx, "z": scan_axis_idx},
+                        config=config,
+                        stage_position=position,
+                        daq_event=daq_event,
+                        channel_plan=channel_plan,
+                        camera_conversion=camera_conversion,
+                        is_excess_image=is_excess_image,
                     )
-
-                    # Handle acquiring images
-                    opm_events.append(daq_event)
-
-                    # Set ASI controller for stage scanning and Camera for external Trig
-                    raw_scan_start_mm = float(stage_positions[pos_idx]["x"]) / 1000.0
-                    raw_scan_length_mm = float(
-                        scan_axis_end_pos_mm[scan_idx]
-                        - scan_axis_start_pos_mm[scan_idx]
-                    )
-                    current_asi_setup_event = create_asi_scan_setup_event(
-                        start_mm=raw_scan_start_mm,
-                        end_mm=raw_scan_start_mm + raw_scan_length_mm,
-                        speed_mm_s=float(scan_axis_speed),
-                        progress={
-                            "time_index": int(time_idx),
-                            "time_count": int(n_time_steps),
-                            "position_index": int(pos_idx),
-                            "position_count": int(n_stage_positions),
-                            "z_level_index": int(z_idx),
-                            "z_level_count": int(n_z_positions * len(sample_depths_um)),
-                            "x_um": float(stage_positions[pos_idx]["x"]),
-                            "y_um": float(stage_positions[pos_idx]["y"]),
-                            "z_um": float(stage_positions[pos_idx]["z"]),
-                        },
-                    )
-                    opm_events.append(current_asi_setup_event)
-
-                    # The DAQ fixes physical camera-frame arrival order: every
-                    # scan plane contains all enabled OPM channels.  Native MDA
-                    # c/z ordering must not alter this hardware sequence.
-                    for scan_axis_idx in range(n_scan_axis_indices):
-                        for chan_idx in range(n_active_channels):
-                            is_excess_image = not (
-                                excess_start_images
-                                <= scan_axis_idx
-                                < scan_axis_positions + excess_start_images
-                            )
-                            image_event = create_opm_image_event(
-                                index={
-                                    "t": time_idx,
-                                    "p": pos_idx,
-                                    "c": chan_idx,
-                                    "z": scan_axis_idx,
-                                },
-                                config=config,
-                                stage_position=stage_positions[pos_idx],
-                                daq_event=daq_event,
-                                channel_plan=channel_plan,
-                                camera_conversion=camera_conversion,
-                                is_excess_image=is_excess_image,
-                            )
-                            opm_events.append(image_event)
-                    pos_idx = pos_idx + 1
+                )
 
         apply_timepoint_timing(
             opm_events,
