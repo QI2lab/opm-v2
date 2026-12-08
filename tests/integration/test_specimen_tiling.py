@@ -1,0 +1,303 @@
+"""Acquire real tiled OME-Zarr volumes of an independently defined specimen."""
+
+import json
+
+import numpy as np
+import pytest
+from pymmcore_gui._qt.QtCore import Qt
+from scipy import ndimage as ndi
+from tests._specimen import FluorescentBeads, assert_landmarks
+from useq import AbsolutePosition, GridFromEdges, MDASequence
+
+
+def _specimen():
+    # Asymmetric, spectrally distinct landmarks. The second bead crosses X,
+    # Y and depth tile boundaries. None is generated from acquisition events.
+    xyz = np.array(
+        [
+            [3.0, -2.0, 0.5],
+            [7.0, 4.0, -2.0],
+            [11.0, 1.0, -5.5],
+            [9.0, 11.0, -4.5],
+            [4.0, 10.0, 1.0],
+            [12.0, 7.0, -2.5],
+        ]
+    )
+    spectra = np.zeros((len(xyz), 5))
+    spectra[::2, 1] = 1200
+    spectra[1::2, 3] = 1200
+    spectra[1, 1] = 1200
+    return FluorescentBeads(xyz, spectra)
+
+
+def _read_tiles(output, read_array, axes="tczyx"):
+    """Read all real position arrays and their published OME transforms."""
+    series = json.loads((output / "OME" / "zarr.json").read_text())["attributes"][
+        "ome"
+    ]["series"]
+    for group in series:
+        path = output / group
+        attrs = json.loads((path / "zarr.json").read_text())["attributes"]
+        scale, translation = attrs["ome"]["multiscales"][0]["datasets"][0][
+            "coordinateTransformations"
+        ]
+        assert [a["name"] for a in attrs["ome"]["multiscales"][0]["axes"]] == list(axes)
+        yield (
+            read_array(path / "0"),
+            scale["scale"],
+            translation["translation"],
+            attrs["ome_writers"]["frame_metadata"],
+        )
+
+
+def _assemble_laboratory_volume(tiles, manifest, *, time, channel, xyz):
+    """Independent test oracle: resample the saved raw tiles into a fixed grid.
+
+    Use only the public OME transforms and acquisition manifest. Production
+    volumetric deskew/fusion lives in opm-processing-v2, not in this repository.
+    """
+    x, y, z = xyz
+    theta = np.deg2rad(manifest["angle_deg"])
+    sine, cosine = np.sin(theta), np.cos(theta)
+    total = np.zeros_like(x)
+    coverage = np.zeros_like(x, dtype=np.int32)
+    stage_scan = manifest["mode"] == "stage"
+    start = manifest["excess_scan_start_positions"]
+    stop = manifest["excess_scan_end_positions"]
+    z_sign = (
+        1 if manifest["orientations"]["camera_Zstage_orientation"] == "positive" else -1
+    )
+    xy_sign = (
+        1
+        if manifest["orientations"]["camera_XYstage_orientation"] == "positive"
+        else -1
+    )
+    mirror_sign = (
+        1 if manifest["orientations"]["camera_mirror_orientation"] == "positive" else -1
+    )
+
+    for volume, scale, translation, _ in tiles:
+        raw = volume[time, channel].astype(float) - manifest["camera_offset"]
+        planes, height, width = raw.shape
+        _, _, scan_step, pixel_y, pixel_x = scale
+        _, _, stage_z, stage_y, lab_x = translation
+        lab_z = -z_sign * stage_z
+        # Invert the oblique sheet basis, keeping the source support mask.
+        row = (z - lab_z) / (sine * pixel_y) + height / 2
+        col = xy_sign * (y - stage_y) / pixel_x + width / 2
+        scan = (x - lab_x + xy_sign * (z - lab_z) * cosine / sine) / scan_step
+        if stage_scan:
+            # A camera exposure integrates continuous motion; colors are
+            # interleaved, not simultaneous, in these acquisitions.
+            scan -= (channel + 0.5) / manifest["index_sizes"]["c"]
+        else:
+            scan = -xy_sign * mirror_sign * scan + (planes - 1) / 2
+        valid = (
+            (scan >= start)
+            & (scan <= planes - 1 - stop)
+            & (row >= 0)
+            & (row <= height - 1)
+            & (col >= 0)
+            & (col <= width - 1)
+        )
+        total[valid] += ndi.map_coordinates(
+            raw, [scan[valid], row[valid], col[valid]], order=1, prefilter=False
+        )
+        coverage[valid] += 1
+    return total / np.maximum(coverage, 1), coverage
+
+
+@pytest.mark.parametrize("mode", ["mirror", "stage", "timelapse"])
+def test_multicolor_depth_tiles_recover_fixed_specimen(
+    mode,
+    demo_core,
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    read_tensorstore_array,
+):
+    sample = _specimen()
+    pixel_size = 0.5
+    demo_core.setPixelSizeUm(demo_core.getCurrentPixelSizeConfig(), pixel_size)
+    demo_core.setZPosition(0)
+    demo_core.waitForSystem()
+    config = opm_config_factory(
+        mode=mode,
+        active_channels=(1, 3),
+        channel_powers=(25, 25),
+        channel_exposures_ms=(10, 10),
+        camera_shape=(32, 24),
+        scan_range_um=12,
+        scan_axis_step_um=1,
+        updates={
+            "OPM": {
+                "camera_Zstage_orientation": "negative"
+                if mode == "stage"
+                else "positive"
+            },
+            "acq_config": {
+                "Positions": {
+                    "scan_axis_overlap": 0.5,
+                    "tile_axis_overlap": 0.4,
+                    "z_axis_overlap": 0.25,
+                    "scan_axis_overlap_um": 1.0,
+                    "sample_depth_end_um": 10.5,
+                },
+                "stage_scan": {
+                    "max_stage_scan_range_um": 12,
+                    "excess_start_frames": 1,
+                    "excess_end_frames": 2,
+                },
+            },
+        },
+    )
+    controller, _ = mock_app(config)
+    devices = mock_microscope(controller, sample=sample)
+    demo_core.setPosition(devices.o3, devices.focus_um)
+    devices.mirror.set_mirror_voltage(devices.target_voltage)
+    region = AbsolutePosition(
+        z=0,
+        sequence=MDASequence(
+            grid_plan=GridFromEdges(
+                left=0, right=16, top=14, bottom=0, fov_width=12, fov_height=16
+            )
+        ),
+    )
+    controller.mda_widget.setValue(
+        MDASequence(stage_positions=[region], time_plan={"loops": 2, "interval": 0})
+    )
+    controller.mda_widget.save_info.setValue(workspace_tmp_path / "specimen.ome.zarr")
+    with qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=60000):
+        qtbot.mouseClick(
+            controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
+        )
+    qtbot.waitUntil(lambda: controller.data_handler.is_finalized, timeout=5000)
+    assert demo_core.mda.status.finish_reason.name == "COMPLETED"
+    output = controller.data_handler.path
+    manifest = json.loads((output.parent / "specimen.manifest.json").read_text())
+    tiles = list(_read_tiles(output, read_tensorstore_array))
+    assert len(tiles) == manifest["index_sizes"]["p"] > 4
+    assert manifest["index_sizes"]["t"] == manifest["index_sizes"]["c"] == 2
+    assert manifest["camera_offset"] == 100.0
+    assert len({position[0] for position in manifest["stage_positions_zxy"]}) == 2
+    for (volume, scale, translation, metadata), position in zip(
+        tiles, manifest["stage_positions_zxy"], strict=True
+    ):
+        assert volume.shape[:2] == (2, 2)
+        np.testing.assert_allclose(scale[2:], [1, pixel_size, pixel_size])
+        # OME position anchors must describe the first plane, not the final
+        # raw-stage scan sample; downstream tile placement uses these origins.
+        np.testing.assert_allclose(
+            translation[2:], [position[0], position[2], position[1]], atol=0.001
+        )
+        first = metadata[0]["event_metadata"]["Stage"]
+        assert first["z_pos"] == pytest.approx(position[0])
+        assert first["x_pos"] == pytest.approx(position[1])
+        assert first["y_pos"] == pytest.approx(position[2])
+
+    z, y, x = np.meshgrid(
+        np.arange(-7, 3, 0.5),
+        np.arange(-7, 18, 0.5),
+        np.arange(-4, 18, 0.5),
+        indexing="ij",
+    )
+    xyz = (x, y, z)
+    for channel, laser in enumerate((1, 3)):
+        expected = sample.xyz_um[sample.spectra[:, laser] > 0]
+        reference = None
+        for time in range(2):
+            image, coverage = _assemble_laboratory_volume(
+                tiles, manifest, time=time, channel=channel, xyz=xyz
+            )
+            assert_landmarks(image, xyz, expected)
+            seam = np.unravel_index(
+                np.argmin(
+                    sum(
+                        (axis - value) ** 2
+                        for axis, value in zip(xyz, sample.xyz_um[1], strict=True)
+                    )
+                ),
+                image.shape,
+            )
+            assert coverage[seam] >= 2
+            if reference is not None:
+                np.testing.assert_array_equal(image, reference)
+            reference = image
+
+
+def test_saved_projection_tiles_recover_planar_specimen(
+    demo_core,
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    read_tensorstore_array,
+):
+    xyz = np.array([[-3, -3, 0], [4, 4, 0], [7, 8, 0], [14, 13, 0]], dtype=float)
+    spectra = np.zeros((len(xyz), 5))
+    spectra[::2, 1] = 1200
+    spectra[1::2, 3] = 1200
+    sample = FluorescentBeads(xyz, spectra)
+    demo_core.setPixelSizeUm(demo_core.getCurrentPixelSizeConfig(), 0.5)
+    demo_core.setZPosition(0)
+    demo_core.waitForSystem()
+    controller, _ = mock_app(
+        opm_config_factory(
+            mode="projection",
+            active_channels=(1, 3),
+            channel_powers=(25, 25),
+            channel_exposures_ms=(50, 50),
+            camera_shape=(32, 32),
+            scan_range_um=16,
+        )
+    )
+    devices = mock_microscope(controller, sample=sample)
+    demo_core.setPosition(devices.o3, devices.focus_um)
+    devices.mirror.set_mirror_voltage(devices.target_voltage)
+    positions = [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)]
+    controller.mda_widget.setValue(
+        MDASequence(stage_positions=positions, time_plan={"loops": 2, "interval": 0})
+    )
+    controller.mda_widget.save_info.setValue(workspace_tmp_path / "projection.ome.zarr")
+    with qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=30000):
+        qtbot.mouseClick(
+            controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
+        )
+    qtbot.waitUntil(lambda: controller.data_handler.is_finalized, timeout=5000)
+    assert demo_core.mda.status.finish_reason.name == "COMPLETED"
+    tiles = list(
+        _read_tiles(controller.data_handler.path, read_tensorstore_array, axes="tcyx")
+    )
+    assert len(tiles) == len(positions)
+    y, x = np.meshgrid(np.arange(-7, 18, 0.5), np.arange(-8, 19, 0.5), indexing="ij")
+    total = np.zeros((2, 2, *x.shape))
+    coverage = np.zeros_like(x, dtype=int)
+    for (volume, scale, translation, metadata), (stage_x, stage_y, _) in zip(
+        tiles, positions, strict=True
+    ):
+        np.testing.assert_allclose(translation[-2:], [stage_y, stage_x])
+        assert volume.shape == (2, 2, 32, 32)
+        offset = metadata[0]["event_metadata"]["Camera"]["offset"]
+        assert offset == 100.0
+        # Projection descanning retains the oblique detector coordinate of
+        # each coverslip bead while the sheet sweeps across it.
+        row = -(x - stage_x) * np.cos(np.deg2rad(30)) / scale[-2] + 16
+        col = (y - stage_y) / scale[-1] + 16
+        valid = (row >= 0) & (row <= 31) & (col >= 0) & (col <= 31)
+        for time in range(2):
+            for channel in range(2):
+                total[time, channel][valid] += ndi.map_coordinates(
+                    volume[time, channel].astype(float) - offset,
+                    [row[valid], col[valid]],
+                    order=1,
+                    prefilter=False,
+                )
+        coverage[valid] += 1
+    reconstructed = total / np.maximum(coverage, 1)
+    np.testing.assert_array_equal(reconstructed[0], reconstructed[1])
+    for c, laser in enumerate((1, 3)):
+        assert_landmarks(reconstructed[0, c], (x, y), xyz[spectra[:, laser] > 0, :2])
+    assert coverage[(x == 4) & (y == 4)].item() == 4

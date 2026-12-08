@@ -26,8 +26,17 @@ galvo samples, and actuator readback. The native MMCore runner delivers frames
 and metadata to the real storage handlers. AO metrics and optimization remain
 active.
 
-The optical spot and linear scan are deterministic contract models, not
-calibrated diffraction, noise, or stage-acceleration simulations. Tests verify
-device commands and physical sampling separately from planned metadata.
+[_specimen.py](_specimen.py) defines fixed, multicolor fluorescent beads in
+laboratory coordinates. The camera integrates their fluorescence through a
+finite Gaussian light sheet and detection PSF, using actual stage motion,
+image-galvo sweeps, projection compensation, ROI, exposure, and laser gating.
+The stored-tile tests reconstruct a reference volume from the real OME-Zarr
+arrays and their published transforms. Stage Explorer tests inspect the actual
+blended VisPy image chunks. Both recover the phantom's known landmarks across
+overlapping tiles. Volumetric processing itself belongs to opm-processing-v2.
+
+Focused AO and alignment tests retain the sensor-space spot model. These
+deterministic optical models do not simulate calibrated diffraction, noise,
+or stage acceleration.
 
 The harness blocks instrument configuration and native SDK/transport access.

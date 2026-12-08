@@ -626,6 +626,33 @@ def channel_widgets(settings):
     ]
 
 
+def load_demo_live_controls(core, live_mode="1-Projection"):
+    """Install the native demo adapters used by the OPM live presets."""
+    for label, state in (
+        ("OPM-live-mode", live_mode),
+        ("ImageCameraCrop", "32"),
+        ("Laser", "488nm"),
+    ):
+        core.loadDevice(label, "DemoCamera", "DStateDevice")
+        core.initializeDevice(label)
+        core.defineStateLabel(label, 0, state)
+    core.loadDevice("ImageGalvoMirrorRange", "DemoCamera", "DStage")
+    core.initializeDevice("ImageGalvoMirrorRange")
+    core.setPosition("ImageGalvoMirrorRange", 32 * core.getPixelSizeUm())
+    core.waitForDevice("ImageGalvoMirrorRange")
+    core.defineStateLabel("Laser", 1, "405nm")
+    for preset in core.getAvailableConfigs("Channel"):
+        core.defineConfig(
+            "Channel",
+            preset,
+            "Laser",
+            "Label",
+            "488nm" if preset == "FITC" else "405nm",
+        )
+    core.setConfig("Channel", "FITC")
+    core.waitForConfig("Channel", "FITC")
+
+
 @pytest.fixture
 def app_controller(opm_config_factory, workspace_tmp_path):
     """Construct a controller without opening its GUI or hardware."""
@@ -687,8 +714,10 @@ def ao_app(mock_app, opm_config_factory):
 def mock_microscope(request, monkeypatch, mock_device_drivers):
     """Attach optical and ASI feedback to a fully initialized mock app."""
 
-    def attach(controller):
-        devices = SimulatedOPMDevices(controller, mock_device_drivers, monkeypatch)
+    def attach(controller, sample=None):
+        devices = SimulatedOPMDevices(
+            controller, mock_device_drivers, monkeypatch, sample=sample
+        )
         request.addfinalizer(devices.close)
         return devices
 

@@ -9,9 +9,10 @@ from unittest.mock import MagicMock, call, patch
 import numpy as np
 import pytest
 from pymmcore_gui import CoreAction, WidgetAction
-from pymmcore_gui._qt.QtCore import QEvent, Qt
-from pymmcore_gui._qt.QtWidgets import QApplication
+from pymmcore_gui._qt.QtCore import QEvent, Qt, QTimer
+from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
+from tests._fixtures import load_demo_live_controls
 from useq import GridFromPolygon, MDASequence
 
 from opm_v2._app import (
@@ -62,47 +63,43 @@ def test_camera_crop_virtual_device_declares_all_five_states() -> None:
     assert position_lines[0] == "Label,ImageCameraCrop,0,128"
 
 
-@pytest.mark.parametrize(
-    ("positions_selected", "expected_positions"),
-    [(False, ()), (True, ((100.0, 200.0, 300.0),))],
-)
+@pytest.mark.parametrize("positions_selected", [False, True])
 def test_timelapse_planning_preserves_positions_tab_intent(
-    workspace_tmp_path, positions_selected, expected_positions, app_controller
+    workspace_tmp_path, positions_selected, mock_app, opm_config_factory, demo_core
 ) -> None:
     """Remove the current-position record synthesized for an unchecked tab."""
-    controller = app_controller
-    positions_widget = object()
-    grid_widget = object()
-    tab_widget = MagicMock()
-    tab_widget.isChecked.side_effect = lambda widget: (
-        positions_selected if widget is positions_widget else False
+    controller, _ = mock_app(opm_config_factory(mode="timelapse"))
+    demo_core.setXYPosition(12.345, 67.89)
+    demo_core.setZPosition(4.567)
+    demo_core.waitForSystem()
+    current = (*demo_core.getXYPosition(), demo_core.getZPosition())
+    target = (100.0, 200.0, 300.0)
+    widget = controller.mda_widget
+    widget.setValue(
+        MDASequence(stage_positions=[target], time_plan={"interval": 0, "loops": 2})
     )
-    controller.mda_widget = SimpleNamespace(
-        stage_positions=positions_widget,
-        grid_plan=grid_widget,
-        tab_wdg=tab_widget,
-        value=lambda: MDASequence(
-            stage_positions=[(100.0, 200.0, 300.0)],
-            time_plan={"interval": 0, "loops": 2},
-        ),
+    widget.tab_wdg.setChecked(widget.stage_positions, positions_selected)
+    events, handler = controller.create_opm_events(
+        False, "timelapse", workspace_tmp_path / "timelapse.ome.zarr"
     )
-    controller.mmc = MagicMock()
-    controller.opm_ao_mirror = SimpleNamespace(output_path=None)
-    output = workspace_tmp_path / "timelapse.ome.zarr"
-
-    with patch("opm_v2._app.OPMEventBuilder") as builder:
-        builder.return_value.build.return_value = (["event"], "handler")
-        result = controller.create_opm_events(False, "timelapse", output)
-
-    planned_sequence = builder.call_args.args[2]
-    assert (
-        tuple(
-            (position.x, position.y, position.z)
-            for position in planned_sequence.stage_positions
+    moves = [
+        event
+        for event in events
+        if getattr(event.action, "name", None) == ACTION_STAGE_MOVE
+    ]
+    assert len(moves) == int(positions_selected)
+    if moves:
+        assert (moves[0].x_pos, moves[0].y_pos, moves[0].z_pos) == target
+    expected = target if positions_selected else current
+    images = [event for event in events if "c" in event.index]
+    assert images
+    assert handler.index_sizes["p"] == 1
+    for event in images:
+        stage = event.metadata["Stage"]["physical_stage_command_um"]
+        assert tuple(stage[axis] for axis in "xyz") == pytest.approx(
+            expected, abs=0.001
         )
-        == expected_positions
-    )
-    assert result == (["event"], "handler")
+    handler.close()
 
 
 def test_run_captures_visible_mode_before_acquisition_dispatch(
@@ -481,22 +478,33 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
 
         mda_widget = controller.mda_widget
         mda_widget.tab_wdg.setChecked(mda_widget.grid_plan, True)
-        replace_button = MagicMock(name="replace_button")
-        add_button = MagicMock(name="add_button")
-        cancel_button = MagicMock(name="cancel_button")
-        message = MagicMock()
-        message.addButton.side_effect = [
-            replace_button,
-            add_button,
-            cancel_button,
-        ]
-        message.clickedButton.return_value = replace_button
 
-        with patch(
-            "opm_v2.widgets._stage_explorer.QMessageBox",
-            return_value=message,
-        ):
-            explorer._send_to_mda_action.trigger()
+        def export_positions(choice):
+            clicked = []
+            timer = QTimer(explorer)
+
+            def choose():
+                dialog = QApplication.activeModalWidget()
+                if isinstance(dialog, QMessageBox):
+                    timer.stop()
+                    matches = [
+                        button for button in dialog.buttons() if button.text() == choice
+                    ]
+                    if matches:
+                        clicked.append(matches[0].text())
+                        qtbot.mouseClick(matches[0], Qt.MouseButton.LeftButton)
+                    else:
+                        dialog.reject()
+
+            timer.timeout.connect(choose)
+            timer.start(5)
+            try:
+                explorer._send_to_mda_action.trigger()
+            finally:
+                timer.stop()
+            assert clicked == [choice]
+
+        export_positions("Replace")
 
         assert mda_widget.tab_wdg.isChecked(mda_widget.stage_positions)
         assert not mda_widget.tab_wdg.isChecked(mda_widget.grid_plan)
@@ -562,16 +570,11 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
             handler.close()
 
         explorer._send_mode_group.actions()[1].setChecked(True)
-        message.addButton.side_effect = [
-            replace_button,
-            add_button,
-            cancel_button,
-        ]
-        with patch(
-            "opm_v2.widgets._stage_explorer.QMessageBox",
-            return_value=message,
-        ):
-            explorer._send_to_mda_action.trigger()
+        export_positions("Cancel")
+        assert mda_widget.value().stage_positions[0].sequence is not None
+        export_positions("Add")
+        assert len(mda_widget.value().stage_positions) == 2
+        export_positions("Replace")
 
         literal = mda_widget.value().stage_positions[0]
         assert literal.sequence is None
@@ -703,21 +706,6 @@ def test_stage_explorer_uses_mirror_footprint_only_while_acquiring(
         window.close()
 
 
-def _load_demo_live_controls(demo_core, live_mode="1-Projection"):
-    for label, state in (
-        ("OPM-live-mode", live_mode),
-        ("ImageCameraCrop", "32"),
-        ("Laser", "488nm"),
-    ):
-        demo_core.loadDevice(label, "DemoCamera", "DStateDevice")
-        demo_core.initializeDevice(label)
-        demo_core.defineStateLabel(label, 0, state)
-    demo_core.loadDevice("ImageGalvoMirrorRange", "DemoCamera", "DStage")
-    demo_core.initializeDevice("ImageGalvoMirrorRange")
-    demo_core.setPosition("ImageGalvoMirrorRange", 32 * demo_core.getPixelSizeUm())
-    demo_core.waitForDevice("ImageGalvoMirrorRange")
-
-
 @pytest.mark.parametrize("polygon", [False, True], ids=["rectangle", "polygon"])
 def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
     demo_core,
@@ -743,16 +731,7 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
             }
         },
     )
-    _load_demo_live_controls(demo_core)
-    demo_core.defineStateLabel("Laser", 1, "405nm")
-    for preset in demo_core.getAvailableConfigs("Channel"):
-        demo_core.defineConfig(
-            "Channel",
-            preset,
-            "Laser",
-            "Label",
-            "488nm" if preset == "FITC" else "405nm",
-        )
+    load_demo_live_controls(demo_core)
     demo_core.setExposure(150)
     controller, _ = mock_app(preview_config, "opm_explorer_scan.json")
     window = controller.win
@@ -956,7 +935,7 @@ def test_stage_explorer_canvas_double_click_moves_and_snaps_demo_hardware(
     mock_microscope,
 ) -> None:
     """Exercise the real canvas signal through async stage motion and snap."""
-    _load_demo_live_controls(demo_core)
+    load_demo_live_controls(demo_core)
     demo_core.setExposure(150)
     controller, _ = mock_app(
         opm_config_factory(mode="projection"), "opm_double_click.json"
@@ -1104,7 +1083,7 @@ def test_live_preview_updates_roi_center_and_width_without_height_change(
     """Read back the native camera ROI after a change at constant crop height."""
     from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
 
-    _load_demo_live_controls(demo_core, live_mode)
+    load_demo_live_controls(demo_core, live_mode)
 
     controller = app_controller
     controller.config["acq_config"]["camera_roi"].update(

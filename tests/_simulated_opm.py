@@ -16,6 +16,7 @@ from tests._hardware_mocks import (
     PicardDriver,
     WaveKitDriver,
 )
+from tests._specimen import ObliqueCamera
 
 
 @dataclass
@@ -81,6 +82,7 @@ class FrameState:
     coefficients: np.ndarray
     voltage: np.ndarray
     alignment_open: bool
+    travel_um: float = 0.0
 
 
 class SimulatedOPMDevices:
@@ -88,7 +90,7 @@ class SimulatedOPMDevices:
 
     focus_um = 0.4
 
-    def __init__(self, controller, drivers, monkeypatch):
+    def __init__(self, controller, drivers, monkeypatch, sample=None):
         self.core = core = controller.mmc
         self.drivers = drivers
         self.mirror = controller.opm_ao_mirror
@@ -119,6 +121,17 @@ class SimulatedOPMDevices:
         roi = config["acq_config"]["camera_roi"]
         self.spot_center = np.array([roi["center_x"], roi["center_y"]], dtype=float)
         self.alignment_center = self.spot_center + np.array([3, -2])
+        self.sample = sample
+        opm = config["OPM"]
+        self.optics = ObliqueCamera(
+            pixel_size_um=core.getPixelSizeUm(),
+            angle_deg=opm["angle_deg"],
+            sensor_center=tuple(self.spot_center),
+            reference_z_um=core.getZPosition(),
+            depth_sign=1 if opm["camera_Zstage_orientation"] == "positive" else -1,
+            lateral_sign=1 if opm["camera_XYstage_orientation"] == "positive" else -1,
+            mirror_sign=1 if opm["camera_mirror_orientation"] == "positive" else -1,
+        )
         self.galvo_neutral = np.array(
             [
                 config["NIDAQ"]["image_mirror_neutral_v"],
@@ -140,6 +153,8 @@ class SimulatedOPMDevices:
             (self.camera, "Trigger"): "NORMAL",
             (self.camera, "TriggerPolarity"): "POSITIVE",
             (self.camera, "TRIGGER SOURCE"): "INTERNAL",
+            (self.camera, "CONVERSION FACTOR OFFSET"): str(self.optics.offset_adu),
+            (self.camera, "CONVERSION FACTOR COEFF"): "1.0",
             (config["PLC"]["name"], config["PLC"]["position"]): "0",
             (config["PLC"]["name"], config["PLC"]["cellconfig"]): "0",
             **dict.fromkeys(self.laser_keys, "0"),
@@ -226,6 +241,7 @@ class SimulatedOPMDevices:
             _, metadata = native_pop(*args, **kwargs)
             assert self._remaining > 0
             stage_scan = self.daq.scan_type == "stage"
+            travel = 0.0
             if stage_scan:
                 assert get_property(self.xy, "ScanState") == "Running", (
                     "No ASI start pulse"
@@ -233,18 +249,13 @@ class SimulatedOPMDevices:
                 scan = self.scan_starts[-1]
                 direction = np.sign(scan["stop_um"] - scan["start_um"])
                 # mm/s * ms = um. Overscan frames retain the same sampling cadence.
-                x = (
-                    scan["start_um"]
-                    + direction
-                    * scan["speed_mm_s"]
-                    * core.getExposure()
-                    * self._sequence_index
-                )
+                travel = direction * scan["speed_mm_s"] * core.getExposure()
+                x = scan["start_um"] + travel * self._sequence_index
                 core.setXYPosition(x, core.getYPosition())
                 core.waitForDevice(self.xy)
             else:
                 assert get_property(self.camera, "TRIGGER SOURCE") == "INTERNAL"
-            image = self.expose()
+            image = self.expose(travel)
             self._image_states[id(image)] = self._last_state
             self._sequence_index += 1
             self._remaining -= 1
@@ -316,7 +327,7 @@ class SimulatedOPMDevices:
         assert state.clocked, "Acquisition frame captured without DAQ clock"
         self.frames.append(state)
 
-    def expose(self):
+    def expose(self, travel_um=0.0):
         core = self.core
         driver = self.drivers.daq
         exposure = float(core.getExposure())
@@ -342,6 +353,7 @@ class SimulatedOPMDevices:
             coefficients=self.mirror.current_coeffs.copy(),
             voltage=self.drivers.mirror.voltage.copy(),
             alignment_open=self.drivers.shutter.device.State == "Open",
+            travel_um=travel_um,
         )
         self._last_state = state
         self._last_image = self.render(state)
@@ -358,15 +370,23 @@ class SimulatedOPMDevices:
             signal = 1400 * state.exposure_ms
             loss = focus_loss
         else:
+            loss = focus_loss + float(
+                np.sum(((state.voltage - self.target_voltage) / 0.01) ** 2)
+            )
+            if self.sample is not None:
+                galvo_um = (state.clock.galvos - self.galvo_neutral) / np.array(
+                    [
+                        self.daq.image_mirror_calibration,
+                        self.daq.projection_mirror_calibration,
+                    ]
+                )
+                return self.optics.image(self.sample, state, galvo_um, loss)
             center = self.spot_center
             signal = (
                 14000
                 * state.exposure_ms
                 * (state.powers @ state.clock.rising[:5])
                 / 1500
-            )
-            loss = focus_loss + float(
-                np.sum(((state.voltage - self.target_voltage) / 0.01) ** 2)
             )
             image_offsets = (
                 state.clock.galvos[:, 0] - self.galvo_neutral[0]
@@ -382,7 +402,7 @@ class SimulatedOPMDevices:
         x, y, width, height = state.roi
         yy, xx = np.ogrid[y : y + height, x : x + width]
         sigma = 1.5 + loss
-        image = 100 + signal / (1 + loss) * np.exp(
+        image = self.optics.offset_adu + signal / (1 + loss) * np.exp(
             -((xx - center[0]) ** 2 + (yy - center[1]) ** 2) / (2 * sigma**2)
         )
         return np.clip(image, 0, 65535).astype(np.uint16)
