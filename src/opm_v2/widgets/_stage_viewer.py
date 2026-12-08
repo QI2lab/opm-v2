@@ -97,7 +97,7 @@ class StageViewer(BaseStageViewer):
             widgets) based on, e.g., the stage position, pixel size, configuration
             affine, etc.  This is a relatively low-level, direct function.
         """
-        row_transform, _ = _normalize_transform(transform)
+        row_transform = _normalize_transform(transform)
 
         if self._blending_enabled:
             try:
@@ -122,16 +122,10 @@ class StageViewer(BaseStageViewer):
         self._mosaic_visuals.clear()
 
     def _apply_mosaic_updates(
-        self, updates: dict[tuple[int, int], MosaicChunk | None]
+        self, updates: dict[tuple[int, int], MosaicChunk]
     ) -> None:
         for chunk_key, chunk in updates.items():
             visual = self._mosaic_visuals.get(chunk_key)
-            if chunk is None:
-                if visual is not None:
-                    visual.parent = None
-                    del self._mosaic_visuals[chunk_key]
-                continue
-
             matrix = self._mosaic.chunk_transform(chunk.pixel_origin).T
             if visual is None:
                 visual = Image(
@@ -149,13 +143,13 @@ class StageViewer(BaseStageViewer):
 
 def _normalize_transform(
     transform: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return conventional row-major and VisPy transform matrices.
+) -> np.ndarray:
+    """Return the conventional row-major affine.
 
     Returns
     -------
-    tuple[numpy.ndarray, numpy.ndarray]
-        Conventional and transposed VisPy affine matrices.
+    numpy.ndarray
+        Conventional row-major affine matrix.
 
     Raises
     ------
@@ -174,4 +168,4 @@ def _normalize_transform(
             row_major = matrix.T
         else:
             raise ValueError("Transform must be an affine 4x4 matrix.")
-    return row_major, row_major.T
+    return row_major

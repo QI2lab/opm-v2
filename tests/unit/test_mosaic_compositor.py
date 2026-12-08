@@ -18,7 +18,7 @@ def _transform(x: float = 0, y: float = 0) -> np.ndarray:
 
 
 def _only_chunk(updates: dict) -> np.ndarray:
-    chunks = [chunk for chunk in updates.values() if chunk is not None]
+    chunks = list(updates.values())
     assert len(chunks) == 1
     return chunks[0].data
 

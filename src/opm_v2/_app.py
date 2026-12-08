@@ -129,8 +129,8 @@ def _disconnect_system_configuration_callback(
         pass
 
 
-def _initialize_snap_action_safely(action: QCoreAction) -> None:
-    """Initialize the upstream Snap action with deletion-safe cleanup."""
+def _initialize_camera_action_safely(action: QCoreAction) -> None:
+    """Enable an upstream camera action with deletion-safe cleanup."""
     mmc = action.mmc
 
     def _on_load() -> None:
@@ -148,13 +148,7 @@ def _initialize_live_action_safely(action: QCoreAction) -> None:
     mmc = action.mmc
     action.setAutoRepeat(False)
 
-    def _on_load() -> None:
-        action.setEnabled(bool(mmc.getCameraDevice()))
-
-    mmc.events.systemConfigurationLoaded.connect(_on_load)
-    action.destroyed.connect(
-        lambda: _disconnect_system_configuration_callback(mmc, _on_load)
-    )
+    _initialize_camera_action_safely(action)
 
     def _on_change() -> None:
         action.setChecked(mmc.isSequenceRunning())
@@ -162,12 +156,11 @@ def _initialize_live_action_safely(action: QCoreAction) -> None:
     mmc.events.sequenceAcquisitionStarted.connect(_on_change)
     mmc.events.continuousSequenceAcquisitionStarted.connect(_on_change)
     mmc.events.sequenceAcquisitionStopped.connect(_on_change)
-    _on_load()
 
 
 def _install_safe_core_action_initializers() -> None:
     """Replace two unsafe pymmcore-gui teardown hooks before actions are created."""
-    ActionInfo.for_key(CoreAction.SNAP).on_created = _initialize_snap_action_safely
+    ActionInfo.for_key(CoreAction.SNAP).on_created = _initialize_camera_action_safely
     ActionInfo.for_key(
         CoreAction.TOGGLE_LIVE
     ).on_created = _initialize_live_action_safely
@@ -189,9 +182,7 @@ def _stage_explorer_display_footprint_w_h(
         Physical stage-world X and Y footprint in micrometers.
     """
     camera_footprint = stage_explorer.camera_fov_size_um()
-    controller = getattr(stage_explorer, "_opm_controller", None) or getattr(
-        stage_explorer.window(), "opm_controller", None
-    )
+    controller = _stage_explorer_controller(stage_explorer)
     if controller is None:
         return camera_footprint
 
@@ -219,9 +210,7 @@ def _refresh_stage_explorer_display_footprint(stage_explorer: StageExplorer) -> 
     """Refresh ROI cells using the active OPM acquisition footprint."""
     overlap = stage_explorer.roi_manager.scan_overlap
     mode = stage_explorer.roi_manager.scan_mode
-    controller = getattr(stage_explorer, "_opm_controller", None) or getattr(
-        stage_explorer.window(), "opm_controller", None
-    )
+    controller = _stage_explorer_controller(stage_explorer)
     # Camera previews must follow ROI and pixel-affine changes through the
     # widget's native signals. A fixed camera-sized override freezes that FOV.
     display_footprint = None
@@ -783,9 +772,7 @@ def _stage_explorer_scratch_output(controller: OPMAppController) -> AcquisitionS
 
 def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
     """Scan the selected ROI with the active Micro-Manager channel preset."""
-    controller = getattr(stage_explorer, "_opm_controller", None) or getattr(
-        stage_explorer.window(), "opm_controller", None
-    )
+    controller = _stage_explorer_controller(stage_explorer)
     if controller is None:
         return
     if controller.mmc.mda.is_running():
@@ -1134,7 +1121,6 @@ class OPMAppController:
         self._updating_live_state = False
         self._window_close_filter = None
         self._shutdown_poll_timer = None
-        self._shutdown_requested = False
         self._shutdown_in_progress = False
         self._shutdown_complete = False
         self.bootstrap_complete = False
@@ -1248,7 +1234,6 @@ class OPMAppController:
         if self._shutdown_complete:
             return True
 
-        self._shutdown_requested = True
         self._stop_app_timers()
         if self._acquisition_is_running():
             if self.opm_engine is not None:

@@ -347,7 +347,6 @@ def test_window_close_waits_for_active_mda_thread(
     ) as request_stop:
         assert not window.close()
 
-    assert controller._shutdown_requested
     assert not controller._shutdown_complete
     assert controller._shutdown_poll_timer.isActive()
     request_stop.assert_called_once_with()

@@ -22,7 +22,6 @@ from pymmcore_gui._qt.QtWidgets import (
     QWidget,
 )
 from pymmcore_plus import CMMCorePlus
-from pymmcore_widgets.control._q_stage_controller import QStageMoveAccumulator
 from pymmcore_widgets.control._rois.roi_manager import GRAY, SceneROIManager
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
 from pymmcore_widgets.control._stage_explorer._stage_explorer import (
@@ -46,6 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable
 
     from pymmcore_gui._qt.QtGui import QCloseEvent
+    from pymmcore_widgets.control._q_stage_controller import QStageMoveAccumulator
     from pymmcore_widgets.control._stage_explorer._stage_position_marker import (
         StagePositionMarker,
     )
@@ -213,7 +213,6 @@ class StageExplorer(BaseStageExplorer):
     def closeEvent(self, a0: QCloseEvent | None) -> None:
         self.mda_frame_updates_enabled = False
         self._finish_pending_snap()
-        self._stop_poller()
         super().closeEvent(a0)
 
     @property
@@ -504,9 +503,8 @@ class StageExplorer(BaseStageExplorer):
     @Slot(object)
     def _on_scan_options_changed(self, value: tuple[float, OrderMode]) -> None:
         """Update scan settings on the ROI manager so visuals refresh."""
-        overlap, mode = value
-        self.roi_manager.set_scan_options(overlap, mode)
-        self.set_blending_overlap(overlap)
+        super()._on_scan_options_changed(value)
+        self.set_blending_overlap(value[0])
 
     def _fov_w_h(self) -> tuple[float, float]:
         """Return the field of view width and height.
@@ -525,21 +523,20 @@ class StageExplorer(BaseStageExplorer):
                 previous.moveFinished.disconnect(self._finish_pending_snap)
             except (RuntimeError, TypeError):
                 pass
-        self._stage_controller = None
-        if xy_dev := self._mmc.getXYStageDevice():
-            self._stage_controller = QStageMoveAccumulator.for_device(xy_dev, self._mmc)
+        super()._set_stage_controller()
+        if self._stage_controller is not None:
             self._stage_controller.moveFinished.connect(self._finish_pending_snap)
 
     @Slot(float)
     def _on_pixel_size_changed(self, value: float) -> None:
         """Refresh the affine state when pixel size changes."""
-        self._affine_state.refresh()
+        super()._on_pixel_size_changed(value)
         self._on_roi_changed()
 
     @Slot()
     def _on_pixel_size_affine_changed(self) -> None:
         """Refresh the affine state when pixel size affine changes."""
-        self._affine_state.refresh()
+        super()._on_pixel_size_affine_changed()
         self._on_roi_changed()
 
     @Slot(object)
@@ -578,11 +575,7 @@ class StageExplorer(BaseStageExplorer):
         """Add the snapped image to the scene."""
         if self._mmc.mda.is_running() or self._mmc.isSequenceRunning():
             return
-        # get the snapped image
-        img = self._mmc.getImage()
-        # get the current stage position
-        x, y = self._mmc.getXYPosition()
-        self._add_image_and_update_widget(img, x, y)
+        super()._on_image_snapped()
 
     @Slot(object, object, object)
     def _on_frame_ready(
@@ -592,12 +585,11 @@ class StageExplorer(BaseStageExplorer):
         metadata: dict | None = None,
     ) -> None:
         """Add the image to the scene when frameReady event is emitted."""
-        # TODO: better handle c and z (e.g. multi-channels?, max projection?)
         if not self._mda_frame_updates_enabled:
             return
         if event.x_pos is None or event.y_pos is None:
             return
-        self._add_image_and_update_widget(image, event.x_pos, event.y_pos)
+        super()._on_frame_ready(image, event)
 
     def _finish_pending_snap(self) -> None:
         callback = self._pending_snap_cleanup

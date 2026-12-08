@@ -91,7 +91,7 @@ class MosaicCompositor:
         self._chunks.clear()
         self._weight_cache.clear()
 
-    def set_overlap(self, overlap: Overlap) -> dict[ChunkKey, MosaicChunk | None]:
+    def set_overlap(self, overlap: Overlap) -> dict[ChunkKey, MosaicChunk]:
         """Set feather overlap and rebuild occupied chunks if it changed.
 
         Returns
@@ -113,7 +113,7 @@ class MosaicCompositor:
 
     def add_image(
         self, image: np.ndarray, transform: np.ndarray
-    ) -> dict[ChunkKey, MosaicChunk | None]:
+    ) -> dict[ChunkKey, MosaicChunk]:
         """Add or replace an image and return changed rendered chunks.
 
         Parameters
@@ -305,10 +305,8 @@ class MosaicCompositor:
         chunk.x1 = max(chunk.x1, chunk_x.stop)
         chunk.y1 = max(chunk.y1, chunk_y.stop)
 
-    def _chunk_updates(
-        self, chunk_keys: set[ChunkKey]
-    ) -> dict[ChunkKey, MosaicChunk | None]:
-        updates: dict[ChunkKey, MosaicChunk | None] = {}
+    def _chunk_updates(self, chunk_keys: set[ChunkKey]) -> dict[ChunkKey, MosaicChunk]:
+        updates: dict[ChunkKey, MosaicChunk] = {}
         size = self._chunk_size
         for chunk_key in chunk_keys:
             chunk = self._chunks[chunk_key]
