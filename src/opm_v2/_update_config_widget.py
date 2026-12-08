@@ -113,7 +113,7 @@ class OPMSettingsV2(QWidget):
         self,
         items: list,
         width: int = 80,
-        current: str | None = None,
+        value: str | None = None,
         connect_to_fn: Callable[..., Any] | None = None,
     ) -> QComboBox:
         """Create a selector with its saved value and change callback.
@@ -124,7 +124,7 @@ class OPMSettingsV2(QWidget):
             Available choices.
         width : int
             Fixed width in pixels.
-        current : str or None
+        value : str or None
             Initially selected text, if specified.
         connect_to_fn : callable or None
             Optional currentIndexChanged callback.
@@ -136,8 +136,8 @@ class OPMSettingsV2(QWidget):
         """
         cmbx = QComboBox()
         cmbx.addItems(items)
-        if current is not None:
-            cmbx.setCurrentText(current)
+        if value is not None:
+            cmbx.setCurrentText(value)
         cmbx.setFixedWidth(width)
         if connect_to_fn:
             cmbx.currentIndexChanged.connect(connect_to_fn)
@@ -220,139 +220,113 @@ class OPMSettingsV2(QWidget):
             dbspbx.valueChanged.connect(connect_to_fn)
         return dbspbx
 
+    def _add_ao_row[W: QWidget](
+        self,
+        factory: Callable[..., W],
+        key: str,
+        label: str,
+        **kwargs: Any,
+    ) -> W:
+        """Create, display, and bind one AO setting to the configuration.
+
+        Parameters
+        ----------
+        factory : callable
+            Existing Qt control factory.
+        key : str
+            Field in the AO settings dictionary.
+        label : str
+            Visible form-row label.
+        **kwargs : Any
+            Control options, including an optional initial-value override.
+
+        Returns
+        -------
+        QWidget
+            Typed control bound to the settings change signal.
+        """
+        kwargs.setdefault("value", self.config["acq_config"]["AO"][key])
+        widget = factory(connect_to_fn=self.update_config, **kwargs)
+        self.widgets["AO"][key] = widget
+        self.layout_ao_main.addRow(label, widget)
+        return widget
+
     def _create_ao_settings(self) -> None:
         """Build AO correction, metric, and measurement controls."""
-        self.cmbx_ao_active_channel = self.create_combobox(
-            self.config["OPM"]["channel_ids"],
-            current=self.config["acq_config"]["AO"]["active_channel_id"],
-            connect_to_fn=self.update_config,
-        )
+        opm = self.config["OPM"]
+        ao = self.config["acq_config"]["AO"]
+        self.group_ao_main = QGroupBox("AO optimization settings")
+        self.layout_ao_main = QFormLayout(self.group_ao_main)
+        self.widgets["AO"] = {}
+        combo = partial(self._add_ao_row, self.create_combobox, width=125)
+        spin = partial(self._add_ao_row, self.create_spinbox)
+        decimal = partial(self._add_ao_row, self.create_dbspinbox)
 
-        self.spbx_active_channel_power = self.create_dbspinbox(
-            value=self.config["acq_config"]["AO"]["active_channel_power"],
-            connect_to_fn=self.update_config,
-        )
-
-        self.spbx_ao_exposure = self.create_dbspinbox(
-            value=self.config["acq_config"]["AO"]["exposure_ms"],
-            min=2,
-            max=1000,
-            connect_to_fn=self.update_config,
-        )
-
-        self.spbx_ao_mirror_range = self.create_dbspinbox(
-            value=int(self.config["acq_config"]["AO"]["image_mirror_range_um"]),
-            min=5,
-            max=250,
-            connect_to_fn=self.update_config,
-        )
-
-        self.cmbx_ao_mode = self.create_combobox(
-            items=self.config["OPM"]["ao_modes"],
-            width=125,
-            current=self.config["acq_config"]["AO"]["ao_mode"],
-            connect_to_fn=self.update_config,
-        )
-
-        self.cmbx_ao_starting_correction = self.create_combobox(
-            items=self.config["OPM"]["ao_mirror_states"],
-            width=125,
-            current=self.config["acq_config"]["AO"]["starting_correction"],
-            connect_to_fn=self.update_config,
-        )
-
-        self.cmbx_ao_sequential_correction = self.create_combobox(
-            items=SEQUENTIAL_CORRECTIONS,
-            width=290,
-            current=self.config["acq_config"]["AO"]["sequential_correction"],
-            connect_to_fn=self.update_config,
+        self.cmbx_ao_starting_correction = combo(
+            "starting_correction", "Starting correction:", items=opm["ao_mirror_states"]
         )
         self.cmbx_ao_starting_correction.setToolTip(
             "Changing this selection immediately applies the correction to the mirror. "
             "Also use it as the starting correction for acquisition AO."
+        )
+        self.cmbx_ao_sequential_correction = combo(
+            "sequential_correction",
+            "Sequential correction:",
+            items=SEQUENTIAL_CORRECTIONS,
+            width=290,
         )
         self.cmbx_ao_sequential_correction.setToolTip(
             "Reuse the starting correction, chain completed AO results within this "
             "acquisition, or use the matching position from the preceding Z layer. "
             "Previous-Z history starts afresh at each timepoint."
         )
-
-        self.cmbx_ao_metric = self.create_combobox(
-            items=self.config["OPM"]["ao_metrics"],
-            width=125,
-            current=self.config["acq_config"]["AO"]["metric"],
-            connect_to_fn=self.update_config,
+        self.cmbx_ao_mode = combo("ao_mode", "AO mode:", items=opm["ao_modes"])
+        self.cmbx_ao_metric = combo("metric", "Metric:", items=opm["ao_metrics"])
+        self.cmbx_ao_accept = combo(
+            "metric_acceptance", "AO Metric Accept:", items=opm["ao_comparison_mode"]
         )
-
-        self.cmbx_ao_accept = self.create_combobox(
-            items=self.config["OPM"]["ao_comparison_mode"],
-            width=125,
-            current=self.config["acq_config"]["AO"]["metric_acceptance"],
-            connect_to_fn=self.update_config,
+        self.cmbx_ao_modes = combo(
+            "modes_to_optimize", "Modes to Opt.:", items=opm["ao_modes_to_optimize"]
         )
-
-        self.cmbx_ao_modes = self.create_combobox(
-            items=self.config["OPM"]["ao_modes_to_optimize"],
-            width=125,
-            current=self.config["acq_config"]["AO"]["modes_to_optimize"],
-            connect_to_fn=self.update_config,
+        self.cmbx_ao_daq_mode = combo("daq_mode", "DAQ mode:", items=opm["daq_modes"])
+        self.cmbx_ao_active_channel = combo(
+            "active_channel_id", "Active Channel", items=opm["channel_ids"], width=80
         )
-
-        self.cmbx_ao_daq_mode = self.create_combobox(
-            items=self.config["OPM"]["daq_modes"],
-            width=125,
-            current=self.config["acq_config"]["AO"]["daq_mode"],
-            connect_to_fn=self.update_config,
+        self.spbx_active_channel_power = decimal(
+            "active_channel_power", "Laser power (%):"
         )
-
-        self.spbx_num_iterations = self.create_spinbox(
-            value=self.config["acq_config"]["AO"]["num_iterations"],
-            min=1,
-            max=MAX_AO_ITERATIONS,
-            connect_to_fn=self.update_config,
+        self.spbx_ao_exposure = decimal(
+            "exposure_ms", "Exposure (ms):", min=2, max=1000
         )
-
-        self.spbx_num_mode_samples = self.create_spinbox(
-            value=self.config["acq_config"]["AO"]["num_mode_samples"],
-            min=3,
-            max=10,
-            connect_to_fn=self.update_config,
+        self.spbx_ao_mirror_range = decimal(
+            "image_mirror_range_um",
+            "Projection/Image mirror range (µ):",
+            value=int(ao["image_mirror_range_um"]),
+            min=5,
+            max=250,
         )
-
-        self.spbx_mode_delta = self.create_dbspinbox(
-            value=self.config["acq_config"]["AO"]["mode_delta"],
-            max=1.0,
-            interval=0.01,
-            precision=2,
-            connect_to_fn=self.update_config,
+        self.spbx_num_iterations = spin(
+            "num_iterations", "Number of iterations:", min=1, max=MAX_AO_ITERATIONS
         )
-
-        self.spbx_mode_alpha = self.create_dbspinbox(
-            value=self.config["acq_config"]["AO"]["mode_alpha"],
-            max=1.0,
-            precision=2,
-            interval=0.1,
-            connect_to_fn=self.update_config,
+        self.spbx_num_mode_samples = spin(
+            "num_mode_samples", "Number of Samples:", min=3, max=10
         )
-
-        self.spbx_metric_precision = self.create_spinbox(
-            value=self.config["acq_config"]["AO"]["metric_precision"],
-            max=10,
-            connect_to_fn=self.update_config,
+        self.spbx_mode_delta = decimal(
+            "mode_delta", "Initial mode delta:", max=1.0, interval=0.01, precision=2
         )
-
-        self.spbx_averaged_frames = self.create_spinbox(
-            value=self.config["acq_config"]["AO"]["num_averaged_frames"],
-            min=1,
-            max=100,
-            connect_to_fn=self.update_config,
+        self.spbx_mode_alpha = decimal(
+            "mode_alpha", "Mode range alpha:", max=1.0, interval=0.1, precision=2
         )
-
-        self.spbx_alignment_refocus = self.create_spinbox(
-            value=self.config["acq_config"]["AO"]["alignment_refocus_every_n_modes"],
-            min=0,
+        self.spbx_metric_precision = spin(
+            "metric_precision", "Metric precision:", max=10
+        )
+        self.spbx_averaged_frames = spin(
+            "num_averaged_frames", "Averaged frames:", min=1, max=100
+        )
+        self.spbx_alignment_refocus = spin(
+            "alignment_refocus_every_n_modes",
+            "Alignment: refocus every N modes:",
             max=1000,
-            connect_to_fn=self.update_config,
         )
         self.spbx_alignment_refocus.setSpecialValueText("Off")
         self.spbx_alignment_refocus.setToolTip(
@@ -360,101 +334,27 @@ class OPMSettingsV2(QWidget):
             "Run O2-O3 autofocus after every N attempted modes, before the next mode. "
             "Uses current illumination and exposure; no shutter control."
         )
-
-        self.spbx_num_scan_positions = self.create_spinbox(
-            value=self.config["acq_config"]["AO"]["num_scan_positions"],
+        self.spbx_num_scan_positions = spin(
+            "num_scan_positions",
+            "AO grid scan axis positions:",
             min=MIN_AO_POSITIONS,
             max=MAX_AO_POSITIONS,
-            connect_to_fn=self.update_config,
         )
-        self.spbx_num_tile_positions = self.create_spinbox(
-            value=self.config["acq_config"]["AO"]["num_tile_positions"],
+        self.spbx_num_tile_positions = spin(
+            "num_tile_positions",
+            "AO grid tile axis positions:",
             min=MIN_AO_POSITIONS,
             max=MAX_AO_POSITIONS,
-            connect_to_fn=self.update_config,
         )
-
-        self.cmbx_ao_camera_mode = self.create_combobox(
-            ["on", "off"],
-            current=self.config["acq_config"]["AO"]["lightsheet_mode"],
-            connect_to_fn=self.update_config,
+        self.cmbx_ao_camera_mode = combo(
+            "lightsheet_mode", "LS camera mode:", items=["on", "off"], width=80
         )
-
-        self.spbx_readout_time = self.create_dbspinbox(
-            value=self.config["acq_config"]["AO"]["readout_ms"],
+        self.spbx_readout_time = decimal(
+            "readout_ms",
+            "LS camera readout time (ms):",
             min=MIN_READOUT_MS,
             max=MAX_READOUT_MS,
             precision=3,
-            interval=1,
-            connect_to_fn=self.update_config,
-        )
-
-        self.group_ao_main = QGroupBox("AO optimization settings")
-        self.layout_ao_main = QFormLayout(self.group_ao_main)
-        self.layout_ao_main.addRow(
-            "Starting correction:", self.cmbx_ao_starting_correction
-        )
-        self.layout_ao_main.addRow(
-            "Sequential correction:", self.cmbx_ao_sequential_correction
-        )
-        self.layout_ao_main.addRow("AO mode:", self.cmbx_ao_mode)
-        self.layout_ao_main.addRow("Metric:", self.cmbx_ao_metric)
-        self.layout_ao_main.addRow("AO Metric Accept:", self.cmbx_ao_accept)
-        self.layout_ao_main.addRow("Modes to Opt.:", self.cmbx_ao_modes)
-        self.layout_ao_main.addRow("DAQ mode:", self.cmbx_ao_daq_mode)
-        self.layout_ao_main.addRow("Active Channel", self.cmbx_ao_active_channel)
-        self.layout_ao_main.addRow("Laser power (%):", self.spbx_active_channel_power)
-        self.layout_ao_main.addRow("Exposure (ms):", self.spbx_ao_exposure)
-        self.layout_ao_main.addRow(
-            "Projection/Image mirror range (µ):", self.spbx_ao_mirror_range
-        )
-        self.layout_ao_main.addRow("Number of iterations:", self.spbx_num_iterations)
-        self.layout_ao_main.addRow("Number of Samples:", self.spbx_num_mode_samples)
-        self.layout_ao_main.addRow("Initial mode delta:", self.spbx_mode_delta)
-        self.layout_ao_main.addRow("Mode range alpha:", self.spbx_mode_alpha)
-        self.layout_ao_main.addRow("Metric precision:", self.spbx_metric_precision)
-        self.layout_ao_main.addRow("Averaged frames:", self.spbx_averaged_frames)
-        self.layout_ao_main.addRow(
-            "Alignment: refocus every N modes:", self.spbx_alignment_refocus
-        )
-        self.layout_ao_main.addRow(
-            "AO grid scan axis positions:", self.spbx_num_scan_positions
-        )
-        self.layout_ao_main.addRow(
-            "AO grid tile axis positions:", self.spbx_num_tile_positions
-        )
-        self.layout_ao_main.addRow("LS camera mode:", self.cmbx_ao_camera_mode)
-        self.layout_ao_main.addRow(
-            "LS camera readout time (ms):", self.spbx_readout_time
-        )
-
-        self.widgets.update(
-            {
-                "AO": {
-                    "metric": self.cmbx_ao_metric,
-                    "modes_to_optimize": self.cmbx_ao_modes,
-                    "metric_acceptance": self.cmbx_ao_accept,
-                    "mode_delta": self.spbx_mode_delta,
-                    "mode_alpha": self.spbx_mode_alpha,
-                    "num_iterations": self.spbx_num_iterations,
-                    "num_mode_samples": self.spbx_num_mode_samples,
-                    "num_scan_positions": self.spbx_num_scan_positions,
-                    "num_tile_positions": self.spbx_num_tile_positions,
-                    "image_mirror_range_um": self.spbx_ao_mirror_range,
-                    "active_channel_id": self.cmbx_ao_active_channel,
-                    "active_channel_power": self.spbx_active_channel_power,
-                    "exposure_ms": self.spbx_ao_exposure,
-                    "ao_mode": self.cmbx_ao_mode,
-                    "daq_mode": self.cmbx_ao_daq_mode,
-                    "metric_precision": self.spbx_metric_precision,
-                    "starting_correction": self.cmbx_ao_starting_correction,
-                    "sequential_correction": self.cmbx_ao_sequential_correction,
-                    "lightsheet_mode": self.cmbx_ao_camera_mode,
-                    "readout_ms": self.spbx_readout_time,
-                    "num_averaged_frames": self.spbx_averaged_frames,
-                    "alignment_refocus_every_n_modes": self.spbx_alignment_refocus,
-                }
-            }
         )
 
     def _create_mode_settings(self) -> None:
@@ -462,7 +362,7 @@ class OPMSettingsV2(QWidget):
         self.cmbx_opm_mode = self.create_combobox(
             items=self.config["OPM"]["imaging_modes"],
             width=125,
-            current=self.config["acq_config"]["opm_mode"],
+            value=self.config["acq_config"]["opm_mode"],
             connect_to_fn=self.update_config,
         )
         self.layout_opm_mode = QHBoxLayout()
@@ -472,7 +372,7 @@ class OPMSettingsV2(QWidget):
         self.cmbx_laser_mode = self.create_combobox(
             items=[INTERLEAVED, *SIMULTANEOUS_PRESETS],
             width=210,
-            current=self.config["acq_config"]["DAQ"]["laser_mode"],
+            value=self.config["acq_config"]["DAQ"]["laser_mode"],
             connect_to_fn=self.update_config,
         )
         self.cmbx_laser_mode.setToolTip(
@@ -487,7 +387,7 @@ class OPMSettingsV2(QWidget):
         self.cmbx_o2o3_mode = self.create_combobox(
             items=self.config["OPM"]["autofocus_frequencies"],
             width=125,
-            current=self.config["acq_config"]["o2o3_mode"],
+            value=self.config["acq_config"]["o2o3_mode"],
             connect_to_fn=self.update_config,
         )
         self.layout_o2o3_mode = QHBoxLayout()
@@ -530,7 +430,7 @@ class OPMSettingsV2(QWidget):
         self.cmbx_fluidics_mode = self.create_combobox(
             items=self.config["OPM"]["fluidics_modes"],
             width=125,
-            current=self.config["acq_config"]["fluidics"],
+            value=self.config["acq_config"]["fluidics"],
             connect_to_fn=self.update_config,
         )
         self.layout_fluidics_mode = QHBoxLayout()
@@ -539,7 +439,7 @@ class OPMSettingsV2(QWidget):
 
         self.cmbx_laser_blanking = self.create_combobox(
             items=["on", "off"],
-            current=(
+            value=(
                 "on" if self.config["acq_config"]["DAQ"]["laser_blanking"] else "off"
             ),
             connect_to_fn=self.update_config,
@@ -620,7 +520,6 @@ class OPMSettingsV2(QWidget):
             max=250,
             precision=2,
             interval=0.1,
-            connect_to_fn=self.update_mirror_scan_range,
         )
         self.layout_mirror_image_range = QHBoxLayout()
         self.layout_mirror_image_range.addWidget(QLabel("Mirror scan range (\u00b5m):"))
@@ -731,7 +630,12 @@ class OPMSettingsV2(QWidget):
         self.spbx_proj_image_range = self.create_dbspinbox(
             value=self.config["acq_config"]["DAQ"]["scan_range_um"],
             max=250,
-            connect_to_fn=self.update_projection_scan_range,
+        )
+        self.spbx_mirror_image_range.valueChanged.connect(
+            partial(self._sync_scan_range, self.spbx_proj_image_range)
+        )
+        self.spbx_proj_image_range.valueChanged.connect(
+            partial(self._sync_scan_range, self.spbx_mirror_image_range)
         )
         self.layout_proj_image_range = QHBoxLayout()
         self.layout_proj_image_range.addWidget(
@@ -751,6 +655,8 @@ class OPMSettingsV2(QWidget):
         self.group_scan_settings = QGroupBox("Scan Settings")
         self.group_scan_settings.setLayout(self.layout_scan_settings)
 
+    def _create_camera_settings(self) -> None:
+        """Build camera ROI controls."""
         self.spbx_roi_crop_x = self.create_dbspinbox(
             value=self.config["acq_config"]["camera_roi"]["crop_x"],
             max=2000,
@@ -762,8 +668,6 @@ class OPMSettingsV2(QWidget):
             connect_to_fn=self.update_config,
         )
 
-    def _create_camera_settings(self) -> None:
-        """Build camera ROI controls."""
         self.spbx_roi_center_x = self.create_dbspinbox(
             value=self.config["acq_config"]["camera_roi"]["center_x"],
             max=2000,
@@ -940,28 +844,18 @@ class OPMSettingsV2(QWidget):
         with QSignalBlocker(slider):
             slider.setValue(round(spinbox.value()))
 
-    def update_mirror_scan_range(self, *_: object) -> None:
-        """Copy the mirror range into projection settings and save changes.
+    def _sync_scan_range(self, target: QDoubleSpinBox, value: float) -> None:
+        """Copy a scan range into its companion control and save the change.
 
         Parameters
         ----------
-        *_ : object
-            Unused Qt signal arguments.
+        target : QDoubleSpinBox
+            Companion mirror or projection range control.
+        value : float
+            Range selected in the other control, in micrometers.
         """
-        with QSignalBlocker(self.spbx_proj_image_range):
-            self.spbx_proj_image_range.setValue(self.spbx_mirror_image_range.value())
-        self.update_config()
-
-    def update_projection_scan_range(self, *_: object) -> None:
-        """Copy the projection range into mirror settings and save changes.
-
-        Parameters
-        ----------
-        *_ : object
-            Unused Qt signal arguments.
-        """
-        with QSignalBlocker(self.spbx_mirror_image_range):
-            self.spbx_mirror_image_range.setValue(self.spbx_proj_image_range.value())
+        with QSignalBlocker(target):
+            target.setValue(value)
         self.update_config()
 
     # Methods to update acquisition channel states

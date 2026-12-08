@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from pymmcore_gui._qt.QtCore import Qt
-from pymmcore_gui._qt.QtWidgets import QComboBox, QDoubleSpinBox, QSpinBox
+from pymmcore_gui._qt.QtWidgets import QComboBox, QDoubleSpinBox, QFormLayout, QSpinBox
 from tests._fixtures import channel_widgets
 
 from opm_v2._app import OPMAppController
@@ -279,6 +279,13 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
     assert settings.spbx_num_tile_positions.value() == 4
     assert settings.spbx_stage_image_range.value() == 321.0
     assert settings.spbx_scan_step_size.value() == 1.25
+    form = settings.layout_ao_main
+    fields = [
+        form.itemAt(row, QFormLayout.ItemRole.FieldRole).widget()
+        for row in range(form.rowCount())
+    ]
+    assert len(fields) == len(settings.widgets["AO"])
+    assert set(fields) == set(settings.widgets["AO"].values())
 
     persisted = _read_config(config_path)
     assert persisted["acq_config"]["DAQ"]["channel_states"] == [
