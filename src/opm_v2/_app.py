@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from typing import Any
 
     from pymmcore_gui._qt.QtAds import CDockWidget
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 
 import json
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
@@ -838,7 +839,7 @@ def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
     controller = _stage_explorer_controller(stage_explorer)
     if controller is None:
         return
-    if controller._acquisition_is_running():
+    if controller._acquisition_is_running() or controller._opm_acquisition_active:
         return
     selected_rois = stage_explorer.roi_manager.selected_rois()
     if not selected_rois:
@@ -869,32 +870,26 @@ def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
         controller.warning("STAGE EXPLORER PREVIEW", str(exc))
         return
 
-    controller.data_handler = None
-    controller.opm_engine.set_config(controller.config)
-    controller.suspend_live_preview_for_mda()
-    controller.opm_settings_widget.set_acquisition_running(True)
-    controller.opm_settings_widget.stop_button.setEnabled(False)
     scratch_count = len(controller._stage_explorer_scratch_dirs)
     try:
-        _prepare_stage_explorer_blended_preview(stage_explorer)
-        stage_explorer.set_mda_capture_active(True)
-        scratch_output = _stage_explorer_scratch_output(controller)
-        controller.info(
-            "STAGE EXPLORER STORAGE",
-            f"Disk-backed scratch: {scratch_output.root_path}",
-        )
-        controller._opm_mda_thread = controller.mmc.run_mda(
-            sequence, output=scratch_output
-        )
+        with controller._mda_handoff(None, opm_acquisition=False):
+            _prepare_stage_explorer_blended_preview(stage_explorer)
+            stage_explorer.set_mda_capture_active(True)
+            scratch_output = _stage_explorer_scratch_output(controller)
+            controller.info(
+                "STAGE EXPLORER STORAGE",
+                f"Disk-backed scratch: {scratch_output.root_path}",
+            )
+            controller._opm_mda_thread = controller.mmc.run_mda(
+                sequence, output=scratch_output
+            )
     except Exception as exc:
         stage_explorer.set_mda_capture_active(False)
-        try:
-            controller.opm_nidaq.reset_outputs()
-        finally:
-            controller.opm_settings_widget.set_acquisition_idle()
-            controller.restore_live_preview_after_mda(force=True)
-            if len(controller._stage_explorer_scratch_dirs) > scratch_count:
-                controller._stage_explorer_scratch_dirs.pop().cleanup()
+        if len(controller._stage_explorer_scratch_dirs) > scratch_count:
+            controller._cleanup(
+                "remove failed preview scratch data",
+                controller._stage_explorer_scratch_dirs.pop().cleanup,
+            )
         controller.warning("STAGE EXPLORER PREVIEW", str(exc))
 
 
@@ -1353,11 +1348,11 @@ class OPMAppController:
             QTimer.singleShot(0, self.win.close)
 
     def _cleanup(self, label: str, callback: Callable[..., Any]) -> None:
-        """Run one best-effort shutdown operation without skipping later ones."""
+        """Run one best-effort resource cleanup without skipping later ones."""
         try:
             callback()
         except Exception as exc:
-            self.warning("OPM SHUTDOWN WARNING", f"{label}: {exc}")
+            self.warning("OPM CLEANUP WARNING", f"{label}: {exc}")
 
     def shutdown(self) -> None:
         """Release every application-owned resource exactly once."""
@@ -1912,7 +1907,6 @@ class OPMAppController:
 
     def suspend_live_preview_for_mda(self) -> None:
         """Prevent the live preview timer from consuming MDA camera frames."""
-        self.restore_live_preview_after_mda()
         if self.mmc.isSequenceRunning():
             self.mmc.stopSequenceAcquisition()
         self._live_exposure_before_mda = self.mmc.getExposure()
@@ -1987,8 +1981,12 @@ class OPMAppController:
 
         preview = self._suspended_live_preview
         if preview is not None:
-            self.mmc.events.sequenceAcquisitionStarted.connect(
-                preview._on_streaming_start
+            self._cleanup(
+                "reconnect live preview",
+                partial(
+                    self.mmc.events.sequenceAcquisitionStarted.connect,
+                    preview._on_streaming_start,
+                ),
             )
         for control, enabled in self._suspended_hardware_controls.items():
             try:
@@ -2001,6 +1999,93 @@ class OPMAppController:
         self._suspended_hardware_controls.clear()
         self._opm_mda_thread = None
         self._set_stage_explorer_position_polling(True)
+
+    @contextmanager
+    def _mda_handoff(
+        self, handler: OpmDataHandler | None, *, opm_acquisition: bool
+    ) -> Iterator[None]:
+        """Transfer hardware ownership to one MDA, rolling back a failed dispatch.
+
+        Parameters
+        ----------
+        handler : OpmDataHandler or None
+            Writer for a saved OPM acquisition; previews and immediate AO have
+            no OPM image writer.
+        opm_acquisition : bool
+            Use OPM viewer updates and cooperative STOP rather than the native
+            Stage Explorer preview lifecycle.
+
+        Yields
+        ------
+        None
+            Hardware and controls prepared for the caller to dispatch its MDA.
+        """
+        # A finished worker may still be awaiting the GUI timer's cleanup.
+        # Finalize its writer before replacing it with the next acquisition's.
+        self.restore_live_preview_after_mda()
+        self.data_handler = handler
+        try:
+            self.opm_engine.set_config(self.config)
+            self.opm_engine.set_tile_retry_prepare(
+                handler.prepare_tile_retry if handler is not None else None
+            )
+            if handler is not None:
+                handler.set_finish_reason_getter(
+                    lambda: self.mmc.mda.status.finish_reason
+                )
+            self.suspend_live_preview_for_mda()
+            self.opm_engine.clear_safe_stop()
+            if opm_acquisition:
+                self._set_acquisition_view_updates(False)
+                self._opm_acquisition_active = True
+            self.opm_settings_widget.set_acquisition_running(True)
+            self.opm_settings_widget.stop_button.setEnabled(opm_acquisition)
+            yield
+        except Exception as exc:
+            self._rollback_mda_handoff(exc, opm_acquisition=opm_acquisition)
+            raise
+
+    def _rollback_mda_handoff(self, error: Exception, *, opm_acquisition: bool) -> None:
+        """Release hardware, writer, and controls after a dispatch failure.
+
+        Parameters
+        ----------
+        error : Exception
+            Exception that prevented the acquisition from starting.
+        opm_acquisition : bool
+            Whether OPM-specific viewer updates were suspended for the dispatch.
+        """
+        if self.mmc.isSequenceRunning():
+            self._cleanup(
+                "stop failed dispatch camera", self.mmc.stopSequenceAcquisition
+            )
+        self._cleanup("reset failed dispatch DAQ", self.opm_nidaq.reset_outputs)
+        self._cleanup("clear camera buffer", self.mmc.clearCircularBuffer)
+        self._opm_acquisition_active = False
+        self._opm_scan_footprint_active = False
+        self.opm_engine.clear_safe_stop()
+        self.opm_engine.set_tile_retry_prepare(None)
+        if opm_acquisition:
+            self._cleanup(
+                "restore acquisition viewers",
+                partial(self._set_acquisition_view_updates, True),
+            )
+            self._cleanup(
+                "restore Explorer footprint", self.refresh_stage_explorer_footprint
+            )
+        if self.data_handler is not None:
+            self._cleanup(
+                "finalize failed dispatch writer",
+                partial(self.data_handler.abort_dispatch, error),
+            )
+            self.data_handler = None
+        self._cleanup(
+            "restore live controls",
+            partial(self.restore_live_preview_after_mda, force=True),
+        )
+        self._cleanup(
+            "unlock OPM settings", self.opm_settings_widget.set_acquisition_idle
+        )
 
     def set_picard_shutter_open(self, is_open: bool) -> None:
         """Apply a Picard shutter state requested by the settings widget.
@@ -2315,7 +2400,7 @@ class OPMAppController:
 
     def run_opm_acquisition(self) -> None:
         """Prepare the standard MDA plan and dispatch it through OPM controls."""
-        if self._acquisition_is_running():
+        if self._acquisition_is_running() or self._opm_acquisition_active:
             return
         # Capture the visible controls synchronously at the Run boundary.  The
         # normal settings-changed signal also keeps this snapshot current, but
@@ -2392,6 +2477,8 @@ class OPMAppController:
         output : Path, str, or None
             Requested MDA output or ``"memory"`` for an in-memory acquisition.
         """
+        if self._acquisition_is_running() or self._opm_acquisition_active:
+            return
         self.update_config_snapshot(self.opm_settings_widget.acquisition_snapshot())
         opm_mode = self.config["acq_config"]["opm_mode"]
         ao_mode = self.config["acq_config"]["AO"]["ao_mode"]
@@ -2428,36 +2515,28 @@ class OPMAppController:
             )
             return
 
-        if output:
-            output = self.timestamped_output_path(output)
-
         if ("none" not in fluidics_mode) and not optimize_now:
             if not self.confirm_fluidics_ready():
                 return
             self.info("FLUIDICS ACCEPTED", "ESI sequence confirmed by user")
 
-        self.debug(
-            "OPM ACQUISITION SETTINGS",
-            f"OPM mode: {opm_mode}",
-            f"AO mode: {ao_mode}",
-            f"O2O3 mode: {o2o3_mode}",
-            f"Fluidics mode: {fluidics_mode}",
-            f"Output path: {output}",
-        )
-
         try:
+            if output and not optimize_now:
+                output = self.timestamped_output_path(output)
+            self.debug(
+                "OPM ACQUISITION SETTINGS",
+                f"OPM mode: {opm_mode}",
+                f"AO mode: {ao_mode}",
+                f"O2O3 mode: {o2o3_mode}",
+                f"Fluidics mode: {fluidics_mode}",
+                f"Output path: {output}",
+            )
             opm_events, handler = self.create_opm_events(optimize_now, opm_mode, output)
-        except ValueError as exc:
+        except (ValueError, RuntimeError, OSError) as exc:
             self.warning("ACQUISITION NOT STARTED", str(exc))
             return
-        self.data_handler = handler
-        if handler is not None:
-            handler.set_finish_reason_getter(lambda: self.mmc.mda.status.finish_reason)
-            self.opm_engine.set_tile_retry_prepare(handler.prepare_tile_retry)
-        else:
-            self.opm_engine.set_tile_retry_prepare(None)
 
-        if opm_events is None:
+        if not opm_events:
             self.warning("ACQUISITION NOT STARTED", "OPM events are empty")
             return
 
@@ -2467,30 +2546,11 @@ class OPMAppController:
             f"Handler: {handler}",
             "Engine: OPMEngineV2",
         )
-        self.opm_engine.set_config(self.config)
-        self.suspend_live_preview_for_mda()
-        self.opm_engine.clear_safe_stop()
-        # Disable follow mode before dispatch as well as in sequenceStarted.  The
-        # latter is required because pymmcore-gui enables it while creating the
-        # new viewer.
-        self._set_acquisition_view_updates(False)
-        self._opm_acquisition_active = True
-        self.opm_settings_widget.set_acquisition_running(True)
         try:
-            self._opm_mda_thread = self.mmc.run_mda(opm_events, output=handler)
-        except Exception:
-            self._opm_acquisition_active = False
-            self._opm_scan_footprint_active = False
-            self._set_acquisition_view_updates(True)
-            self.refresh_stage_explorer_footprint()
-            self.opm_engine.clear_safe_stop()
-            self.opm_engine.set_tile_retry_prepare(None)
-            self.opm_settings_widget.set_acquisition_idle()
-            self.restore_live_preview_after_mda(force=True)
-            if handler is not None:
-                handler.close()
-                self.data_handler = None
-            raise
+            with self._mda_handoff(handler, opm_acquisition=True):
+                self._opm_mda_thread = self.mmc.run_mda(opm_events, output=handler)
+        except Exception as exc:
+            self.warning("ACQUISITION NOT STARTED", str(exc))
 
     def timestamped_output_path(self, output: Path) -> Path:
         """Create a timestamped OPM acquisition output path.

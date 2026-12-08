@@ -567,6 +567,19 @@ class OpmDataHandler:
         """Finalize after the MDA worker exits if its terminal callback was lost."""
         self._finish()
 
+    def abort_dispatch(self, error: Exception) -> None:
+        """Close a prepared writer and terminate its manifest after dispatch fails.
+
+        Parameters
+        ----------
+        error : Exception
+            Failure that prevented the MDA worker from starting.
+        """
+        try:
+            self.close()
+        finally:
+            self._publish_terminal("errored", error=str(error), phase="dispatch")
+
     def _finish(self, reason: str | None = None) -> None:
         """Close storage and record the terminal outcome.
 
@@ -627,6 +640,13 @@ class OpmDataHandler:
     def _publish_terminal(self, event: str, **diagnostics: Any) -> None:
         """Publish one terminal lifecycle event when sidecars are enabled."""
         if self._publisher is not None:
+            # A valid manifest may exist before the runner emits sequenceStarted.
+            # Preserve the started/terminal log contract even on early failure.
+            self._publisher.started(
+                frames_expected=self._frame_count,
+                data_path=self.path.name,
+                sequence_started=False,
+            )
             self._publisher.terminal(
                 event,
                 frames_saved=self._next_frame,

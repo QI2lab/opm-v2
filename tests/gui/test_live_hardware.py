@@ -437,6 +437,55 @@ def test_stage_explorer_dispatch_failure_releases_hardware(
     live.trigger()
 
 
+@pytest.mark.parametrize("failure_phase", ["suspend", "dispatch"])
+def test_saved_dispatch_failure_rolls_back_the_complete_handoff(
+    live_microscope, qtbot, monkeypatch, caplog, workspace_tmp_path, failure_phase
+):
+    controller, devices = live_microscope
+    output = workspace_tmp_path / "handoff.ome.zarr"
+    settings = _prepare_mirror_acquisition(controller, output)
+    live = controller.win.get_action(CoreAction.TOGGLE_LIVE)
+    _next_frame(devices, qtbot, live.trigger)
+    assert devices.daq.running()
+    suspend = controller.suspend_live_preview_for_mda
+
+    def reject_suspend():
+        suspend()
+        raise RuntimeError("mock handoff failure")
+
+    def reject_dispatch(*_args, **_kwargs):
+        assert not live.isEnabled()
+        raise RuntimeError("mock handoff failure")
+
+    with monkeypatch.context() as patch:
+        if failure_phase == "suspend":
+            patch.setattr(controller, "suspend_live_preview_for_mda", reject_suspend)
+        else:
+            patch.setattr(devices.core, "run_mda", reject_dispatch)
+        qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+
+    assert "mock handoff failure" in caplog.text
+    assert controller.data_handler is None
+    assert controller.opm_engine._tile_retry_prepare is None
+    assert controller._opm_mda_thread is None and not controller._opm_acquisition_active
+    assert not devices.core.isSequenceRunning()
+    assert not devices.daq.running() and not devices.drivers.daq.digital.any()
+    assert live.isEnabled() and settings.run_button.isEnabled()
+    assert not settings.stop_button.isEnabled()
+    (log_path,) = workspace_tmp_path.glob("*_handoff/handoff.log.jsonl")
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert [record["event"] for record in records] == ["started", "errored"]
+    assert records[0]["sequence_started"] is False
+    assert records[-1]["phase"] == "dispatch"
+    assert records[-1]["frames_saved"] == 0
+    assert records[-1]["error"] == "mock handoff failure"
+    assert _next_frame(devices, qtbot, live.trigger).clocked
+    run_saved_acquisition(
+        controller, qtbot, MDASequence(stage_positions=[(0, 0, 0)]), output
+    )
+    assert len(devices.frames) == 2
+
+
 def test_saved_mirror_slots_are_isolated_from_later_acquisitions_and_preview(
     live_microscope, qtbot, workspace_tmp_path, monkeypatch
 ):

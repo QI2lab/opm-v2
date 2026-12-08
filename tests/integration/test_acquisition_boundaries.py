@@ -1,6 +1,7 @@
 """Drive acquisition refusal, cooperative STOP, and hardware errors through Qt."""
 
 import json
+from copy import deepcopy
 
 import numpy as np
 import pytest
@@ -103,6 +104,7 @@ def test_stop_finishes_the_active_image_block_only(
     assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
 
 
+@pytest.mark.parametrize("next_dispatch", [False, True])
 def test_writer_finalizes_when_upstream_relay_stops_before_terminal_callback(
     mock_app,
     mock_microscope,
@@ -112,6 +114,7 @@ def test_writer_finalizes_when_upstream_relay_stops_before_terminal_callback(
     camera_frame_recorder,
     read_tensorstore_array,
     monkeypatch,
+    next_dispatch,
 ):
     """Force the relay's actual lost-final-notification ordering without skipping writes."""
     controller, _ = mock_app(opm_config_factory(mode="mirror"))
@@ -124,15 +127,40 @@ def test_writer_finalizes_when_upstream_relay_stops_before_terminal_callback(
         assert not relay.is_alive()
 
     monkeypatch.setattr(MDARelayThread, "stop", stop_and_wait)
-    run_saved_acquisition(
-        controller,
-        qtbot,
-        MDASequence(stage_positions=[(0, 0, 0)]),
-        workspace_tmp_path / "relay.ome.zarr",
-    )
-    handler = controller.data_handler
-    camera_frame_recorder.assert_matches_dataset(handler.path, read_tensorstore_array)
-    assert len(devices.frames) == 4
+    sequence = MDASequence(stage_positions=[(0, 0, 0)])
+    output = workspace_tmp_path / "relay.ome.zarr"
+    if next_dispatch:
+        # Model a user dispatching again before the fallback cleanup timer fires.
+        controller._mda_state_timer.stop()
+        controller.mda_widget.setValue(sequence)
+        controller.mda_widget.save_info.setValue(output)
+        settings = controller.opm_settings_widget
+        with qtbot.waitSignal(
+            controller.mmc.mda.events.sequenceFinished, timeout=30000
+        ):
+            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+        worker = controller._opm_mda_thread
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+        handler = controller.data_handler
+        assert not handler.is_finalized
+        first_frames = deepcopy(camera_frame_recorder)
+        controller.mda_widget.save_info.setValue(workspace_tmp_path / "next.ome.zarr")
+        with wait_for_acquisition(controller, qtbot):
+            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+            assert handler.is_finalized
+            assert controller.data_handler is not handler
+            controller._mda_state_timer.start()
+        assert controller.data_handler.is_finalized
+        first_frames.assert_matches_dataset(handler.path, read_tensorstore_array)
+        assert len(devices.frames) == 8
+    else:
+        run_saved_acquisition(controller, qtbot, sequence, output)
+        handler = controller.data_handler
+        camera_frame_recorder.assert_matches_dataset(
+            handler.path, read_tensorstore_array
+        )
+        assert len(devices.frames) == 4
     records = [
         json.loads(line)
         for line in (handler.path.parent / "relay.log.jsonl").read_text().splitlines()
