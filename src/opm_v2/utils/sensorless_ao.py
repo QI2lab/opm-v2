@@ -11,12 +11,10 @@ import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from time import sleep
 from typing import TYPE_CHECKING
 
 import numpy as np
 import zarr
-from pymmcore_plus import CMMCorePlus
 from scipy.fft import dct
 from scipy.ndimage import center_of_mass, laplace
 from scipy.optimize import curve_fit
@@ -37,15 +35,12 @@ if TYPE_CHECKING:
     from typing import Any
 
     from numpy.typing import NDArray
+    from pymmcore_plus import CMMCorePlus
 
+    from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
     from opm_v2.utils.ao_policy import AOCorrectionHistory
 
-try:
-    from opm_v2.hardware.AOMirror import AOMirror
-    from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
-except Exception:
-    AOMirror = None
-    OPMNIDAQ = None
+from opm_v2.hardware.AOMirror import AOMirror
 
 DEBUGGING = True
 
@@ -107,40 +102,6 @@ spherical_modes_first = [
     30,
     31,
 ]
-all_modes = [
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    9,
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
-    17,
-    18,
-    19,
-    20,
-    21,
-    22,
-    23,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-]
 stationary_modes = [
     3,
     4,
@@ -172,7 +133,6 @@ stationary_modes = [
     30,
     31,
 ]
-# all_modes = [0,1,3,4,5,6,8,9,10,11,12,13,17,18,19,20,31,30,29,28,27,26,25,24,23,22]
 all_modes = [2, 3, 4, 5, 6, 7, 2, 10, 11, 14, 15, 2, 16, 30, 31]
 mode_names = [
     "Vert. Tilt",
@@ -781,6 +741,10 @@ def run_ao_optimization(
     alignment_stage_name: str = "MCL NanoDrive Z Stage",
     alignment_refocus_every_n_modes: int = 0,
     stop_requested: Callable[[], bool] | None = None,
+    *,
+    mmc: CMMCorePlus,
+    mirror: AOMirror,
+    daq: OPMNIDAQ,
 ) -> bool:
     """Run sensorless adaptive optics.
 
@@ -839,6 +803,12 @@ def run_ao_optimization(
 
     stop_requested : callable or None
         Cooperative cancellation predicate checked between hardware operations.
+    mmc : CMMCorePlus
+        Camera and stages owned by the acquisition engine.
+    mirror : AOMirror
+        Adaptive optics mirror.
+    daq : OPMNIDAQ
+        Camera-clocked laser and galvo controller.
 
     Returns
     -------
@@ -849,8 +819,6 @@ def run_ao_optimization(
     ------
     ConnectionError
         If DAQ waveform playback stops during image acquisition.
-    ImportError
-        If required hardware controllers are unavailable.
     RuntimeError
         If a starting or candidate metric image cannot be acquired.
     ValueError
@@ -867,13 +835,7 @@ def run_ao_optimization(
     if verbose:
         print("\n+++++++++++      RUNNING SENSORLESS AO      +++++++++++\n")
 
-    if AOMirror is None or OPMNIDAQ is None:
-        raise ImportError("Required hardware modules not available.")
-    opmNIDAQ_local = OPMNIDAQ.instance()
-    AOMirror_local = AOMirror.instance()
-    AOMirror_local.output_path = save_dir_path
-
-    mmc = CMMCorePlus.instance()
+    mirror.output_path = save_dir_path
     # This routine executes the feedback loop behind the AO custom event.  Use
     # the active camera and the Core exposure API; only adapter-specific
     # trigger properties require direct property access.
@@ -889,18 +851,18 @@ def run_ao_optimization(
 
     if "projection" not in daq_mode:
         image_mirror_range_um = None
-    opmNIDAQ_local.stop_waveform_playback()
-    opmNIDAQ_local.clear_tasks()
-    opmNIDAQ_local.set_acquisition_params(
+    daq.stop_waveform_playback()
+    daq.clear_tasks()
+    daq.set_acquisition_params(
         scan_type=daq_mode,
         channel_states=channel_states,
         image_mirror_range_um=image_mirror_range_um,
         laser_blanking=True,
         exposure_ms=exposure_ms,
     )
-    opmNIDAQ_local.generate_waveforms()
-    opmNIDAQ_local.program_daq_waveforms()
-    opmNIDAQ_local.start_waveform_playback()
+    daq.generate_waveforms()
+    daq.program_daq_waveforms()
+    daq.start_waveform_playback()
 
     if not isinstance(modes_to_optimize, str):
         raise ValueError("modes_to_optimize must be a valid string")
@@ -923,22 +885,22 @@ def run_ao_optimization(
             starting_mirror_coefficients,
             dtype=np.float32,
         )
-        if inherited_coefficients.shape != AOMirror_local.current_coeffs.shape:
+        if inherited_coefficients.shape != mirror.current_coeffs.shape:
             raise ValueError(
                 "Inherited AO coefficients do not match the configured mirror modes"
             )
-        AOMirror_local.set_reference_state(starting_reference_state)
-        if not AOMirror_local.set_modal_coefficients(inherited_coefficients.copy()):
-            opmNIDAQ_local.stop_waveform_playback()
+        mirror.set_reference_state(starting_reference_state)
+        if not mirror.set_modal_coefficients(inherited_coefficients.copy()):
+            daq.stop_waveform_playback()
             raise RuntimeError("Failed to apply inherited AO mirror coefficients")
         coefficient_source = starting_coefficients_source or "explicit coefficients"
         starting_state_label = f"{coefficient_source} ({starting_reference_state})"
     else:
-        starting_state_applied = AOMirror_local.apply_correction(starting_mirror_state)
+        starting_state_applied = mirror.apply_correction(starting_mirror_state)
         starting_state_label = starting_mirror_state
 
     if not starting_state_applied:
-        opmNIDAQ_local.stop_waveform_playback()
+        daq.stop_waveform_playback()
         raise RuntimeError("Failed to apply starting AO mirror correction")
 
     if initialization_metadata:
@@ -953,7 +915,7 @@ def run_ao_optimization(
     optimal_coeffs = []
     iteration_start_images = []
     iteration_start_metrics = []
-    starting_coeffs = AOMirror_local.current_coeffs.copy()
+    starting_coeffs = mirror.current_coeffs.copy()
     update_status = []
 
     mode_deltas = [
@@ -997,7 +959,7 @@ def run_ao_optimization(
     try:
         starting_image, starting_metric = _measure_ao_baseline(
             mmc,
-            opmNIDAQ_local,
+            daq,
             metric_to_use,
             num_averaged_frames,
             metric_options,
@@ -1007,10 +969,10 @@ def run_ao_optimization(
         all_images.append(starting_image)
         all_metrics.append(starting_metric)
     except AOCancelled:
-        opmNIDAQ_local.stop_waveform_playback()
+        daq.stop_waveform_playback()
         return False
     except Exception as e:
-        opmNIDAQ_local.stop_waveform_playback()
+        daq.stop_waveform_playback()
         raise RuntimeError(f"Failed to get starting metric: {e}") from e
 
     # Start AO iterations, carrying coefficients forward while remeasuring the
@@ -1037,8 +999,8 @@ def run_ao_optimization(
         # Iterate over modes to optimize
         for mode_index, mode in enumerate(modes_to_optimize):
             if stop_requested is not None and stop_requested():
-                _restore_ao_correction(AOMirror_local, current_coeffs, opmNIDAQ_local)
-                opmNIDAQ_local.stop_waveform_playback()
+                _restore_ao_correction(mirror, current_coeffs, daq)
+                daq.stop_waveform_playback()
                 return False
             completed_modes = len(optimal_metrics)
             if (
@@ -1048,9 +1010,9 @@ def run_ao_optimization(
             ):
                 try:
                     _refocus_ao_alignment(
-                        AOMirror_local,
+                        mirror,
                         mmc,
-                        opmNIDAQ_local,
+                        daq,
                         current_coeffs,
                         completed_modes,
                         stage_name=alignment_stage_name,
@@ -1060,22 +1022,20 @@ def run_ao_optimization(
                         stop_requested=stop_requested,
                     )
                 except AOCancelled:
-                    opmNIDAQ_local.stop_waveform_playback()
+                    daq.stop_waveform_playback()
                     return False
                 except Exception:
-                    opmNIDAQ_local.stop_waveform_playback()
+                    daq.stop_waveform_playback()
                     raise
 
             if mode_index == 0:
                 if k > 0:
-                    _restore_ao_correction(
-                        AOMirror_local, current_coeffs, opmNIDAQ_local
-                    )
+                    _restore_ao_correction(mirror, current_coeffs, daq)
                     try:
                         iteration_start_image, iteration_start_metric = (
                             _measure_ao_baseline(
                                 mmc,
-                                opmNIDAQ_local,
+                                daq,
                                 metric_to_use,
                                 num_averaged_frames,
                                 metric_options,
@@ -1084,10 +1044,10 @@ def run_ao_optimization(
                         )
                         iteration_optimal_metrics = [iteration_start_metric]
                     except AOCancelled:
-                        opmNIDAQ_local.stop_waveform_playback()
+                        daq.stop_waveform_playback()
                         return False
                     except Exception as exc:
-                        opmNIDAQ_local.stop_waveform_playback()
+                        daq.stop_waveform_playback()
                         raise RuntimeError(
                             f"Failed to get starting metric for AO iteration {k + 1}"
                         ) from exc
@@ -1118,9 +1078,9 @@ def run_ao_optimization(
                 try:
                     sample = (
                         _measure_ao_trial(
-                            AOMirror_local,
+                            mirror,
                             mmc,
-                            opmNIDAQ_local,
+                            daq,
                             modal_coeff,
                             current_coeffs,
                             metric_to_use,
@@ -1201,9 +1161,9 @@ def run_ao_optimization(
                 active_coeffs[mode] += optimal_delta
                 try:
                     sample = _measure_ao_trial(
-                        AOMirror_local,
+                        mirror,
                         mmc,
-                        opmNIDAQ_local,
+                        daq,
                         active_coeffs,
                         current_coeffs,
                         metric_to_use,
@@ -1256,10 +1216,10 @@ def run_ao_optimization(
                     selected_coeffs[mode] += selected_delta
                     update = bool(
                         _apply_ao_trial(
-                            AOMirror_local,
+                            mirror,
                             selected_coeffs,
                             current_coeffs,
-                            opmNIDAQ_local,
+                            daq,
                         )
                     )
                     if update:
@@ -1276,12 +1236,12 @@ def run_ao_optimization(
             if update:
                 current_coeffs[mode] += optimal_delta
             else:
-                _restore_ao_correction(AOMirror_local, current_coeffs, opmNIDAQ_local)
+                _restore_ao_correction(mirror, current_coeffs, daq)
                 try:
                     _measure_restored_correction(
-                        AOMirror_local,
+                        mirror,
                         mmc,
-                        opmNIDAQ_local,
+                        daq,
                         metric_to_use,
                         num_averaged_frames,
                         metric_options,
@@ -1297,10 +1257,10 @@ def run_ao_optimization(
                         save_dir_path,
                     )
                 except AOCancelled:
-                    opmNIDAQ_local.stop_waveform_playback()
+                    daq.stop_waveform_playback()
                     return False
                 except Exception as exc:
-                    opmNIDAQ_local.stop_waveform_playback()
+                    daq.stop_waveform_playback()
                     raise RuntimeError(
                         "Failed to verify restored AO correction"
                     ) from exc
@@ -1324,11 +1284,11 @@ def run_ao_optimization(
                 )
 
     # Update the mirror state and positions arrays
-    _restore_ao_correction(AOMirror_local, optimal_coeffs[-1], opmNIDAQ_local)
-    AOMirror_local.update_optimized_array()
+    _restore_ao_correction(mirror, optimal_coeffs[-1], daq)
+    mirror.update_optimized_array()
     if pos_idx is not None:
         try:
-            AOMirror_local.update_positions_array(pos_idx)
+            mirror.update_positions_array(pos_idx)
         except Exception as e:
             print(f"----- Failed to update the AO MIRROR position array ----- \n{e}")
 
@@ -1340,11 +1300,11 @@ def run_ao_optimization(
         )
 
     # Stop the DAQ programming
-    opmNIDAQ_local.stop_waveform_playback()
+    daq.stop_waveform_playback()
 
     if save_dir_path:
         _save_and_plot_ao_run(
-            AOMirror_local,
+            mirror,
             save_dir_path,
             starting_coef_delta,
             metadata,
@@ -2616,6 +2576,9 @@ def run_ao_grid_mapping(
     z_idx: int = 0,
     stop_requested: Callable[[], bool] | None = None,
     *,
+    mmc: CMMCorePlus,
+    mirror: AOMirror,
+    daq: OPMNIDAQ,
     grid_bounds_um: dict,
     tile_bounds_um: NDArray,
     angle_deg: float,
@@ -2656,6 +2619,12 @@ def run_ao_grid_mapping(
 
     stop_requested : callable or None
         Cooperative cancellation predicate checked between grid positions.
+    mmc : CMMCorePlus
+        Camera and stages owned by the acquisition engine.
+    mirror : AOMirror
+        Adaptive optics mirror.
+    daq : OPMNIDAQ
+        Camera-clocked laser and galvo controller.
     grid_bounds_um : dict
         Explicit overall acquisition bounds in laboratory scan X/stage Y, um.
     tile_bounds_um : numpy.ndarray
@@ -2687,8 +2656,6 @@ def run_ao_grid_mapping(
             f"\nAO save directory: {save_dir_path}",
             f"\nNumber of experiment stage positions: {len(stage_positions)}\n",
         )
-    AOMirror_local = AOMirror.instance()
-    mmc = CMMCorePlus.instance()
     if position_indices is None:
         position_indices = list(range(len(stage_positions)))
     if len(position_indices) != len(stage_positions):
@@ -2718,13 +2685,13 @@ def run_ao_grid_mapping(
     ao_grid_wfc_coeffs = np.zeros(
         (
             num_ao_pos,
-            AOMirror_local.positions_modal_array.shape[1],
+            mirror.positions_modal_array.shape[1],
         )
     )
     ao_grid_wfc_positions = np.zeros(
         (
             num_ao_pos,
-            AOMirror_local.positions_voltage_array.shape[1],
+            mirror.positions_voltage_array.shape[1],
         )
     )
     if previous_grid_coefficients is not None:
@@ -2741,18 +2708,16 @@ def run_ao_grid_mapping(
     mirror_state = str(ao_dict["starting_correction"])
     if "factory" in mirror_state:
         grid_reference_state = "factory_flat"
-        gui_start_coefficients = np.zeros_like(AOMirror_local.current_coeffs)
+        gui_start_coefficients = np.zeros_like(mirror.current_coeffs)
     elif "zeros" in mirror_state:
         grid_reference_state = "zeros_voltage"
-        gui_start_coefficients = np.zeros_like(AOMirror_local.current_coeffs)
+        gui_start_coefficients = np.zeros_like(mirror.current_coeffs)
     elif "optimized" in mirror_state:
-        grid_reference_state = getattr(
-            AOMirror_local, "optimized_reference_state", "system_flat"
-        )
-        gui_start_coefficients = AOMirror_local.optimized_modal_coeffs.copy()
+        grid_reference_state = mirror.optimized_reference_state
+        gui_start_coefficients = mirror.optimized_modal_coeffs.copy()
     elif "system" in mirror_state:
         grid_reference_state = "system_flat"
-        gui_start_coefficients = np.zeros_like(AOMirror_local.current_coeffs)
+        gui_start_coefficients = np.zeros_like(mirror.current_coeffs)
     else:
         raise ValueError(f"Invalid starting mirror state: {mirror_state}")
     if previous_grid_reference_state is not None:
@@ -2864,7 +2829,7 @@ def run_ao_grid_mapping(
             np.isclose(current_y, target_y, 0.0, 1.0)
         ):
             current_x, current_y = mmc.getXYPosition()
-            sleep(0.5)
+            time.sleep(0.5)
 
         geometry_metadata["ao_positions"][ao_pos_idx]["stage_readback_um"] = {
             "x": float(np.round(current_x, 3)),
@@ -2898,6 +2863,9 @@ def run_ao_grid_mapping(
             }
         )
         completed = run_ao_optimization(
+            mmc=mmc,
+            mirror=mirror,
+            daq=daq,
             stop_requested=stop_requested,
             exposure_ms=ao_dict["exposure_ms"],
             channel_states=ao_dict["channel_states"],
@@ -2923,16 +2891,16 @@ def run_ao_grid_mapping(
                 return None
             raise RuntimeError("AO grid optimization did not complete")
         if correction_history is not None:
-            correction_history.complete(AOMirror_local.current_coeffs, **context)
-        ao_grid_wfc_coeffs[ao_pos_idx] = AOMirror_local.current_coeffs.copy()
-        ao_grid_wfc_positions[ao_pos_idx] = AOMirror_local.current_voltage.copy()
+            correction_history.complete(mirror.current_coeffs, **context)
+        ao_grid_wfc_coeffs[ao_pos_idx] = mirror.current_coeffs.copy()
+        ao_grid_wfc_positions[ao_pos_idx] = mirror.current_voltage.copy()
 
     if verbose:
         print("\n++++++++++++++++ AO GRID OPTIMIZATION COMPLETE ++++++++++++++++\n")
 
     # Map ao_grid_wfc_coeffs to experiment stage positions.
-    position_wfc_coeffs = AOMirror_local.positions_modal_array.copy()
-    position_wfc_positions = AOMirror_local.positions_voltage_array.copy()
+    position_wfc_coeffs = mirror.positions_modal_array.copy()
+    position_wfc_positions = mirror.positions_voltage_array.copy()
     for local_pos_idx, ao_grid_idx in enumerate(ao_grid_indices):
         # Assign AO data
         pos_idx = int(position_indices[local_pos_idx])
@@ -2944,8 +2912,8 @@ def run_ao_grid_mapping(
                 f"\n\n ++++ AO grid position: {ao_stage_positions[ao_grid_idx]} ++++",
                 f"\n ++++ Exp. stage position: {stage_positions[local_pos_idx]} ++++",
             )
-    AOMirror_local.positions_modal_array = position_wfc_coeffs
-    AOMirror_local.positions_voltage_array = position_wfc_positions
+    mirror.positions_modal_array = position_wfc_coeffs
+    mirror.positions_voltage_array = position_wfc_positions
 
     if verbose:
         print("\nAO grid mapping complete. Mirror positions array updated.")

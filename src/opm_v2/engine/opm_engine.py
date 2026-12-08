@@ -1346,6 +1346,9 @@ class OPMEngineV2(MDAEngine):
                         ),
                     }
                     completed = run_ao_optimization(
+                        mmc=self.mmcore,
+                        mirror=self.AOMirror,
+                        daq=self.opmDAQ,
                         stop_requested=self._ao_stop_requested,
                         **history.initializer(**context),
                         exposure_ms=float(data_dict["Camera"]["exposure_ms"]),
@@ -1430,6 +1433,9 @@ class OPMEngineV2(MDAEngine):
                         previous_result = self._previous_ao_grid_result
 
                     grid_result = run_ao_grid_mapping(
+                        mmc=self.mmcore,
+                        mirror=self.AOMirror,
+                        daq=self.opmDAQ,
                         stop_requested=self._ao_stop_requested,
                         correction_history=history,
                         time_idx=time_idx,

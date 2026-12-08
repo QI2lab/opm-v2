@@ -123,12 +123,6 @@ def test_balmer_full_grid_mapping_at_four_depths_without_controller(
         )
         return True
 
-    monkeypatch.setattr(
-        sensorless_ao, "CMMCorePlus", SimpleNamespace(instance=lambda: stage)
-    )
-    monkeypatch.setattr(
-        sensorless_ao, "AOMirror", SimpleNamespace(instance=lambda: mirror)
-    )
     monkeypatch.setattr(sensorless_ao, "run_ao_optimization", optimize)
     expected_modal = mirror.positions_modal_array.copy()
     expected_voltage = mirror.positions_voltage_array.copy()
@@ -145,6 +139,9 @@ def test_balmer_full_grid_mapping_at_four_depths_without_controller(
         modal_before = mirror.positions_modal_array.copy()
         voltage_before = mirror.positions_voltage_array.copy()
         result = sensorless_ao.run_ao_grid_mapping(
+            mmc=stage,
+            mirror=mirror,
+            daq=MagicMock(),
             ao_dict=ao_dict,
             stage_positions=[positions[i] for i in indices],
             position_indices=indices,

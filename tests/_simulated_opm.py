@@ -132,9 +132,6 @@ class SimulatedOPMDevices:
         )
         monkeypatch.setattr(core, "startSequenceAcquisition", start_sequence)
         monkeypatch.setattr(core, "snap", self.snap)
-        monkeypatch.setattr(
-            sensorless_ao, "CMMCorePlus", SimpleNamespace(instance=lambda: core)
-        )
         # Simulate device settling without changing Python's global clock or
         # replacing the AO probes, metrics, fitter, acceptance, or persistence.
         monkeypatch.setattr(

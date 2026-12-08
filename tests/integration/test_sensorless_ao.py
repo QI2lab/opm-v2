@@ -229,17 +229,14 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
 
     monkeypatch.setattr(
         sensorless_ao,
-        "CMMCorePlus",
-        SimpleNamespace(instance=lambda: demo_core),
-    )
-    monkeypatch.setattr(sensorless_ao.AOMirror, "instance", lambda: mirror)
-    monkeypatch.setattr(
-        sensorless_ao,
         "run_ao_optimization",
         _record_optimization,
     )
 
     completed = sensorless_ao.run_ao_grid_mapping(
+        mmc=demo_core,
+        mirror=mirror,
+        daq=MagicMock(),
         ao_dict=ao_dict,
         stage_positions=stage_positions,
         position_indices=list(range(len(stage_positions))),
@@ -341,6 +338,7 @@ def test_ao_grid_inherits_matching_coarse_grid_point_from_previous_z(
         current_coeffs=np.zeros(2),
         current_voltage=np.zeros(3),
         optimized_modal_coeffs=np.asarray([9.0, -9.0]),
+        optimized_reference_state="system_flat",
     )
     starts: list[np.ndarray | None] = []
     optimization_count = 0
@@ -363,12 +361,6 @@ def test_ao_grid_inherits_matching_coarse_grid_point_from_previous_z(
         )
         return True
 
-    monkeypatch.setattr(
-        sensorless_ao,
-        "CMMCorePlus",
-        SimpleNamespace(instance=lambda: demo_core),
-    )
-    monkeypatch.setattr(sensorless_ao.AOMirror, "instance", lambda: mirror)
     monkeypatch.setattr(sensorless_ao, "run_ao_optimization", _record_optimization)
     z0_dir = workspace_tmp_path / "z0"
     z1_dir = workspace_tmp_path / "z1"
@@ -376,6 +368,9 @@ def test_ao_grid_inherits_matching_coarse_grid_point_from_previous_z(
     z1_dir.mkdir()
 
     z0_result = sensorless_ao.run_ao_grid_mapping(
+        mmc=demo_core,
+        mirror=mirror,
+        daq=MagicMock(),
         ao_dict=ao_dict,
         stage_positions=stage_positions,
         position_indices=list(range(acquisition_grid_size)),
@@ -394,6 +389,9 @@ def test_ao_grid_inherits_matching_coarse_grid_point_from_previous_z(
         camera_zstage_orientation="positive",
     )
     z1_result = sensorless_ao.run_ao_grid_mapping(
+        mmc=demo_core,
+        mirror=mirror,
+        daq=MagicMock(),
         ao_dict=ao_dict,
         stage_positions=[{**position, "z": 50.0} for position in stage_positions],
         position_indices=list(range(acquisition_grid_size, 2 * acquisition_grid_size)),
@@ -506,16 +504,15 @@ def test_grid_uses_acquisition_correction_policy(
         mirror.current_voltage = np.full(3, len(starts), dtype=float)
         return True
 
-    monkeypatch.setattr(
-        sensorless_ao, "CMMCorePlus", SimpleNamespace(instance=lambda: demo_core)
-    )
-    monkeypatch.setattr(sensorless_ao.AOMirror, "instance", lambda: mirror)
     monkeypatch.setattr(sensorless_ao, "run_ao_optimization", optimize)
     for time_idx in range(2):
         for z_idx in range(2):
             output = workspace_tmp_path / f"t{time_idx}_z{z_idx}"
             output.mkdir()
             sensorless_ao.run_ao_grid_mapping(
+                mmc=demo_core,
+                mirror=mirror,
+                daq=MagicMock(),
                 ao_dict=ao_dict,
                 stage_positions=[
                     {"x": x + z_idx, "y": 0, "z": z_idx * 10} for x in (0, 10)

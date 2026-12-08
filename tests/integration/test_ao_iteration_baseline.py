@@ -30,15 +30,15 @@ def test_bleaching_iterations_remeasure_retained_correction_and_save_baselines(
 
     monkeypatch.setattr(demo_core, "snap", snap)
     monkeypatch.setattr(
-        sensorless_ao, "CMMCorePlus", SimpleNamespace(instance=lambda: demo_core)
-    )
-    monkeypatch.setattr(
         sensorless_ao,
         "time",
         SimpleNamespace(time=sensorless_ao.time.time, sleep=lambda _: None),
     )
 
     assert sensorless_ao.run_ao_optimization(
+        mmc=demo_core,
+        mirror=mirror,
+        daq=daq,
         exposure_ms=5,
         channel_states=[True, False, False, False, False],
         metric_to_use="brightness",

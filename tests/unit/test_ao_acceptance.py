@@ -36,13 +36,15 @@ def ao_loop(monkeypatch):
     mmc = MagicMock()
     for method in ("getXPosition", "getYPosition", "getZPosition"):
         getattr(mmc, method).return_value = 0.0
-    monkeypatch.setattr(sensorless_ao.OPMNIDAQ, "instance", lambda: daq)
-    monkeypatch.setattr(
-        sensorless_ao, "CMMCorePlus", SimpleNamespace(instance=lambda: mmc)
-    )
-    monkeypatch.setattr(sensorless_ao, "_prepare_camera_for_ao_snap", lambda _: "Demo")
+    mmc.getCameraDevice.return_value = "DemoCamera"
+    mmc.isSequenceRunning.return_value = False
+    mmc.hasProperty.return_value = False
     monkeypatch.setattr(sensorless_ao, "spherical_modes", [7])
-    monkeypatch.setattr(sensorless_ao.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        sensorless_ao,
+        "time",
+        SimpleNamespace(time=sensorless_ao.time.time, sleep=lambda _: None),
+    )
     for method in ("save_current_state", "save_positions_array"):
         monkeypatch.setattr(mirror, method, MagicMock())
     saved = MagicMock()
@@ -74,6 +76,9 @@ def ao_loop(monkeypatch):
         saved=saved,
         image=np.ones((4, 4)),
         kwargs={
+            "mmc": mmc,
+            "mirror": mirror,
+            "daq": daq,
             "exposure_ms": 10.0,
             "channel_states": [True, False, False, False, False],
             "num_iterations": 1,
