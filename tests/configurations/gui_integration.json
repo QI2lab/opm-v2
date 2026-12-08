@@ -74,7 +74,7 @@
     },
     "stage_cz_excess": {
         "mode": "stage",
-        "expected_stage_exposure_ms": 10.0,
+        "expected_stage_exposure_ms": 6.0,
         "active_channels": [3, 4],
         "channel_powers": [44.0, 55.0],
         "channel_exposures_ms": [6.0, 6.0],

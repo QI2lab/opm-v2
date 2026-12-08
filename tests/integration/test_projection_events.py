@@ -230,3 +230,25 @@ def test_projection_applies_exported_coverslip_plane(
     assert [
         event.metadata["Stage"]["z_pos"] for event in image_events
     ] == pytest.approx([7.0, 7.267, 7.534])
+
+
+def test_projection_roi_uses_full_pixel_calibration(
+    demo_core,
+    workspace_tmp_path,
+    opm_config_factory,
+    simulated_acquisition_hardware,
+    split_events,
+):
+    """Do not round the optical calibration before selecting the projection ROI."""
+    pixel_size_um = 0.11549
+    demo_core.setPixelSizeUm(demo_core.getCurrentPixelSizeConfig(), pixel_size_um)
+    config = opm_config_factory(mode="projection", scan_range_um=11.52)
+    events, handler = setup_projection(
+        demo_core,
+        config,
+        MDASequence(stage_positions=[(0, 0, 0)]),
+        workspace_tmp_path / "projection-calibration.ome.zarr",
+    )
+    image_events, _ = split_events(events)
+    assert {event.metadata["Camera"]["camera_crop_y"] for event in image_events} == {99}
+    handler.close()

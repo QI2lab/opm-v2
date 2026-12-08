@@ -35,6 +35,7 @@ def assert_physical_frames(devices, recorder, scenario, powers):
     scan_range = scenario["scan_range_um"]
     planes = round(scan_range / step)
     mode = scenario["mode"]
+    scans = iter(devices.scan_starts)
     for state, event in zip(devices.frames, recorder.events, strict=True):
         c = event.index["c"]
         lines = active if simultaneous or not blanking else [active[c]]
@@ -55,8 +56,18 @@ def assert_physical_frames(devices, recorder, scenario, powers):
         stage = event.metadata["Stage"]["physical_stage_command_um"]
         expected_x = stage["x"]
         if mode == "stage":
-            # Colors have consecutive exposure starts during continuous motion.
-            expected_x += c * step / camera_channels
+            # Compare with the bounded test trajectory, not an assertion that
+            # ASI maintains constant speed after the end of its scan interval.
+            if event.index["z"] == 0 and c == 0:
+                scan = next(scans)
+            planned_step = event.metadata["DAQ"]["scan_axis_step_um"]
+            assert planned_step == pytest.approx(
+                scan["speed_mm_s"] * state.exposure_ms * camera_channels
+            )
+            expected_x = min(
+                expected_x + c * planned_step / camera_channels, scan["stop_um"]
+            )
+            assert event.metadata["Stage"]["stage_readback_um"] is None
         np.testing.assert_allclose(
             state.xyz_um, [expected_x, stage["y"], stage["z"]], atol=0.15
         )
@@ -369,15 +380,11 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
         )
         if mode == "stage":
             stage_speed_mm_s = devices.scan_starts[0]["speed_mm_s"]
-            actual_exposure_ms = (
-                round(
-                    scenario["scan_axis_step_um"]
-                    / 1000
-                    / stage_speed_mm_s
-                    / (1 if simultaneous else sum(expected_states)),
-                    5,
-                )
-                * 1000
+            actual_exposure_ms = round(
+                scenario["scan_axis_step_um"]
+                / stage_speed_mm_s
+                / (1 if simultaneous else sum(expected_states)),
+                2,
             )
             assert actual_exposure_ms == pytest.approx(
                 scenario["expected_stage_exposure_ms"]

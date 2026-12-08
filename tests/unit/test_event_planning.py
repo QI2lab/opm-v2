@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from useq import AbsolutePosition, GridFromEdges, GridRowsColumns, MDAEvent, MDASequence
@@ -12,7 +14,41 @@ from opm_v2.engine.setup_events import (
     get_sequence_plans,
     parse_mda_position_plan,
     resolve_ao_spatial_geometry,
+    stage_positions_from_grid,
 )
+
+
+@pytest.mark.parametrize("mode", ["mirror", "projection"])
+@pytest.mark.parametrize("slope_x,slope_y", [(-0.015, 0.02), (0.015, -0.02)])
+@pytest.mark.parametrize("reverse_bounds", [False, True])
+def test_grid_focus_surface_keeps_the_sign_of_both_slopes(
+    mode, slope_x, slope_y, reverse_bounds
+):
+    """Evaluate Z from actual XY displacements, regardless of marking order."""
+    left, right = 10.0, 30.0
+    bottom, top = 20.0, 40.0
+    if reverse_bounds:
+        left, right = right, left
+        bottom, top = top, bottom
+    positions = stage_positions_from_grid(
+        {"left": left, "right": right, "bottom": bottom, "top": top},
+        {"bottom": 7.0, "top": 7.0},
+        opm_mode=mode,
+        camera_crop_x=8,
+        camera_crop_y=8,
+        scan_range_um=8,
+        coverslip_slope_x=slope_x,
+        coverslip_slope_y=slope_y,
+        mmc=SimpleNamespace(getPixelSizeUm=lambda: 0.5),
+    )
+    assert len({p["x"] for p in positions}) > 1
+    assert len({p["y"] for p in positions}) > 1
+    for p in positions:
+        assert 10 <= p["x"] <= 30
+        assert 20 <= p["y"] <= 40
+        assert p["z"] == pytest.approx(
+            7.0 + slope_x * (p["x"] - 10) + slope_y * (p["y"] - 20)
+        )
 
 
 def test_ao_geometry_uses_requested_bounds_separately_from_camera_support() -> None:

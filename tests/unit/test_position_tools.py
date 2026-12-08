@@ -117,7 +117,7 @@ def test_compose_stage_positions_rounds_after_millimeter_conversion() -> None:
         np.asarray([4.6228955078125, 5.265176128]) * 1000.0,
         np.asarray([-0.0913197021484375, 0.0925658162434896]) * 1000.0,
         np.asarray([2.40936056]) * 1000.0,
-        z_offset_per_scan_um=0.0012345,
+        coverslip_slope_x=0.000002,
     )
     assert positions == [
         {"x": 4622.896, "y": -91.32, "z": 2409.361},
@@ -125,6 +125,21 @@ def test_compose_stage_positions_rounds_after_millimeter_conversion() -> None:
         {"x": 5265.176, "y": -91.32, "z": 2409.362},
         {"x": 5265.176, "y": 92.566, "z": 2409.362},
     ]
+
+
+def test_compose_stage_positions_evaluates_signed_surface_at_nonuniform_origins():
+    positions = compose_stage_positions(
+        [10, 21, 47],
+        [-20, 3],
+        [5, 8],
+        coverslip_slope_x=-0.01,
+        coverslip_slope_y=0.02,
+    )
+    for index, position in enumerate(positions):
+        z_origin = [5, 8][index // 6]
+        assert position["z"] == pytest.approx(
+            z_origin - 0.01 * (position["x"] - 10) + 0.02 * (position["y"] + 20)
+        )
 
 
 def test_ao_grid_positions_follow_coverslip_surface_in_both_xy_axes() -> None:
@@ -537,7 +552,10 @@ def test_stage_split_preserves_fully_sampled_scan_overlap(
         camera_scan_extent_um + configured_overlap_um
     )
     assert np.diff(starts) == pytest.approx(np.diff(ends))
-    assert len(starts) == int(np.ceil(250.0 / 100.0))
+    # No trajectory may exceed the limit, and one fewer trajectory cannot
+    # span the requested interval while preserving the overlap.
+    assert np.all(ends - starts <= 100.0 + 1e-9)
+    assert (len(starts) - 1) * 100.0 - (len(starts) - 2) * effective_overlap_um < 250.0
     raw_overlaps_um = ends[:-1] - starts[1:]
     assert raw_overlaps_um == pytest.approx(
         np.full(len(starts) - 1, effective_overlap_um)
@@ -545,6 +563,18 @@ def test_stage_split_preserves_fully_sampled_scan_overlap(
     assert raw_overlaps_um - camera_scan_extent_um == pytest.approx(
         np.full(len(starts) - 1, configured_overlap_um)
     )
+
+
+def test_stage_split_rejects_impossible_overlap():
+    """No positive stride is possible if the overlap consumes the length limit."""
+    with pytest.raises(ValueError, match="must exceed the required overlap"):
+        split_stage_scan_bounds(0, 30, 10, 2, 20, 0.5, 30)
+
+
+def test_stage_split_observes_the_actual_length_limit_at_long_scan_distances():
+    starts, ends, _, _ = split_stage_scan_bounds(0, 1000.005, 1000, 20, 64, 0.5, 30)
+    assert len(starts) == 2
+    assert max(ends - starts) <= 1000
 
 
 @pytest.mark.parametrize(

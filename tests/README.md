@@ -53,6 +53,10 @@ overlapping tiles. Volumetric processing itself belongs to opm-processing-v2.
 Focused AO and alignment tests retain the sensor-space spot model. These
 deterministic optical models do not simulate calibrated diffraction, noise,
 or stage acceleration.
+The stage model moves at the programmed speed within the commanded interval
+and is stationary after its endpoint, even if excess camera frames remain.
+Excess-frame tests distinguish simulated readbacks from nominal stored coordinates;
+they do not establish a calibrated physical trigger-delay or stopping distribution.
 
 The harness blocks instrument configuration and native SDK/transport access.
 Scratch and AO output paths are local to each test, not the instrument's paths.

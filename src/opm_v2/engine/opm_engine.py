@@ -1078,11 +1078,18 @@ class OPMEngineV2(MDAEngine):
         self.mmcore.setProperty(plcName, propCellConfig, addrStageSync)
 
         # Set stage speed, scan axis (x) and tile axis (y)
-        self.mmcore.setProperty(
-            self.mmcore.getXYStageDevice(),
-            "MotorSpeedX-S(mm/s)",
-            np.round(data_dict["ASI"]["scan_axis_speed_mm_s"], 4),
+        xy_stage = self.mmcore.getXYStageDevice()
+        scanaxis_speed = float(data_dict["ASI"]["scan_axis_speed_mm_s"])
+        self.mmcore.setProperty(xy_stage, XY_SPEED_PROPERTIES["x"], scanaxis_speed)
+        self.mmcore.waitForDevice(xy_stage)
+        actual_speed_x = float(
+            self.mmcore.getProperty(xy_stage, XY_SPEED_PROPERTIES["x"])
         )
+        if not np.isclose(actual_speed_x, scanaxis_speed, rtol=1e-9, atol=1e-12):
+            raise RuntimeError(
+                f"Stage scan speed changed from planned {scanaxis_speed:g} "
+                f"to {actual_speed_x:g} mm/s; spatial sampling would be incorrect"
+            )
         self.mmcore.setProperty(
             self.mmcore.getXYStageDevice(),
             "MotorSpeedY-S(mm/s)",
@@ -1117,11 +1124,6 @@ class OPMEngineV2(MDAEngine):
         self.mmcore.setProperty(self.mmcore.getXYStageDevice(), "ScanState", "Idle")
 
         if DEBUGGING:
-            actual_speed_x = float(
-                self.mmcore.getProperty(
-                    self.mmcore.getXYStageDevice(), "MotorSpeedX-S(mm/s)"
-                )
-            )
             scanaxis_start = self.mmcore.getProperty(
                 self.mmcore.getXYStageDevice(), "ScanFastAxisStartPosition(mm)"
             )
@@ -1131,8 +1133,6 @@ class OPMEngineV2(MDAEngine):
             scan_settling_ms = self.mmcore.getProperty(
                 self.mmcore.getXYStageDevice(), "ScanSettlingTime(ms)"
             )
-            scanaxis_speed = np.round(data_dict["ASI"]["scan_axis_speed_mm_s"], 4)
-            validate_speed = actual_speed_x == scanaxis_speed
             debug(
                 "SCAN POSITIONS",
                 f"start: {scanaxis_start}",
@@ -1140,7 +1140,6 @@ class OPMEngineV2(MDAEngine):
                 f"scan settling time: {scan_settling_ms}",
                 f"actual speed: {actual_speed_x}",
                 f"requested speed: {scanaxis_speed}",
-                f"stage speeds match: {validate_speed}",
             )
 
         # Match the working main-branch order: program DAQ, ROI, and

@@ -114,6 +114,7 @@ class SimulatedOPMDevices:
         self.sequence_starts = []
         self.sequence_attempts = []
         self.scan_starts = []
+        self.scan_frame_commands = []
         self.settling_delays = []
         self._remaining = 0
         self._live_active = False
@@ -279,31 +280,40 @@ class SimulatedOPMDevices:
         def pop_frame(*args, **kwargs):
             """Deliver a native sequence frame with pixels derived from actual device state.
 
-            For an ASI scan, advance physical X by speed times exposure and require
-            the external camera start pulse before generating the image.
+            For an ASI scan, use a bounded ideal constant-speed trajectory. This
+            deliberately omits acceleration, trigger jitter and deceleration;
+            extra camera exposures after the scan remain at the stopped stage.
             """
             _, metadata = native_pop(*args, **kwargs)
             assert self._remaining > 0
             stage_scan = self.daq.scan_type == "stage"
             travel = 0.0
+            stage_finished = False
             if stage_scan:
-                assert get_property(self.xy, "ScanState") == "Running", (
-                    "No ASI start pulse"
-                )
+                if self._sequence_index == 0:
+                    assert get_property(self.xy, "ScanState") == "Running", (
+                        "No ASI start pulse"
+                    )
                 scan = self.scan_starts[-1]
                 direction = np.sign(scan["stop_um"] - scan["start_um"])
-                # mm/s * ms = um. Overscan frames retain the same sampling cadence.
-                travel = direction * scan["speed_mm_s"] * core.getExposure()
-                x = scan["start_um"] + travel * self._sequence_index
+                # The camera can keep exposing after ASI reaches its stop. Do
+                # not invent constant-speed motion past the commanded interval.
+                pitch = scan["speed_mm_s"] * core.getExposure()  # mm/s * ms = um
+                distance = abs(scan["stop_um"] - scan["start_um"])
+                offset = min(pitch * self._sequence_index, distance)
+                travel = direction * min(pitch, distance - offset)
+                x = scan["start_um"] + direction * offset
+                stage_finished = distance - offset <= pitch
                 core.setXYPosition(x, core.getYPosition())
                 core.waitForDevice(self.xy)
+                self.scan_frame_commands.append((x, travel))
             else:
                 assert get_property(self.camera, "TRIGGER SOURCE") == "INTERNAL"
             image = self.expose(travel)
             self._image_states[id(image)] = self._last_state
             self._sequence_index += 1
             self._remaining -= 1
-            if stage_scan and self._remaining == 0:
+            if stage_scan and (stage_finished or self._remaining == 0):
                 core.setXYPosition(scan["stop_um"], core.getYPosition())
                 core.waitForDevice(self.xy)
                 self.properties[(self.xy, "ScanState")] = "Idle"

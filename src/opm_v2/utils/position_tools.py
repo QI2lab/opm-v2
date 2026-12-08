@@ -423,20 +423,19 @@ def split_stage_scan_bounds(
     effective_overlap_um = camera_scan_extent_um + float(configured_overlap_um)
 
     if distance_um <= max_raw_scan_length_um or np.isclose(
-        distance_um, max_raw_scan_length_um
+        distance_um, max_raw_scan_length_um, rtol=1e-12, atol=1e-9
     ):
         starts = np.asarray([lower], dtype=float)
         ends = np.asarray([upper], dtype=float)
         return starts, ends, effective_overlap_um, camera_scan_extent_um
 
-    # This is algebraically identical to main:
-    #
-    #   length = range / count + (count - 1) * overlap / count
-    #   stride = length - overlap
-    #
-    # Retain floating-point micrometre precision here; main's subsequent
-    # 0.01 mm rounding was separately fixed because it erased small scans.
-    scan_count = int(np.ceil(distance_um / float(max_raw_scan_length_um)))
+    # Each additional trajectory contributes at most its maximum length less
+    # the shared overlap. Counting the full length would exceed the limit,
+    # including a limit derived from the permitted coverslip defocus.
+    max_stride_um = float(max_raw_scan_length_um) - effective_overlap_um
+    if max_stride_um <= 0:
+        raise ValueError("Maximum stage-scan length must exceed the required overlap")
+    scan_count = _ceil_ratio(distance_um - effective_overlap_um, max_stride_um)
     raw_scan_length_um = (
         distance_um / scan_count + (scan_count - 1) * effective_overlap_um / scan_count
     )
@@ -946,7 +945,9 @@ def compose_stage_positions(
     scan_positions_um: Sequence[float],
     tile_positions_um: Sequence[float],
     z_positions_um: Sequence[float],
-    z_offset_per_scan_um: float = 0.0,
+    *,
+    coverslip_slope_x: float = 0.0,
+    coverslip_slope_y: float = 0.0,
 ) -> list[dict[str, float]]:
     """Compose OPM stage positions in Z, scan, then tile order.
 
@@ -958,8 +959,8 @@ def compose_stage_positions(
         Tile-axis positions in micrometers.
     z_positions_um : Sequence[float]
         Nominal focus positions in micrometers.
-    z_offset_per_scan_um : float
-        Coverslip-slope correction added for each scan tile.
+    coverslip_slope_x, coverslip_slope_y : float
+        Signed Z change per lateral micrometer, referenced to the first XY origin.
 
     Returns
     -------
@@ -973,10 +974,17 @@ def compose_stage_positions(
             # back to micrometres.
             "x": float(np.round(scan_position, 3)),
             "y": float(np.round(tile_position, 3)),
-            "z": float(np.round(z_position + z_offset_per_scan_um * scan_index, 3)),
+            "z": float(
+                np.round(
+                    z_position
+                    + coverslip_slope_x * (scan_position - scan_positions_um[0])
+                    + coverslip_slope_y * (tile_position - tile_positions_um[0]),
+                    3,
+                )
+            ),
         }
         for z_position in z_positions_um
-        for scan_index, scan_position in enumerate(scan_positions_um)
+        for scan_position in scan_positions_um
         for tile_position in tile_positions_um
     ]
 
@@ -1059,11 +1067,7 @@ def generate_stage_positions(
         x_positions,
         y_positions,
         z_positions,
-        z_offset_per_scan_um=(
-            float(x_positions[1] - x_positions[0]) * coverslip_slope_x
-            if len(x_positions) > 1
-            else 0.0
-        ),
+        coverslip_slope_x=coverslip_slope_x,
     )
     geometry = {
         "num_scan_positions": n_scan,

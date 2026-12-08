@@ -563,13 +563,16 @@ def test_stage_scan_does_not_log_when_driver_rejects_start() -> None:
     log_info.assert_not_called()
 
 
-def test_asi_hardware_setup_preserves_millimetre_position_precision() -> None:
+@pytest.mark.parametrize("actual_speed", [0.0067, 0.0068], ids=["accepted", "changed"])
+def test_asi_hardware_setup_preserves_millimetre_position_precision(
+    actual_speed,
+) -> None:
     """Send sub-0.01 mm stage coordinates to the ASI adapter unchanged."""
     engine = make_mock_engine(simulate_hardware=False)
     mmcore = engine.mmcore
     mmcore.getXYStageDevice.return_value = "XYStage"
     mmcore.getProperty.side_effect = lambda _device, prop: {
-        "MotorSpeedX-S(mm/s)": "0.0067",
+        "MotorSpeedX-S(mm/s)": str(actual_speed),
         "ScanFastAxisStartPosition(mm)": "3.167460",
         "ScanFastAxisStopPosition(mm)": "3.168460",
         "ScanSettlingTime(ms)": "3000",
@@ -591,6 +594,13 @@ def test_asi_hardware_setup_preserves_millimetre_position_precision() -> None:
         end_mm=3.168460,
         speed_mm_s=0.0067,
     )
+
+    if actual_speed != 0.0067:
+        with pytest.raises(RuntimeError, match="spatial sampling would be incorrect"):
+            engine.setup_event(event)
+        engine.configure_stage_camera_trigger.assert_not_called()
+        assert not engine.start_asi_scan_after_camera_sequence
+        return
 
     engine.setup_event(event)
 

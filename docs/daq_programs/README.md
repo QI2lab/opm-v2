@@ -54,6 +54,16 @@ travel equals scan speed times that pulse duration. Camera timing follows the
 [Hamamatsu manual](https://www.hamamatsu.com/content/dam/hamamatsu-photonics/sites/static/sys/en/manual/C15440-20UP,-20UP01_IM_En.pdf).
 The stage-position trace is schematic; the stage controller produces the motion.
 
+Stage planning reads the accepted ASI motor speed and adjusts the camera exposure
+in milliseconds. The manifest and OME-Zarr scale use the resulting nominal pitch
+`speed_mm_s * exposure_ms * C`, assuming an exposure-limited camera frame period.
+These are planned coordinates, not encoder measurements. Excess frames increase
+the camera sequence length without changing the commanded ASI start/stop bounds.
+Their actual spatial positions depend on speed, trigger latency and stage motion;
+determining them requires instrument timing calibration. The
+[ASI scan module](https://docs.asiimaging.com/scan_module) defines the uniform-speed
+interval and its position-sync reference.
+
 ## Figures
 
 - [Waveforms](figures/opm_daq_waveforms.svg): laser, camera, and galvo timing.

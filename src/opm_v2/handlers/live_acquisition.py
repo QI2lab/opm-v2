@@ -365,7 +365,23 @@ def _channel_records(
     names = list(opm.get("channel_ids", ()))
     states = list(daq.get("channel_states", ()))
     powers = list(daq.get("channel_powers", ()))
-    exposures = list(daq.get("channel_exposures_ms", ()))
+    # The planner may adjust the requested exposure to match a quantized stage
+    # speed. Publish the resolved camera events, not stale GUI exposure values.
+    first_events: dict[int, MDAEvent] = {}
+    for event in image_events:
+        first_events.setdefault(int(event.index["c"]), event)
+        if len(first_events) == count:
+            break
+    if set(first_events) != set(range(count)):
+        raise ValueError("Planned events do not describe every acquisition channel")
+    exposures = [
+        _optional_float(
+            event.exposure
+            if event.exposure is not None
+            else event.metadata.get("Camera", {}).get("exposure_ms")
+        )
+        for event in (first_events[i] for i in range(count))
+    ]
     from opm_v2.utils.laser_modes import is_simultaneous
 
     if is_simultaneous(daq.get("laser_mode")):
@@ -385,9 +401,7 @@ def _channel_records(
                 "excitation_wavelengths_nm": [
                     float(names[i].removesuffix("nm")) for i in indices
                 ],
-                "exposure_ms": _optional_float(
-                    image_events[0].metadata["Camera"]["exposure_ms"]
-                ),
+                "exposure_ms": exposures[0],
                 "laser_power": None,
                 "laser_powers": {
                     str(names[i]): _optional_float_at(powers, i) for i in indices
@@ -402,30 +416,28 @@ def _channel_records(
             {
                 "name": str(names[index]),
                 "wavelength_nm": _wavelength(names[index]),
-                "exposure_ms": _optional_float_at(exposures, index),
+                "exposure_ms": exposures[channel_index],
                 "laser_power": _optional_float_at(powers, index),
             }
-            for index in active_indices
+            for channel_index, index in enumerate(active_indices)
         ]
 
-    records: list[dict[str, Any] | None] = [None] * count
-    for event in image_events:
-        channel_index = int(event.index["c"])
-        if records[channel_index] is not None:
-            continue
-        metadata = event.metadata
-        name = str(metadata.get("DAQ", {}).get("current_channel", channel_index))
-        records[channel_index] = {
-            "name": name,
-            "wavelength_nm": _wavelength(name),
-            "exposure_ms": _optional_float(
-                metadata.get("Camera", {}).get("exposure_ms")
-            ),
-            "laser_power": None,
-        }
-    if any(record is None for record in records):
-        raise ValueError("Planned events do not describe every acquisition channel")
-    return [record for record in records if record is not None]
+    records: list[dict[str, Any]] = []
+    for channel_index, exposure in enumerate(exposures):
+        name = str(
+            first_events[channel_index]
+            .metadata.get("DAQ", {})
+            .get("current_channel", channel_index)
+        )
+        records.append(
+            {
+                "name": name,
+                "wavelength_nm": _wavelength(name),
+                "exposure_ms": exposure,
+                "laser_power": None,
+            }
+        )
+    return records
 
 
 def _position_records(

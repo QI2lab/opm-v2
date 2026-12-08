@@ -18,6 +18,11 @@ For literal position plans without region bounds, the grid uses the union of
 acquired footprints. A zero-width requested axis expands to camera support;
 the original bounds and expansion are recorded separately.
 
+For stage scans, each commanded segment must fit the configured maximum length
+and the coverslip Z-change limit. The segment count includes the overlap needed
+for deskewing and the requested reconstructed overlap. Configurations whose
+required overlap consumes the available segment length cannot form a tiled scan.
+
 ## Coordinates
 
 Let `L` be laboratory scan X, `X` commanded stage X, `Z` stage Z,
