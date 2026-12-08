@@ -208,6 +208,11 @@ def sample_depth_stage_sign(camera_zstage_orientation: str) -> float:
     the microscope.  User-facing depth remains positive into the sample while
     this sign converts it to the configured physical Z-stage direction.
 
+    Parameters
+    ----------
+    camera_zstage_orientation : str
+        Calibrated positive or negative camera/Z-stage orientation.
+
     Returns
     -------
     float
@@ -305,6 +310,17 @@ def expand_stage_positions_for_depth(
     order.  Each output carries both the biological sample depth and the signed
     hardware offset so acquisition metadata can describe the conversion.
 
+    Parameters
+    ----------
+    stage_positions : Sequence[dict[str, float]]
+        Base physical tile origins, including lab-frame references when present.
+    sample_depths_um : Sequence[float]
+        Coverslip-relative slab origins in micrometers.
+    camera_zstage_orientation : str
+        Physical Z direction for increasing positive sample depth.
+    angle_deg : float or None
+        Calibrated sheet angle; required for lab-frame scan compensation.
+
     Returns
     -------
     list[dict[str, float]]
@@ -365,6 +381,21 @@ def split_stage_scan_bounds(
     of valid overlap and may create seams between reconstructed scan tiles.
     The split trajectories are equal length and their union begins and ends at
     the requested bounds.
+
+    Parameters
+    ----------
+    start_um, stop_um : float
+        Requested raw trajectory bounds in physical scan-axis micrometers.
+    max_raw_scan_length_um : float
+        Maximum allowed raw length of each trajectory.
+    configured_overlap_um : float
+        Required fully sampled overlap after deskewing.
+    camera_crop_y : int
+        Camera height in pixels.
+    pixel_size_um : float
+        Calibrated sample-plane pixel size.
+    angle_deg : float
+        Calibrated oblique sheet angle.
 
     Returns
     -------

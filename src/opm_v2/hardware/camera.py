@@ -25,7 +25,20 @@ STAGE_TRIGGER_PROPERTIES = (
 
 
 def camera_roi_from_center(center: Sequence[float], crop: Sequence[float]) -> list[int]:
-    """Return the integer camera ROI as x, y, width, height."""
+    """Return the integer camera ROI as x, y, width, height.
+
+    Parameters
+    ----------
+    center : Sequence[float]
+        Desired X/Y center in camera pixels.
+    crop : Sequence[float]
+        Width and height in pixels.
+
+    Returns
+    -------
+    list[int]
+        Integer X, Y, width, height for MMCore.setROI.
+    """
     return [
         int(center[0] - crop[0] // 2),
         int(center[1] - crop[1] // 2),
@@ -35,7 +48,20 @@ def camera_roi_from_center(center: Sequence[float], crop: Sequence[float]) -> li
 
 
 def prepare_internal_snap(mmc: CMMCorePlus, camera: str | None = None) -> None:
-    """Stop streaming, restore supported internal triggers, and clear the buffer."""
+    """Stop streaming, restore supported internal triggers, and clear the buffer.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Core controlling the camera.
+    camera : str or None
+        Camera label; defaults to the active camera.
+
+    Raises
+    ------
+    RuntimeError
+        If no camera label is available.
+    """
     camera = camera or mmc.getCameraDevice()
     if not camera:
         raise RuntimeError("No active camera is configured for an internal snap")
@@ -56,7 +82,29 @@ def snap_with_recovery(
     *,
     label: str,
 ) -> NDArray:
-    """Snap once, allowing one caller-specific camera recovery and retry."""
+    """Snap once, allowing one caller-specific camera recovery and retry.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Camera-owning core.
+    recover : callable or None
+        Recovery callback receiving the initial RuntimeError or TimeoutError;
+        None propagates the initial failure without retrying.
+    label : str
+        Context used in recovery diagnostics.
+
+    Returns
+    -------
+    NDArray
+        Camera image from the initial or retried snap.
+
+    Raises
+    ------
+    RuntimeError
+        If the retried snap fails. Without recovery, the initial RuntimeError
+        or TimeoutError propagates.
+    """
     try:
         return mmc.snap()
     except (RuntimeError, TimeoutError) as exc:

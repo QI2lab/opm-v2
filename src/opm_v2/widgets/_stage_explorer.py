@@ -56,6 +56,7 @@ class StageExplorerToolbar(BaseStageExplorerToolbar):
     """Add OPM's blend control to the upstream toolbar."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
+        """Create the upstream toolbar with an additional overlap-blending action."""
         super().__init__(parent)
         self.blend_action = QAction(
             QIconifyIcon("mdi:image-filter-center-focus-weak", color=GRAY),
@@ -78,6 +79,15 @@ class StageExplorer(BaseStageExplorer):
     def __init__(
         self, parent: QWidget | None = None, mmcore: CMMCorePlus | None = None
     ) -> None:
+        """Initialize OPM's viewer and toolbar while retaining upstream controls.
+
+        Parameters
+        ----------
+        parent : QWidget or None
+            Owning Qt widget.
+        mmcore : CMMCorePlus or None
+            Core used for stage and camera operations; defaults to the shared core.
+        """
         # Upstream construction fixes the viewer and toolbar types. Initialize
         # Qt here to supply OPM's subclasses while inheriting upstream behavior.
         QWidget.__init__(self, parent)
@@ -211,6 +221,13 @@ class StageExplorer(BaseStageExplorer):
             btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
 
     def closeEvent(self, a0: QCloseEvent | None) -> None:
+        """Disconnect MDA frames and finish pending snap cleanup before closing.
+
+        Parameters
+        ----------
+        a0 : QCloseEvent or None
+            Qt close event.
+        """
         self.mda_frame_updates_enabled = False
         self._finish_pending_snap()
         super().closeEvent(a0)
@@ -222,7 +239,13 @@ class StageExplorer(BaseStageExplorer):
 
     @mda_frame_updates_enabled.setter
     def mda_frame_updates_enabled(self, value: bool) -> None:
-        """Idempotently connect or disconnect the global MDA frame stream."""
+        """Idempotently connect or disconnect the global MDA frame stream.
+
+        Parameters
+        ----------
+        value : bool
+            Whether to receive MDA frame updates.
+        """
         value = bool(value)
         if value == self._mda_frame_updates_enabled:
             return
@@ -243,7 +266,13 @@ class StageExplorer(BaseStageExplorer):
 
     @blending_enabled.setter
     def blending_enabled(self, value: bool) -> None:
-        """Enable or disable normalized feather blending."""
+        """Enable or disable normalized feather blending.
+
+        Parameters
+        ----------
+        value : bool
+            Whether to blend overlapping images.
+        """
         enabled = bool(value)
         self._stage_viewer.set_blending_enabled(enabled)
         self._toolbar.blend_action.setChecked(enabled)
@@ -259,11 +288,22 @@ class StageExplorer(BaseStageExplorer):
         return self._stage_viewer.mosaic_chunk_count
 
     def set_blending_overlap(self, overlap: float | tuple[float, float]) -> None:
-        """Set world-X and world-Y overlap percentages used for feathering."""
+        """Set world-X and world-Y overlap percentages used for feathering.
+
+        Parameters
+        ----------
+        overlap : float or tuple of float
+            Overlap in percent, either shared or specified as (world X, world Y).
+        """
         self._stage_viewer.set_blending_overlap(overlap)
 
     def begin_blending_session(self, key: Hashable | None = None) -> None:
         """Begin or continue a mosaic session for compatible acquisition settings.
+
+        Parameters
+        ----------
+        key : hashable or None
+            Session identifier; a different key starts a new mosaic.
 
         Raises
         ------
@@ -293,6 +333,11 @@ class StageExplorer(BaseStageExplorer):
     ) -> tuple[float, float]:
         """Transform a pixel-aligned rectangle into stage-world axis extents.
 
+        Parameters
+        ----------
+        width_px, height_px : float
+            Image rectangle dimensions in pixels.
+
         Returns
         -------
         tuple[float, float]
@@ -308,13 +353,24 @@ class StageExplorer(BaseStageExplorer):
         return float(world_width), float(world_height)
 
     def set_mda_capture_active(self, active: bool) -> None:
-        """Mark whether the current MDA belongs to this explorer."""
+        """Mark whether the current MDA belongs to this explorer.
+
+        Parameters
+        ----------
+        active : bool
+            Whether the explorer currently owns an MDA capture.
+        """
         self._our_mda_running = bool(active)
         if active:
             self.mda_frame_updates_enabled = True
 
     def set_display_fov_size_um(self, value: tuple[float, float] | None) -> None:
         """Set an optional acquisition footprint used by ROI planning and display.
+
+        Parameters
+        ----------
+        value : tuple of float or None
+            Footprint (width, height) in micrometers, or None for camera FOV.
 
         Raises
         ------
@@ -331,7 +387,13 @@ class StageExplorer(BaseStageExplorer):
         self._refresh_fov_display()
 
     def set_scan_handler(self, handler: Callable[[StageExplorer], None] | None) -> None:
-        """Set an optional application scan handler without replacing widget methods."""
+        """Set an optional application scan handler without replacing widget methods.
+
+        Parameters
+        ----------
+        handler : callable or None
+            Callback accepting this StageExplorer, or None for the default scan.
+        """
         self._scan_handler = handler
 
     def set_snap_lifecycle(
@@ -342,8 +404,12 @@ class StageExplorer(BaseStageExplorer):
     ) -> None:
         """Set synchronous hooks around double-click snaps.
 
-        ``prepare`` runs before stage motion is requested. ``cleanup`` runs after
-        the move accumulator has attempted the snap, including failure paths.
+        Parameters
+        ----------
+        prepare : callable or None
+            Hook called before requesting stage motion.
+        cleanup : callable or None
+            Hook called after the snap attempt, including failures.
         """
         self._snap_prepare = prepare
         self._snap_cleanup = cleanup
@@ -352,7 +418,13 @@ class StageExplorer(BaseStageExplorer):
         self,
         transform: Callable[[useq.AbsolutePosition, ROI], useq.AbsolutePosition] | None,
     ) -> None:
-        """Set an optional per-ROI transform used by position export."""
+        """Set an optional per-ROI transform used by position export.
+
+        Parameters
+        ----------
+        transform : callable or None
+            Map an absolute position and its ROI to an updated position.
+        """
         self._roi_position_transform = transform
 
     def positions_from_rois(
@@ -372,6 +444,19 @@ class StageExplorer(BaseStageExplorer):
         when requested and provides a domain-neutral transform hook for per-ROI
         Z models or metadata.
 
+        Parameters
+        ----------
+        rois : iterable of ROI or None
+            ROIs to export; defaults to all current ROIs.
+        flatten : bool
+            Expand nested grid plans into individual positions.
+        preserve_regions : bool
+            Retain single-FOV regions as region plans when not flattening.
+        z_pos : float or None
+            Absolute Z coordinate in micrometers, if specified.
+        transform : callable or None
+            Optional position transform overriding the configured hook.
+
         Returns
         -------
         list[useq.AbsolutePosition]
@@ -386,6 +471,7 @@ class StageExplorer(BaseStageExplorer):
         position_transform = transform or self._roi_position_transform
 
         def _apply(position: useq.AbsolutePosition, roi: ROI) -> useq.AbsolutePosition:
+            """Apply the selected position transform, if configured."""
             return (
                 position_transform(position, roi)
                 if position_transform is not None
@@ -517,6 +603,7 @@ class StageExplorer(BaseStageExplorer):
         return self._display_fov_um or self.camera_fov_size_um()
 
     def _set_stage_controller(self) -> None:
+        """Reconnect snap cleanup when the upstream stage controller changes."""
         previous = self._stage_controller
         if previous is not None:
             try:
@@ -586,7 +673,17 @@ class StageExplorer(BaseStageExplorer):
         event: useq.MDAEvent,
         metadata: dict | None = None,
     ) -> None:
-        """Add the image to the scene when frameReady event is emitted."""
+        """Add the image to the scene when frameReady event is emitted.
+
+        Parameters
+        ----------
+        image : numpy.ndarray
+            Acquired camera frame.
+        event : useq.MDAEvent
+            Frame event containing its stage position.
+        metadata : dict or None
+            Unused frame metadata from the MDA signal.
+        """
         if not self._mda_frame_updates_enabled:
             return
         if event.x_pos is None or event.y_pos is None:
@@ -594,6 +691,7 @@ class StageExplorer(BaseStageExplorer):
         super()._on_frame_ready(image, event)
 
     def _finish_pending_snap(self) -> None:
+        """Release the prepared illumination once after stage motion or cancellation."""
         callback = self._pending_snap_cleanup
         self._pending_snap_cleanup = None
         if callback is None:
@@ -622,6 +720,7 @@ class StageExplorer(BaseStageExplorer):
                 self._mmc.run_mda(seq, output="memory")
 
     def _on_send_to_mda(self) -> None:
+        """Export ROI positions and ask whether to replace or extend the MDA plan."""
         checked = self._send_mode_group.checkedAction()
         flatten = checked is not None and checked.text() == "List of Single Positions"
         z_pos = self._mmc.getZPosition()

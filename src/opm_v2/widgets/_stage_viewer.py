@@ -31,6 +31,7 @@ class StageViewer(BaseStageViewer):
     """Keep feather blending and mosaic storage inside OPM."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
+        """Initialize the native viewer and an empty OPM mosaic session."""
         super().__init__(parent)
         self._blending_enabled = False
         self._blend_session_key = None
@@ -57,6 +58,11 @@ class StageViewer(BaseStageViewer):
 
         Changing renderer clears existing images so blended and independently drawn
         visuals are never mixed in one view.
+
+        Parameters
+        ----------
+        enabled : bool
+            Whether to blend overlapping images.
         """
         enabled = bool(enabled)
         if enabled == self._blending_enabled:
@@ -66,7 +72,13 @@ class StageViewer(BaseStageViewer):
         self._blending_enabled = enabled
 
     def set_blending_overlap(self, overlap: Overlap) -> None:
-        """Set world-X and world-Y overlap percentages for feather blending."""
+        """Set world-X and world-Y overlap percentages for feather blending.
+
+        Parameters
+        ----------
+        overlap : float or tuple of float
+            Overlap in percent, either shared or specified as (world X, world Y).
+        """
         updates = self._mosaic.set_overlap(overlap)
         if self._blending_enabled:
             self._apply_mosaic_updates(updates)
@@ -77,6 +89,11 @@ class StageViewer(BaseStageViewer):
         A changed key clears the display before the next frame. Applications can use
         this to prevent images with incompatible channels or acquisition settings from
         being blended together.
+
+        Parameters
+        ----------
+        key : hashable or None
+            Session identifier; a different key starts a new mosaic.
         """
         if key == self._blend_session_key:
             return
@@ -84,18 +101,15 @@ class StageViewer(BaseStageViewer):
         self._blend_session_key = key
 
     def add_image(self, img: np.ndarray, transform: np.ndarray | None = None) -> None:
-        """Add an image to the scene with the given transform.
+        """Add an image to the scene using the supplied pixel-to-world transform.
 
         Parameters
         ----------
-        img : np.ndarray
-            The image to add to the scene. It should be a (Y, X) or (Y, X, 3) array.
-        transform : np.ndarray | None
-            The transform to apply to the image. It should be a 4x4 matrix.
-            If None, the image will be added with the identity transform.
-            The transformation is indented to be calculated elsewhere (in higher level
-            widgets) based on, e.g., the stage position, pixel size, configuration
-            affine, etc.  This is a relatively low-level, direct function.
+        img : numpy.ndarray
+            Grayscale (Y, X) or color (Y, X, 3/4) image.
+        transform : numpy.ndarray or None
+            4-by-4 affine, typically composed from stage position and camera
+            calibration. None uses the identity transform.
         """
         row_transform = _normalize_transform(transform)
 
@@ -124,6 +138,7 @@ class StageViewer(BaseStageViewer):
     def _apply_mosaic_updates(
         self, updates: dict[tuple[int, int], MosaicChunk]
     ) -> None:
+        """Create or update only the changed chunk visuals and their world transforms."""
         for chunk_key, chunk in updates.items():
             visual = self._mosaic_visuals.get(chunk_key)
             matrix = self._mosaic.chunk_transform(chunk.pixel_origin).T
@@ -145,6 +160,11 @@ def _normalize_transform(
     transform: np.ndarray | None,
 ) -> np.ndarray:
     """Return the conventional row-major affine.
+
+    Parameters
+    ----------
+    transform : numpy.ndarray or None
+        Row-major or transposed 4-by-4 affine, or None for identity.
 
     Returns
     -------

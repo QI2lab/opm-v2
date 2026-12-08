@@ -37,17 +37,7 @@ _instance_shutter = None
 
 
 class PicardShutter:
-    """Control a Picard shutter while retaining the process singleton.
-
-    Parameters
-    ----------
-    shutter_id : int or None
-        Physical shutter identifier.
-    verbose : bool
-        Whether to print driver status.
-    simulate : bool
-        Whether to use the in-memory backend.
-    """
+    """Control a Picard shutter while retaining the process singleton."""
 
     @classmethod
     def instance(cls) -> PicardShutter:

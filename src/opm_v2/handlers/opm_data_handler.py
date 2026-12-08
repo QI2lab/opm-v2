@@ -36,24 +36,7 @@ TILE_RETRY_STORAGE_DRAIN_TIMEOUT_S = 120.0
 
 
 class OpmDataHandler:
-    """Write indexed acquisitions using the public ome-writers stream API.
-
-    Parameters
-    ----------
-    path : str or PathLike[str]
-        Destination ``.zarr`` or ``.ome.zarr`` path.
-    index_sizes : Mapping[str, int]
-        Size of each indexed acquisition axis.
-    delete_existing : bool
-        Whether ome-writers may replace an existing destination.
-    acquisition_order : Sequence[str] or None
-        Frame-arrival axis order. Defaults to ``index_sizes`` insertion order.
-    events : Sequence[MDAEvent] or None
-        Prepared camera events used to retain channel labels, stage coordinates,
-        and physical axis scales in OME metadata.
-    acquisition_metadata : Mapping[str, Any] or None
-        Complete acquisition configuration to store with the OME-Zarr root.
-    """
+    """Write indexed acquisitions using the public ome-writers stream API."""
 
     def __init__(
         self,
@@ -261,6 +244,15 @@ class OpmDataHandler:
     ) -> None:
         """Write one validated frame at its planned output position.
 
+        Parameters
+        ----------
+        frame : numpy.ndarray
+            Camera image with Y/X spatial axes.
+        event : MDAEvent
+            Event selecting its output index.
+        meta : FrameMetaV1
+            Upstream frame metadata.
+
         Raises
         ------
         ValueError
@@ -464,6 +456,11 @@ class OpmDataHandler:
     def _storage_route(self, event: MDAEvent) -> tuple[int, tuple[int, ...]]:
         """Map an event index to the active backend's position and storage index.
 
+        Parameters
+        ----------
+        event : MDAEvent
+            Frame event with logical acquisition indices.
+
         Returns
         -------
         tuple
@@ -503,6 +500,17 @@ class OpmDataHandler:
     ) -> None:
         """Replace one frame and its metadata without advancing stream order.
 
+        Parameters
+        ----------
+        image : numpy.ndarray
+            Replacement camera image.
+        event : MDAEvent
+            Event selecting the existing output index.
+        frame_metadata : dict
+            Metadata associated with the replacement image.
+        target_frame : int
+            Existing stream frame number to replace.
+
         Raises
         ------
         RuntimeError
@@ -536,11 +544,23 @@ class OpmDataHandler:
             mirror._dirty = True
 
     def sequenceFinished(self, _sequence: MDASequence | None) -> None:
-        """Finalize the writer when the MDA runner finishes."""
+        """Finalize the writer when the MDA runner finishes.
+
+        Parameters
+        ----------
+        _sequence : MDASequence or None
+            Unused sequence argument from the MDA signal.
+        """
         self._finish()
 
     def sequenceCanceled(self, _sequence: MDASequence | None) -> None:
-        """Finalize the writer after sequence cancellation."""
+        """Finalize the writer after sequence cancellation.
+
+        Parameters
+        ----------
+        _sequence : MDASequence or None
+            Unused sequence argument from the MDA signal.
+        """
         self._finish("canceled")
 
     def finalize_pending(self) -> None:
@@ -548,7 +568,13 @@ class OpmDataHandler:
         self._finish()
 
     def _finish(self, reason: str | None = None) -> None:
-        """Close storage and record the terminal outcome."""
+        """Close storage and record the terminal outcome.
+
+        Parameters
+        ----------
+        reason : str or None
+            Explicit terminal reason, or None to derive it from the writer state.
+        """
         # pymmcore-plus emits sequenceCanceled followed by sequenceFinished.
         # Both signals and the worker-exit fallback share finalization.
         if self._is_finalized or self._was_canceled:

@@ -30,6 +30,13 @@ def _snap_autofocus_image(mmc: CMMCorePlus) -> np.ndarray:
     """Recover a failed alignment snap without changing its trigger settings."""
 
     def recover(first_error: Exception) -> None:
+        """Clear the failed camera sequence and buffer without changing triggers.
+
+        Parameters
+        ----------
+        first_error : Exception
+            Error from the initial camera snap.
+        """
         warning(
             "O2/O3 AUTOFOCUS CAMERA SNAP FAILED",
             f"Camera error: {first_error}",
@@ -113,6 +120,7 @@ def find_best_O3_focus_metric(
     def _measure(
         center_um: float, half_range_um: float, step_um: float, label: str
     ) -> float:
+        """Sweep around the center in micrometers and return the best valid focus."""
         if verbose:
             print(f"Starting {label} alignment.")
         positions_um = np.round(

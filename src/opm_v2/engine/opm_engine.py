@@ -74,6 +74,15 @@ class IncompleteHardwareSequenceError(RuntimeError):
     """A hardware-triggered event ended before every planned frame arrived."""
 
     def __init__(self, message: str, *, expected: int, received: int) -> None:
+        """Record the expected and observed camera frame counts.
+
+        Parameters
+        ----------
+        message : str
+            Description of the incomplete hardware sequence.
+        expected, received : int
+            Planned and delivered frame counts, respectively.
+        """
         super().__init__(message)
         self.expected_frames = expected
         self.opm_received_frames = received
@@ -93,21 +102,7 @@ def debug(header: str, *lines: object) -> None:
 
 
 class OPMEngineV2(MDAEngine):
-    """Execute OPM custom actions and camera acquisition events.
-
-    Parameters
-    ----------
-    mmc : CMMCorePlus
-        Existing Micro-Manager core instance.
-    config_path : Path
-        OPM JSON configuration path.
-    use_hardware_sequencing : bool
-        Whether pymmcore-plus may sequence compatible camera events.
-    simulate_hardware : bool or None
-        Override for external OPM hardware simulation.
-    post_teardown : callable or None
-        Optional callback used to prepare idle hardware after base teardown.
-    """
+    """Execute OPM custom actions and camera acquisition events."""
 
     def __init__(
         self,
@@ -233,6 +228,13 @@ class OPMEngineV2(MDAEngine):
     def configure_camera(self, roi: Sequence[int], exposure_ms: float) -> None:
         """Set the camera ROI and exposure from resolved acquisition settings.
 
+        Parameters
+        ----------
+        roi : sequence of int
+            Camera ROI (x, y, width, height), in pixels.
+        exposure_ms : float
+            Exposure time in milliseconds.
+
         Raises
         ------
         ValueError
@@ -333,7 +335,13 @@ class OPMEngineV2(MDAEngine):
                 self.mmcore.setProperty(lasers["name"], name + POWER_STR, power)
 
     def configure_lasers(self, settings: dict) -> None:
-        """Apply channel powers, setting disabled lasers to zero."""
+        """Apply channel powers, setting disabled lasers to zero.
+
+        Parameters
+        ----------
+        settings : dict
+            Channel states and powers in DAQ channel order.
+        """
         self._set_laser_powers(
             float(power) if enabled else 0.0
             for enabled, power in zip(
@@ -420,6 +428,11 @@ class OPMEngineV2(MDAEngine):
 
     def _apply_stage_move_speeds(self, speeds: Mapping[str, float]) -> dict[str, float]:
         """Apply per-axis speeds and return the values accepted by the adapter.
+
+        Parameters
+        ----------
+        speeds : mapping of str to float
+            Requested axis speeds in millimeters per second.
 
         Returns
         -------
@@ -516,6 +529,15 @@ class OPMEngineV2(MDAEngine):
     ) -> float:
         """Estimate an XY move duration from per-axis distance and speed.
 
+        Parameters
+        ----------
+        current_x_um, current_y_um : float
+            Current XY position in micrometers.
+        target_x_um, target_y_um : float
+            Target XY position in micrometers.
+        speed_x_mm_s, speed_y_mm_s : float
+            X and Y travel speeds in millimeters per second.
+
         Returns
         -------
         float
@@ -541,6 +563,15 @@ class OPMEngineV2(MDAEngine):
         speed_y_mm_s: float,
     ) -> tuple[int, float]:
         """Select a temporary timeout for initial or non-adjacent XY moves.
+
+        Parameters
+        ----------
+        current_x_um, current_y_um : float
+            Current XY position in micrometers.
+        target_x_um, target_y_um : float
+            Target XY position in micrometers.
+        speed_x_mm_s, speed_y_mm_s : float
+            X and Y travel speeds in millimeters per second.
 
         Returns
         -------
@@ -577,6 +608,15 @@ class OPMEngineV2(MDAEngine):
         include_initial_move: bool = True,
     ) -> bool:
         """Return whether an XY move should use the accelerated move speed.
+
+        Parameters
+        ----------
+        estimated_duration_s : float
+            Estimated travel time in seconds.
+        timeout_ms : int
+            Normal stage timeout in milliseconds.
+        include_initial_move : bool
+            Treat the first stage move as large regardless of distance.
 
         Returns
         -------
@@ -752,7 +792,19 @@ class OPMEngineV2(MDAEngine):
         stop_on_timeout: bool,
         raise_after_stop: bool = True,
     ) -> None:
-        """Wait for physical XY motion, optionally halting it on failure."""
+        """Wait for physical XY motion, optionally halting it on failure.
+
+        Parameters
+        ----------
+        timeout_ms : int
+            Temporary XY device timeout in milliseconds.
+        operation : str
+            Description for motion failure reporting.
+        stop_on_timeout : bool
+            Halt the stage if waiting fails.
+        raise_after_stop : bool
+            Re-raise the failure after halting the stage.
+        """
         xy_stage = self.mmcore.getXYStageDevice()
         if self.simulate_hardware or not xy_stage:
             return
@@ -796,7 +848,13 @@ class OPMEngineV2(MDAEngine):
         self._stage_speeds_before_sequence = {}
 
     def setup_event(self, event: MDAEvent) -> None:
-        """Prepare an OPM action or delegate a camera event to the upstream engine."""
+        """Prepare an OPM action or delegate a camera event to the upstream engine.
+
+        Parameters
+        ----------
+        event : MDAEvent
+            Next acquisition event or OPM custom action.
+        """
         if not isinstance(event.action, CustomAction):
             super().setup_event(event)
             return
@@ -878,7 +936,15 @@ class OPMEngineV2(MDAEngine):
         self._remember_tile_setup_event(event)
 
     def _setup_stage_move(self, event: MDAEvent, data_dict: dict) -> None:
-        """Move through the upstream engine with ASI speed, timeout, and readback handling."""
+        """Move through the upstream engine with ASI speed, timeout, and readback handling.
+
+        Parameters
+        ----------
+        event : MDAEvent
+            Event specifying absolute XYZ positions in micrometers.
+        data_dict : dict
+            OPM action data containing stage motion settings.
+        """
         stage_data = data_dict["Stage"]
         stage_move_speed = float(self._config["OPM"]["stage_move_speed"])
         normal_stage_move_speed_x = float(
@@ -973,7 +1039,13 @@ class OPMEngineV2(MDAEngine):
         self._stage_move_count += 1
 
     def _setup_stage_scan(self, data_dict: dict) -> None:
-        """Program ASI scan timing and arm the camera for its start pulse."""
+        """Program ASI scan timing and arm the camera for its start pulse.
+
+        Parameters
+        ----------
+        data_dict : dict
+            Custom action payload describing ASI motion and camera timing.
+        """
         stage_scan_progress = data_dict.get("StageScan")
         if self.simulate_hardware:
             previous_scan_state = self.simulated_asi_state.get("scan_state")
@@ -1082,7 +1154,13 @@ class OPMEngineV2(MDAEngine):
         self.start_asi_scan_after_camera_sequence = True
 
     def _setup_daq(self, data_dict: dict) -> None:
-        """Program DAQ waveforms before configuring camera exposure and ROI."""
+        """Program DAQ waveforms before configuring camera exposure and ROI.
+
+        Parameters
+        ----------
+        data_dict : dict
+            Custom action payload containing DAQ and camera settings.
+        """
         self.opmDAQ.clear_tasks()
 
         daq = data_dict["DAQ"]
@@ -1371,6 +1449,11 @@ class OPMEngineV2(MDAEngine):
         acquisitions, but an OPM hardware tile is atomic: advancing to another
         stage position after any missing frame would corrupt the acquisition.
 
+        Parameters
+        ----------
+        event : SequencedEvent
+            Hardware sequence containing all expected frame events.
+
         Yields
         ------
         tuple
@@ -1427,6 +1510,11 @@ class OPMEngineV2(MDAEngine):
     ) -> Iterable[tuple[NDArray, MDAEvent, FrameMetaV1]]:
         """Execute one hardware-triggered tile and restart it once on timeout.
 
+        Parameters
+        ----------
+        event : SequencedEvent
+            Hardware tile to execute and, if needed, replay transactionally.
+
         Yields
         ------
         tuple
@@ -1473,6 +1561,15 @@ class OPMEngineV2(MDAEngine):
         received_frames: int | None = None,
     ) -> None:
         """Quiesce, recover, and completely re-arm a failed camera tile.
+
+        Parameters
+        ----------
+        event : SequencedEvent
+            Failed hardware-triggered tile, including its frame events.
+        attempt : int
+            Current retry number.
+        received_frames : int or None
+            Number of frames received before the failure, if known.
 
         Raises
         ------

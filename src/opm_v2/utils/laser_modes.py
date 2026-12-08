@@ -24,6 +24,11 @@ SIMULTANEOUS_PRESETS = {
 def is_simultaneous(mode: str | None) -> bool:
     """Identify simultaneous illumination.
 
+    Parameters
+    ----------
+    mode : str or None
+        Configured illumination mode.
+
     Returns
     -------
     bool
@@ -37,6 +42,13 @@ def validate_interleaved_exposures(
     names: Sequence[str] | None = None,
 ) -> None:
     """Require identical positive exposures for a camera-clocked channel cycle.
+
+    Parameters
+    ----------
+    exposures : Sequence[float]
+        Enabled channel exposures in milliseconds.
+    names : Sequence[str] or None
+        Matching channel labels for validation messages.
 
     Raises
     ------
@@ -69,6 +81,13 @@ def simultaneous_channel_indices(
 ) -> tuple[int, int]:
     """Locate the physical lasers contributing to the combined channel.
 
+    Parameters
+    ----------
+    channel_names : Sequence[str]
+        Physical laser labels in DAQ order.
+    mode : str
+        One of the configured simultaneous illumination presets.
+
     Returns
     -------
     tuple[int, int]
@@ -88,6 +107,13 @@ def validate_simultaneous_exposures(
     exposures: Sequence[float], mode: str = SIMULTANEOUS
 ) -> None:
     """Require one finite, positive exposure shared by both physical lasers.
+
+    Parameters
+    ----------
+    exposures : Sequence[float]
+        The two selected physical laser exposures in milliseconds.
+    mode : str
+        Simultaneous preset name used for validation.
 
     Raises
     ------

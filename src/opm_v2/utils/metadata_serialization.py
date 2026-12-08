@@ -18,6 +18,18 @@ def json_metadata(value: Any, *, stringify_unknown: bool = False) -> Any:
 
     AO records are strict; the acquisition writer can retain diagnostic values
     that have no JSON representation as strings.
+
+    Parameters
+    ----------
+    value : Any
+        Metadata to convert recursively to JSON-compatible values.
+    stringify_unknown : bool
+        Permit a string representation of otherwise unsupported objects.
+
+    Returns
+    -------
+    Any
+        JSON-compatible metadata.
     """
     if isinstance(value, np.ndarray):
         value = value.tolist()

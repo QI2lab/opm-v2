@@ -31,13 +31,7 @@ _instance_pump = None
 # GlisonMP3 Class Definition
 # ----------------------------------------------------------------------------------------
 class APump:
-    """Control a peristaltic pump through its serial command protocol.
-
-    Parameters
-    ----------
-    parameters : dict or None
-        Pump port, identifier, direction, verbosity, and simulation settings.
-    """
+    """Control a peristaltic pump through its serial command protocol."""
 
     @classmethod
     def instance(cls) -> APump:

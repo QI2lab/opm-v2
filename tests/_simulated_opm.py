@@ -30,6 +30,7 @@ class MockDeviceDrivers:
 
     @classmethod
     def install(cls, monkeypatch):
+        """Replace vendor SDK I/O before constructing the production controllers."""
         drivers = cls(
             DAQDriver("MockDev"), WaveKitDriver(0.001, 0.002), PicardDriver(), []
         )
@@ -43,6 +44,7 @@ class MockDeviceDrivers:
             )
 
         def connect_board(_port):
+            """Create and retain a board for each mocked serial connection."""
             board = FirmataBoard()
             drivers.boards.append(board)
             return board
@@ -53,6 +55,7 @@ class MockDeviceDrivers:
         return drivers
 
     def configure(self, config, directory):
+        """Point a temporary config at fake SDKs while keeping physical controller paths enabled."""
         config["OPM"].update(
             simulate_hardware=False,
             fluidics_enabled=config["acq_config"]["fluidics"] != "none",
@@ -91,6 +94,12 @@ class SimulatedOPMDevices:
     focus_um = 0.4
 
     def __init__(self, controller, drivers, monkeypatch, sample=None):
+        """Attach device readbacks and deterministic optics to a real GUI controller.
+
+        Native demo adapters retain stage, camera, sequence, and MDA behavior.
+        Only device I/O and delivered pixel values are replaced. An optional fixed
+        specimen enables tests of spatial sampling and tile assembly.
+        """
         self.core = core = controller.mmc
         self.drivers = drivers
         self.mirror = controller.opm_ao_mirror
@@ -187,6 +196,7 @@ class SimulatedOPMDevices:
         native_image = core.getImage
 
         def get_property(device, prop):
+            """Read a virtual device property or delegate to the native demo adapter."""
             key = (device, prop)
             return (
                 self.properties[key]
@@ -195,6 +205,7 @@ class SimulatedOPMDevices:
             )
 
         def set_property(device, prop, value):
+            """Apply device settings and enforce DAQ/camera/ASI arming order."""
             key = (device, prop)
             if key not in self.properties:
                 return native_set(device, prop, value)
@@ -234,6 +245,7 @@ class SimulatedOPMDevices:
             self.properties[key] = str(value)
 
         def start_sequence(*args):
+            """Arm the native sequence after the simulated DAQ starts."""
             self.sequence_attempts.append(args)
             assert self.daq.programmed() and self.daq.running()
             self._remaining = int(args[-3])
@@ -242,11 +254,13 @@ class SimulatedOPMDevices:
             return native_start(*args)
 
         def stop_sequence(*args):
+            """Stop frame delivery and the native camera sequence."""
             self._remaining = 0
             self._live_active = False
             return native_stop(*args)
 
         def start_live(interval_ms):
+            """Start native live preview with internal triggering and required DAQ playback."""
             if any(self.daq.channel_states):
                 assert self.daq.programmed() and self.daq.running()
             assert get_property(self.camera, "TRIGGER SOURCE") == "INTERNAL"
@@ -255,6 +269,7 @@ class SimulatedOPMDevices:
             self.live_starts.append((core.getExposure(), tuple(core.getROI())))
 
         def pop_live_image(*args, **kwargs):
+            """Read the native live buffer and render a device-clocked preview frame."""
             image = native_pop_image(*args, **kwargs)
             if self._live_active:
                 image = self.expose()
@@ -262,6 +277,11 @@ class SimulatedOPMDevices:
             return image
 
         def pop_frame(*args, **kwargs):
+            """Deliver a native sequence frame with pixels derived from actual device state.
+
+            For an ASI scan, advance physical X by speed times exposure and require
+            the external camera start pulse before generating the image.
+            """
             _, metadata = native_pop(*args, **kwargs)
             assert self._remaining > 0
             stage_scan = self.daq.scan_type == "stage"
@@ -290,11 +310,13 @@ class SimulatedOPMDevices:
             return image, metadata
 
         def snap():
+            """Capture an internally triggered exposure and retain its measurement state."""
             assert get_property(self.camera, "TRIGGER SOURCE") == "INTERNAL"
             self.expose()
             self.measurements.append(self._last_state)
 
         def get_image(*args, **kwargs):
+            """Return the latest optical frame or delegate before any exposure occurs."""
             if self._last_image is None:
                 return native_image(*args, **kwargs)
             image = self._last_image.copy()
@@ -345,15 +367,29 @@ class SimulatedOPMDevices:
         core.mda.events.frameReady.connect(self.record_frame)
 
     def close(self):
+        """Disconnect the MDA frame listener before fixture teardown."""
         self.core.mda.events.frameReady.disconnect(self.record_frame)
 
     def record_frame(self, image, _event, _metadata):
+        """Associate the delivered image with its exact exposure readback, even after queued Qt delivery."""
         # Qt can deliver queued frameReady signals after the next exposure.
         state = self._image_states.pop(id(image))
         assert state.clocked, "Acquisition frame captured without DAQ clock"
         self.frames.append(state)
 
     def expose(self, travel_um=0.0):
+        """Clock one exposure and render from measured actuator, stage, and camera state.
+
+        Parameters
+        ----------
+        travel_um : float
+            Signed physical X travel during the exposure, in micrometers.
+
+        Returns
+        -------
+        numpy.ndarray
+            Independent camera image in the active ROI.
+        """
         core = self.core
         driver = self.drivers.daq
         exposure = float(core.getExposure())
@@ -386,9 +422,11 @@ class SimulatedOPMDevices:
         return self._last_image.copy()
 
     def render(self, state):
-        """A fixed sensor-space spot with focus, aberration and dose dependence.
+        """Render the simulated specimen or alignment spot from device readbacks.
 
-        This is a deterministic optical contract, not a calibrated PSF model.
+        Focus loss, mirror voltage error, illumination, galvo motion, and active
+        ROI determine the pixels. The model is deterministic, not a calibrated
+        optical transfer function, and does not read the planned MDA event.
         """
         focus_loss = (state.focus_um - self.focus_um) ** 2
         if state.alignment_open:

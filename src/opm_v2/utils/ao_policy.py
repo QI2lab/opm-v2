@@ -21,7 +21,20 @@ SEQUENTIAL_CORRECTIONS = [USE_START, PREVIOUS_AO, PREVIOUS_Z]
 
 
 def initial_correction(mirror: AOMirror, state: str) -> tuple[NDArray, str]:
-    """Copy a named mirror correction and its coefficient reference."""
+    """Copy a named mirror correction and its coefficient reference.
+
+    Parameters
+    ----------
+    mirror : AOMirror
+        Mirror from which the named state is obtained.
+    state : str
+        Named starting correction selected by the GUI.
+
+    Returns
+    -------
+    tuple[NDArray, str]
+        Independent coefficient array and its reference-state name.
+    """
     if state == "last optimized":
         return np.array(
             mirror.optimized_modal_coeffs, copy=True
@@ -43,6 +56,18 @@ class AOCorrectionHistory:
     def __init__(
         self, mirror: AOMirror, config: dict, *, time_major: bool = True
     ) -> None:
+        """Snapshot the starting correction for one acquisition.
+
+        Parameters
+        ----------
+        mirror : AOMirror
+            Mirror whose starting coefficients and reference are copied.
+        config : dict
+            AO settings containing the starting and sequential correction policies.
+        time_major : bool
+            Whether all depth layers of a timepoint are completed before advancing
+            time. Plane-major acquisition retains histories for other timepoints.
+        """
         self.settings = {
             "starting_correction": config["starting_correction"],
             "sequential_correction": config["sequential_correction"],
@@ -58,6 +83,13 @@ class AOCorrectionHistory:
         self, *, time_idx: int = 0, z_idx: int = 0, position: Hashable = 0
     ) -> dict:
         """Select a copied seed and provenance for an optimization.
+
+        Parameters
+        ----------
+        time_idx, z_idx : int
+            Logical timepoint and sample-depth indices.
+        position : Hashable
+            Stable lateral tile or coarse-grid identity.
 
         Returns
         -------
@@ -104,6 +136,15 @@ class AOCorrectionHistory:
         position: Hashable = 0,
     ) -> None:
         """Record only a successfully completed optimization.
+
+        Parameters
+        ----------
+        coefficients : NDArray
+            Successfully applied final modal coefficients in the starting reference.
+        time_idx, z_idx : int
+            Logical timepoint and depth layer of the completed optimization.
+        position : Hashable
+            Lateral identity used to match the next depth layer.
 
         Raises
         ------

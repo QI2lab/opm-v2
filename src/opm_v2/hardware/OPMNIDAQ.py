@@ -56,50 +56,15 @@ def _load_daqmx() -> None:
 
 
 class OPMNIDAQ:
-    """Class to control NIDAQ for the qi2lab-OPM.
+    """Control the OPM laser and galvo waveforms through NI-DAQmx.
 
-    This class is specialized to run an OPM where the camera provides the external timing. The current config expects there to be
-    an analog output for a image scanning galvo mirror, an analog output for a projection galvo mirror, multiple digital output to laser control,
-    and appropriate wiring for TTL triggering from the camera into a digital input.
+    * ``2d`` holds both galvos at neutral while the camera clocks illumination.
+    * ``mirror`` advances the image galvo after each complete camera channel cycle.
+    * ``stage`` holds the galvos stationary; ASI supplies the camera start pulse.
+    * ``projection`` sweeps both galvos during each camera exposure.
 
-    There are multiple modes possible.
-
-    The first three modes use the camera for all timing:
-
-    scan_type = "2d"
-        This mode snaps an image for each of the requested laser in sequential order, with both mirrors at the neutral position.
-        The images are a single oblique plane each. The "EXPOSURE OUT" timing of the camera controls when the lasers are active, if laser blanking
-        is "True".
-    scan_type = "mirror"
-        This mode snaps image for each of the requested lasers in sequential order at "N" image galvo mirror positions to form an oblique volume.
-        The "EXPOSURE TIMING" of the camera controls when the lasers are active, if laser blanking is "True". The changing edge of the "EXPOSURE OUT"
-        timing of the camera controls when the image galvo mirror advances to the next discrete position.
-    scan_type = "stage"
-        This mode is similar to "2d". The camera hardware captures and delivers
-        the frames after receiving the configured stage-sync pulse. ASI controls
-        only the stage/PLC hardware that produces that pulse.
-
-    The last mode uses the camera "EXPOSURE OUT" to initiate waveform playback at a set speed.
-
-    scan_type = "projection"
-        This mode snaps an image where both the image and projection galvo mirrors sweep through a set of voltages during a SINGLE camera exposure.
-        When the timing is correct for this mode, the resulting image is a Z sum projection of the swept volume, with a 1/cos(30 degrees) shrink factor
-        applied.
-
-    Parameters
-    ----------
-    scan_type: str, default = "2d"
-        scan type
-    exposure_ms: float, default = 50.0
-        exposure time in milliseconds
-    laser_blanking: bool, default = True
-        synchronize laser output to the camera rolling shutter being fully open. For fast imaging, this likely needs to be `False`
-    image_mirror_calibration: float, default = .043
-        image mirror calibration in V/um
-    projection_mirror_calibration: float, default = .0052
-        projection mirror calibration in V/um
-    image_mirror_step_um: float, default = 0.4
-        image mirror step size in um. default value is Nyquist sampled for our OPM.
+    The simulator retains waveform parameters and task lifecycle state without
+    connecting to the NI runtime.
     """
 
     @classmethod
@@ -339,12 +304,13 @@ class OPMNIDAQ:
 
     @laser_blanking.setter
     def laser_blanking(self, value: bool) -> None:
-        """Set the exposure time in milliseconds.
+        """Set whether illumination follows the camera's open exposure interval.
 
         Parameters
         ----------
         value : bool
-            Laser blanking state: Active (True) or Inactive (False)
+            True gates the laser outputs with the camera exposure; False leaves
+            enabled illumination active through the cycle.
         """
         self._laser_blanking = value
 

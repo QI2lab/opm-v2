@@ -15,6 +15,11 @@ class AOCancelled(Exception):
 def check_ao_stop(stop_requested: Callable[[], bool] | None) -> None:
     """Raise AOCancelled when the supplied stop predicate is set.
 
+    Parameters
+    ----------
+    stop_requested : callable or None
+        Cooperative cancellation predicate; None means no stop was requested.
+
     Raises
     ------
     AOCancelled

@@ -16,6 +16,13 @@ XY_SPEED_PROPERTIES = {
 def constrain_stage_speed(prop: DeviceProperty, speed: float) -> float:
     """Clamp a speed to the adapter's range and supported numeric values.
 
+    Parameters
+    ----------
+    prop : DeviceProperty
+        Numeric stage-speed property supplied by the adapter.
+    speed : float
+        Requested speed in the property's units (mm/s for the ASI axes).
+
     Returns
     -------
     float

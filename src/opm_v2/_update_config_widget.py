@@ -81,7 +81,24 @@ class OPMSettingsV2(QWidget):
         width: int = 80,
         connect_to_fn: Callable[..., Any] | None = None,
     ) -> QSpinBox:
-        """Create an integer control with an optional change callback."""
+        """Create an integer control with an optional change callback.
+
+        Parameters
+        ----------
+        value : int
+            Initial value.
+        min, max : int
+            Inclusive range.
+        width : int
+            Fixed width in pixels.
+        connect_to_fn : callable or None
+            Optional valueChanged callback.
+
+        Returns
+        -------
+        QSpinBox
+            Configured integer control.
+        """
         spbx = QSpinBox()
         spbx.setRange(min, max)
         spbx.setValue(value)
@@ -99,7 +116,24 @@ class OPMSettingsV2(QWidget):
         current: str | None = None,
         connect_to_fn: Callable[..., Any] | None = None,
     ) -> QComboBox:
-        """Create a selector with its saved value and change callback."""
+        """Create a selector with its saved value and change callback.
+
+        Parameters
+        ----------
+        items : list[str]
+            Available choices.
+        width : int
+            Fixed width in pixels.
+        current : str or None
+            Initially selected text, if specified.
+        connect_to_fn : callable or None
+            Optional currentIndexChanged callback.
+
+        Returns
+        -------
+        QComboBox
+            Configured selector.
+        """
         cmbx = QComboBox()
         cmbx.addItems(items)
         if current is not None:
@@ -117,7 +151,24 @@ class OPMSettingsV2(QWidget):
         interval: int = 1,
         connect_to_fn: Callable[..., Any] | None = None,
     ) -> QSlider:
-        """Create a horizontal slider, setting its range before its value."""
+        """Create a horizontal slider, setting its range before its value.
+
+        Parameters
+        ----------
+        value : float
+            Initial value, truncated to an integer.
+        min, max : int
+            Inclusive range.
+        interval : int
+            Tick interval.
+        connect_to_fn : callable or None
+            Optional valueChanged callback.
+
+        Returns
+        -------
+        QSlider
+            Configured horizontal slider.
+        """
         sldr = QSlider(Qt.Orientation.Horizontal)
         sldr.setRange(min, max)
         sldr.setValue(int(value))
@@ -136,7 +187,28 @@ class OPMSettingsV2(QWidget):
         width: int = 80,
         connect_to_fn: Callable[..., Any] | None = None,
     ) -> QDoubleSpinBox:
-        """Create a decimal control with an optional change callback."""
+        """Create a decimal control with an optional change callback.
+
+        Parameters
+        ----------
+        value : float
+            Initial value.
+        min, max : float
+            Inclusive range.
+        precision : int
+            Number of decimal places.
+        interval : float
+            Single-step increment.
+        width : int
+            Fixed width in pixels.
+        connect_to_fn : callable or None
+            Optional valueChanged callback.
+
+        Returns
+        -------
+        QDoubleSpinBox
+            Configured decimal control.
+        """
         dbspbx = QDoubleSpinBox()
         dbspbx.setRange(min, max)
         dbspbx.setDecimals(precision)
@@ -387,7 +459,6 @@ class OPMSettingsV2(QWidget):
 
     def _create_mode_settings(self) -> None:
         """Build acquisition mode, autofocus, shutter, and fluidics controls."""
-
         self.cmbx_opm_mode = self.create_combobox(
             items=self.config["OPM"]["imaging_modes"],
             width=125,
@@ -815,7 +886,13 @@ class OPMSettingsV2(QWidget):
         self.stop_button.setText("STOP OPM Acquisition")
 
     def set_acquisition_idle(self, *_args: object) -> None:
-        """Reset acquisition buttons after an MDA sequence finishes."""
+        """Reset acquisition buttons after an MDA sequence finishes.
+
+        Parameters
+        ----------
+        *_args : object
+            Unused MDA signal arguments.
+        """
         self.set_acquisition_running(False)
 
     def set_stop_pending(self) -> None:
@@ -864,13 +941,25 @@ class OPMSettingsV2(QWidget):
             slider.setValue(round(spinbox.value()))
 
     def update_mirror_scan_range(self, *_: object) -> None:
-        """Copy the mirror range into projection settings and save changes."""
+        """Copy the mirror range into projection settings and save changes.
+
+        Parameters
+        ----------
+        *_ : object
+            Unused Qt signal arguments.
+        """
         with QSignalBlocker(self.spbx_proj_image_range):
             self.spbx_proj_image_range.setValue(self.spbx_mirror_image_range.value())
         self.update_config()
 
     def update_projection_scan_range(self, *_: object) -> None:
-        """Copy the projection range into mirror settings and save changes."""
+        """Copy the projection range into mirror settings and save changes.
+
+        Parameters
+        ----------
+        *_ : object
+            Unused Qt signal arguments.
+        """
         with QSignalBlocker(self.spbx_mirror_image_range):
             self.spbx_mirror_image_range.setValue(self.spbx_proj_image_range.value())
         self.update_config()
@@ -897,6 +986,8 @@ class OPMSettingsV2(QWidget):
             Widget containing the laser power.
         exposure_widget : QDoubleSpinBox
             Widget containing the camera exposure.
+        *_ : object
+            Unused Qt signal arguments.
         """
         checked = state_widget.isChecked()
         power = power_widget.value()

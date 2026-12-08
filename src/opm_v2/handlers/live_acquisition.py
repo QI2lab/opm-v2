@@ -32,6 +32,11 @@ _ORIENTATION_KEYS = (
 def acquisition_sidecar_paths(data_path: Path) -> tuple[Path, Path]:
     """Return manifest and lifecycle-log paths for an OME-Zarr store.
 
+    Parameters
+    ----------
+    data_path : pathlib.Path
+        Path of the acquisition data store.
+
     Returns
     -------
     tuple[pathlib.Path, pathlib.Path]
@@ -60,6 +65,21 @@ def build_live_acquisition_manifest(
     pixel_size_um: float,
 ) -> dict[str, Any]:
     """Build the versioned live-processing manifest from a completed event plan.
+
+    Parameters
+    ----------
+    data_path : pathlib.Path
+        Destination OME-Zarr store.
+    index_sizes : mapping of str to int
+        Planned sizes of the t, p, c, and z axes.
+    acquisition_order : sequence of str
+        Axis traversal order.
+    events : sequence of MDAEvent
+        Resolved acquisition events, including image metadata.
+    config : mapping
+        Acquisition and instrument configuration.
+    pixel_size_um : float
+        Effective camera pixel size in micrometers.
 
     Returns
     -------
@@ -124,6 +144,11 @@ def build_live_acquisition_manifest(
 
 def validate_live_acquisition_manifest(manifest: Mapping[str, Any]) -> None:
     """Validate the public version-1 live-acquisition manifest schema.
+
+    Parameters
+    ----------
+    manifest : mapping
+        Candidate JSON-compatible manifest.
 
     Raises
     ------
@@ -194,7 +219,15 @@ class LiveAcquisitionPublisher:
     """Own one atomic manifest and one flushed lifecycle log."""
 
     def __init__(self, data_path: Path, manifest: Mapping[str, Any]) -> None:
-        """Publish a validated manifest without starting acquisition lifecycle."""
+        """Publish a validated manifest without starting acquisition lifecycle.
+
+        Parameters
+        ----------
+        data_path : pathlib.Path
+            Destination data store, used to derive sidecar paths.
+        manifest : mapping
+            Versioned live-acquisition manifest.
+        """
         self.data_path = Path(data_path)
         self.manifest_path, self.log_path = acquisition_sidecar_paths(self.data_path)
         self.manifest = dict(manifest)
@@ -212,7 +245,13 @@ class LiveAcquisitionPublisher:
         return self._terminal_event
 
     def started(self, **diagnostics: Any) -> None:
-        """Truncate the lifecycle log and append one flushed ``started`` event."""
+        """Truncate the lifecycle log and append one flushed ``started`` event.
+
+        Parameters
+        ----------
+        **diagnostics : Any
+            Additional JSON-serializable lifecycle fields.
+        """
         with self._lock:
             if self._started:
                 return
@@ -223,6 +262,13 @@ class LiveAcquisitionPublisher:
 
     def terminal(self, event: str, **diagnostics: Any) -> None:
         """Append exactly one flushed terminal lifecycle event.
+
+        Parameters
+        ----------
+        event : str
+            Terminal lifecycle status: completed, canceled, or errored.
+        **diagnostics : Any
+            Additional JSON-serializable lifecycle fields.
 
         Raises
         ------
@@ -294,6 +340,15 @@ def _channel_records(
     config: Mapping[str, Any], image_events: Sequence[MDAEvent], count: int
 ) -> list[dict[str, Any]]:
     """Return channel records in storage-index order.
+
+    Parameters
+    ----------
+    config : mapping
+        OPM acquisition and channel configuration.
+    image_events : sequence of MDAEvent
+        Planned camera events and resolved channel metadata.
+    count : int
+        Expected channel-axis size.
 
     Returns
     -------

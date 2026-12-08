@@ -522,6 +522,7 @@ def hold_exposure(devices, monkeypatch, *, number=1):
     count = 0
 
     def capture(*args, **kwargs):
+        """Block the selected exposure until the test releases it, then call the real simulated exposure."""
         nonlocal count
         count += 1
         if count == number:
@@ -790,6 +791,7 @@ def app_controller(opm_config_factory, workspace_tmp_path):
 
 @pytest.fixture
 def mock_device_drivers(monkeypatch):
+    """Install the vendor SDK fakes for the current test."""
     return MockDeviceDrivers.install(monkeypatch)
 
 
@@ -806,6 +808,7 @@ def mock_app(
     from opm_v2._app import launch_opm_app
 
     def launch(config, name="mock.json"):
+        """Launch a production window from a temporary SDK-mocked configuration."""
         mock_device_drivers.configure(config, workspace_tmp_path)
         path = opm_config_factory.write(config, workspace_tmp_path / name)
         with pytest.warns(RuntimeWarning, match="not MMQApplication"):
@@ -818,6 +821,7 @@ def mock_app(
             )
 
         def shutdown(window):
+            """Wait for production shutdown before closing the Qt window."""
             controller = window.opm_controller
             controller.request_shutdown()
             qtbot.waitUntil(lambda: controller._shutdown_complete, timeout=30000)
@@ -831,6 +835,7 @@ def mock_app(
 
 @pytest.fixture
 def ao_app(mock_app, opm_config_factory):
+    """Launch the projection-mode GUI with the fake WaveKit mirror."""
     return mock_app(opm_config_factory(mode="projection"), "mirror.json")
 
 
@@ -839,6 +844,7 @@ def mock_microscope(request, monkeypatch, mock_device_drivers):
     """Attach optical and ASI feedback to a fully initialized mock app."""
 
     def attach(controller, sample=None):
+        """Attach simulated device physics and register listener cleanup."""
         devices = SimulatedOPMDevices(
             controller, mock_device_drivers, monkeypatch, sample=sample
         )

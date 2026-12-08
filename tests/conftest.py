@@ -33,6 +33,7 @@ def hardware_io_boundary(monkeypatch) -> None:
     from opm_v2._update_config_widget import OPMSettingsV2
 
     def unmocked_transport(*_args, **_kwargs):
+        """Fail any attempted direct serial hardware access."""
         raise AssertionError("Hardware I/O must use a test mock")
 
     monkeypatch.setattr(serial, "Serial", unmocked_transport)
@@ -54,6 +55,7 @@ def hardware_io_boundary(monkeypatch) -> None:
     create_gui = _app.create_mmgui
 
     def demo_gui(*args, **kwargs):
+        """Allow native demo GUI creation but reject instrument adapter configurations."""
         config = kwargs.get("mm_config")
         assert config is False or (
             config is not None and Path(config).name == "MMConfig_demo.cfg"
@@ -61,15 +63,18 @@ def hardware_io_boundary(monkeypatch) -> None:
         return create_gui(*args, **kwargs)
 
     def check_test_config(path):
+        """Reject writes through the canonical instrument configuration path."""
         assert Path(path).resolve() != _app.DEFAULT_CONFIG_PATH.resolve(), (
             "Tests must use a temporary OPM configuration"
         )
 
     def test_configuration(store, path):
+        """Construct the real configuration store after checking its test path."""
         check_test_config(path)
         initialize_store(store, path)
 
     def test_widget(widget, config_path, parent=None):
+        """Construct the real settings widget after checking its test path."""
         check_test_config(config_path)
         initialize_widget(widget, config_path, parent)
 

@@ -9,19 +9,7 @@ _instance_ob1 = None
 
 
 class OB1Controller:
-    """Control OB1 handshake signals through Arduino pins.
-
-    Parameters
-    ----------
-    port : str
-        Arduino serial port.
-    to_OB1_pin : int
-        Arduino output pin connected to the OB1.
-    from_OB1_pin : int
-        Arduino input pin receiving the OB1 acknowledgement.
-    simulate : bool
-        Whether to use the in-memory backend.
-    """
+    """Control OB1 handshake signals through Arduino pins."""
 
     @classmethod
     def instance(cls) -> "OB1Controller":
