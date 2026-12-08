@@ -1,9 +1,12 @@
 """Validate the physical dependencies of the shared microscope simulation."""
 
+import json
+import threading
+
 import numpy as np
 import pytest
 from pymmcore_gui._qt.QtCore import Qt
-from useq import MDASequence
+from useq import GridFromEdges, MDASequence
 
 from opm_v2.engine.opm_custom_events import TILE_RETRY_ATTEMPT_METADATA_KEY
 
@@ -105,7 +108,11 @@ def test_o2o3_optimize_now_respects_absolute_sensor_spot(
     assert not devices.daq.running()
 
 
+@pytest.mark.parametrize("mode", ["mirror", "stage", "timelapse"])
+@pytest.mark.parametrize("persistent", [False, True], ids=["recover", "abort"])
 def test_short_camera_tile_restarts_the_real_device_clock(
+    mode,
+    persistent,
     mock_app,
     mock_microscope,
     opm_config_factory,
@@ -116,16 +123,31 @@ def test_short_camera_tile_restarts_the_real_device_clock(
     monkeypatch,
 ):
     config = opm_config_factory(
-        mode="mirror",
+        mode=mode,
         active_channels=(1, 3),
         camera_shape=(32, 16),
-        scan_range_um=4,
+        scan_range_um=0 if mode == "timelapse" else 4,
         scan_axis_step_um=2,
+        updates={
+            "acq_config": {"o2o3_mode": "per xyz position" if persistent else "none"}
+        },
     )
     controller, _ = mock_app(config)
     devices = mock_microscope(controller)
     core = controller.mmc
-    controller.mda_widget.setValue(MDASequence(stage_positions=[(0, 0, 0)]))
+    sequence = (
+        MDASequence(
+            grid_plan=GridFromEdges(
+                top=4, bottom=0, left=0, right=10 if persistent else 0
+            )
+        )
+        if mode == "stage"
+        else MDASequence(
+            stage_positions=[(0, 0, 0), (0, 10, 0)] if persistent else [(0, 0, 0)],
+            time_plan={"loops": 2, "interval": 0} if mode == "timelapse" else None,
+        )
+    )
+    controller.mda_widget.setValue(sequence)
     controller.mda_widget.save_info.setValue(workspace_tmp_path / "retry.ome.zarr")
     start_sequence = core.startSequenceAcquisition
     counts = []
@@ -133,19 +155,43 @@ def test_short_camera_tile_restarts_the_real_device_clock(
     def short_first_sequence(*args):
         count = int(args[-3])
         counts.append(count)
-        if len(counts) == 1:
+        if persistent or len(counts) == 1:
             args = (*args[:-3], 1, *args[-2:])
         return start_sequence(*args)
 
     monkeypatch.setattr(core, "startSequenceAcquisition", short_first_sequence)
+    errors = []
+    monkeypatch.setattr(
+        threading, "excepthook", lambda args: errors.append(args.exc_value)
+    )
     with qtbot.waitSignal(core.mda.events.sequenceFinished, timeout=30000):
         qtbot.mouseClick(
             controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
         )
+    qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=5000)
+    assert counts == [4, 4]
+    if mode == "stage":
+        assert len(devices.scan_starts) == 2
+        assert [scan["start_um"] for scan in devices.scan_starts] == [0, 0]
+        assert [scan["stop_um"] for scan in devices.scan_starts] == [4, 4]
+        assert devices.properties[(devices.xy, "ScanState")] == "Idle"
+    else:
+        assert not devices.scan_starts
+    if persistent:
+        assert core.mda.status.finish_reason.name == "ERRORED"
+        assert len(errors) == 1
+        assert not controller.data_handler.is_finalized
+        assert len(devices.frames) == 2
+        assert all(event.index["p"] == 0 for event in camera_frame_recorder.events)
+        # The retry is bounded; neither the second tile nor its autofocus runs.
+        assert devices.drivers.shutter.device.requests.count("Open") == 1
+        assert not devices.daq.running() and not devices.drivers.daq.digital.any()
+        assert controller.opm_settings_widget.run_button.isEnabled()
+        return
     qtbot.waitUntil(lambda: controller.data_handler.is_finalized, timeout=5000)
     qtbot.waitUntil(lambda: len(devices.frames) == 5, timeout=5000)
     assert core.mda.status.finish_reason.name == "COMPLETED"
-    assert counts == [4, 4]
+    assert not errors
     assert [list(np.flatnonzero(frame.clock.rising)) for frame in devices.frames] == [
         [1],
         [1],
@@ -157,8 +203,6 @@ def test_short_camera_tile_restarts_the_real_device_clock(
         devices.frames[0].clock.galvos, devices.frames[1].clock.galvos
     )
     output = controller.data_handler.path
-    import json
-
     attrs = json.loads((output / "zarr.json").read_text())["attributes"]
     frames = attrs["ome_writers"]["frame_metadata"]
     assert len(frames) == 4

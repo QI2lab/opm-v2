@@ -1345,6 +1345,11 @@ class OPMAppController:
                 )
                 self._cleanup("clear camera buffer", self.mmc.clearCircularBuffer)
             if self.data_handler is not None:
+                if self._opm_mda_thread is not None:
+                    self._cleanup(
+                        "finalize acquisition writer",
+                        self.data_handler.finalize_pending,
+                    )
                 self._cleanup("close acquisition writer", self.data_handler.close)
                 self.data_handler = None
             if self.opm_nidaq is not None:
@@ -1907,6 +1912,18 @@ class OPMAppController:
         ):
             return
 
+        if (
+            self._opm_mda_thread is not None
+            and not self._opm_mda_thread.is_alive()
+            and self.data_handler is not None
+        ):
+            # The upstream relay is joined by the worker, but its stop signal
+            # can arrive before the final notification is enqueued.
+            try:
+                self.data_handler.finalize_pending()
+            except Exception as exc:
+                self.warning("ACQUISITION FINALIZATION FAILED", str(exc))
+
         preview = self._suspended_live_preview
         if preview is not None:
             self.mmc.events.sequenceAcquisitionStarted.connect(
@@ -2361,7 +2378,11 @@ class OPMAppController:
             f"Output path: {output}",
         )
 
-        opm_events, handler = self.create_opm_events(optimize_now, opm_mode, output)
+        try:
+            opm_events, handler = self.create_opm_events(optimize_now, opm_mode, output)
+        except ValueError as exc:
+            self.warning("ACQUISITION NOT STARTED", str(exc))
+            return
         self.data_handler = handler
         if handler is not None:
             handler.set_finish_reason_getter(lambda: self.mmc.mda.status.finish_reason)

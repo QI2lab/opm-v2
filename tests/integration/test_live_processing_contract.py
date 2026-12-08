@@ -212,9 +212,13 @@ def test_explicit_mirror_selection_overrides_stale_stage_metadata(
 
 
 @pytest.mark.parametrize("terminal_event", ["completed", "canceled", "errored"])
+@pytest.mark.parametrize(
+    "lost_terminal_callback", [False, True], ids=["relay", "worker-exit"]
+)
 def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
     workspace_tmp_path,
     terminal_event,
+    lost_terminal_callback,
 ) -> None:
     """Keep one pollable log containing lifecycle events and no tile records."""
     output = workspace_tmp_path / f"lifecycle-{terminal_event}.ome.zarr"
@@ -247,12 +251,13 @@ def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
             {"runner_time_ms": 0.0, "exposure_ms": 1.5},
         )
         assert [record["event"] for record in _read_json_lines(log_path)] == ["started"]
-        handler.sequenceFinished(sequence)
+    handler.set_finish_reason_getter(lambda: terminal_event)
+    if lost_terminal_callback:
+        handler.finalize_pending()
     elif terminal_event == "canceled":
         handler.sequenceCanceled(sequence)
         handler.sequenceFinished(sequence)
     else:
-        handler.set_finish_reason_getter(lambda: "errored")
         handler.sequenceFinished(sequence)
 
     records = _read_json_lines(log_path)
@@ -265,5 +270,6 @@ def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
     # Repeated cleanup callbacks cannot append a second terminal record.
     if terminal_event != "canceled":
         handler.sequenceFinished(sequence)
+    handler.finalize_pending()
     assert _read_json_lines(log_path) == records
     assert list(output.parent.glob(f"{log_path.stem}*")) == [log_path]

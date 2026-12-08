@@ -540,7 +540,7 @@ class OpmDataHandler:
             mirror._frame_metadata[metadata_slot] = replacement
             mirror._dirty = True
 
-    def sequenceFinished(self, _sequence: MDASequence) -> None:
+    def sequenceFinished(self, _sequence: MDASequence | None) -> None:
         """Close the writer after successful sequence completion.
 
         Parameters
@@ -607,7 +607,7 @@ class OpmDataHandler:
             f"Output: {self.path}",
         )
 
-    def sequenceCanceled(self, _sequence: MDASequence) -> None:
+    def sequenceCanceled(self, _sequence: MDASequence | None) -> None:
         """Close the writer after sequence cancellation.
 
         Parameters
@@ -642,6 +642,20 @@ class OpmDataHandler:
         """Publish one terminal lifecycle event when sidecars are enabled."""
         if self._publisher is not None:
             self._publisher.terminal(event, **diagnostics)
+
+    def finalize_pending(self) -> None:
+        """Finalize after the MDA worker exits if its terminal callback was lost."""
+        if self._is_finalized or self._was_canceled:
+            return
+        if self._publisher is not None and self._publisher.terminal_event is not None:
+            return
+        finish_reason = (
+            self._finish_reason_getter() if self._finish_reason_getter else None
+        )
+        if str(finish_reason).casefold().endswith("canceled"):
+            self.sequenceCanceled(None)
+        else:
+            self.sequenceFinished(None)
 
     def close(self) -> None:
         """Flush and close the active ome-writers stream."""
