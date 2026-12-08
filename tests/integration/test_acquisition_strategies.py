@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
+from pymmcore_gui._qt.QtCore import Qt
+from tests._fixtures import run_saved_acquisition
 from useq import CustomAction, GridFromEdges, MDASequence
 
 from opm_v2.engine.opm_custom_events import ACTION_DAQ
@@ -31,20 +34,12 @@ _STAGE_SINGLE_REGION_STRATEGIES = {
 }
 
 
-def _unsupported_expectation(
-    mode: str, strategy_name: str
-) -> tuple[type[Exception], str] | None:
-    """Return the expected error for an invalid mode/plan combination.
-
-    Returns
-    -------
-    tuple[type[Exception], str] or None
-        Exception type and message pattern, or ``None`` for valid pairings.
-    """
+def _unsupported_expectation(mode: str, strategy_name: str) -> str | None:
+    """Return the expected refusal message for an invalid mode/plan pair."""
     if mode == "stage" and strategy_name.startswith("literal_"):
-        return ValueError, "requires ROI regions"
+        return "requires ROI regions"
     if mode == "stage" and strategy_name.startswith("stage_explorer_multiple_"):
-        return ValueError, "supports exactly one"
+        return "supports exactly one"
     return None
 
 
@@ -81,10 +76,14 @@ def test_every_mode_spatial_plan_combination(
     demo_core,
     workspace_tmp_path,
     opm_config_factory,
-    simulated_acquisition_hardware,
-    split_events,
+    mock_app,
+    mock_microscope,
+    qtbot,
+    camera_frame_recorder,
+    read_tensorstore_array,
+    caplog,
 ) -> None:
-    """Build every valid strategy and explicitly reject invalid pairings."""
+    """Execute every valid spatial plan and reject incompatible GUI selections."""
     mode = acquisition_mode
     strategy = spatial_plan_strategy
     sequence, region_expectations = strategy.build(
@@ -104,71 +103,87 @@ def test_every_mode_spatial_plan_combination(
         scan_axis_step_um=2.0,
         updates={"acq_config": {"stage_scan": {"max_stage_scan_range_um": 100.0}}},
     )
-    output = workspace_tmp_path / f"{mode}-{strategy.name}.ome.zarr"
+    output = workspace_tmp_path / "spatial.ome.zarr"
     unsupported_expectation = _unsupported_expectation(mode, strategy.name)
-    builder = _BUILDERS[mode]
+    controller, _ = mock_app(config)
+    devices = mock_microscope(controller)
 
     if unsupported_expectation is not None:
-        exception_type, error_pattern = unsupported_expectation
-        with pytest.raises(exception_type, match=error_pattern):
-            builder(demo_core, config, sequence, output)
+        controller.mda_widget.setValue(sequence)
+        controller.mda_widget.save_info.setValue(output)
+        qtbot.mouseClick(
+            controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
+        )
+        assert unsupported_expectation in caplog.text
+        assert not controller._acquisition_is_running()
+        assert controller.data_handler is None
+        assert (
+            not devices.frames
+            and not devices.sequence_attempts
+            and not devices.daq.running()
+        )
         return
 
-    events, handler = builder(demo_core, config, sequence, output)
-    try:
-        image_events, _custom_actions = split_events(events)
-        assert image_events
-        assert handler.index_sizes["p"] >= 1
-        assert sorted({event.index["p"] for event in image_events}) == list(
-            range(handler.index_sizes["p"])
+    run_saved_acquisition(controller, qtbot, sequence, output)
+    handler = controller.data_handler
+    recorder = camera_frame_recorder
+    image_events = recorder.events
+    recorder.assert_matches_dataset(handler.path, read_tensorstore_array)
+    assert len(devices.frames) == len(image_events)
+    for state, event in zip(devices.frames, image_events, strict=True):
+        stage = event.metadata["Stage"]["physical_stage_command_um"]
+        np.testing.assert_allclose(
+            state.xyz_um, [stage[axis] for axis in "xyz"], atol=0.15
         )
-        spatial_summary = handler.acquisition_metadata["resolved_spatial_plan"]
-        assert (
-            spatial_summary["resolved_stage_positions"]["count"]
-            == (handler.index_sizes["p"])
+        assert state.clocked and list(np.flatnonzero(state.clock.rising)) == [0]
+    assert image_events
+    assert handler.index_sizes["p"] >= 1
+    assert sorted({event.index["p"] for event in image_events}) == list(
+        range(handler.index_sizes["p"])
+    )
+    spatial_summary = handler.acquisition_metadata["resolved_spatial_plan"]
+    assert (
+        spatial_summary["resolved_stage_positions"]["count"] == handler.index_sizes["p"]
+    )
+    if strategy.kind == "stage_explorer":
+        expected_source = (
+            "stage_explorer_metadata" if strategy.with_coverslip else "flat_parent_z"
         )
-        if strategy.kind == "stage_explorer":
-            expected_source = (
-                "stage_explorer_metadata"
+        assert spatial_summary["coverslip_source"] == expected_source
+        if strategy.with_coverslip:
+            assert all(
+                region["coverslip_plane"] is not None
+                for region in spatial_summary["regions"]
+            )
+    if strategy.kind == "literal":
+        assert handler.index_sizes["p"] == strategy.position_count
+    elif strategy.kind == "stage_explorer":
+        represented_regions: set[int] = set()
+        first_event_by_position = {}
+        for event in image_events:
+            first_event_by_position.setdefault(event.index["p"], event)
+        for event in first_event_by_position.values():
+            stage = event.metadata["Stage"]
+            region_index, bounds, plane = _matching_region(
+                float(stage["x_pos"]), float(stage["y_pos"]), region_expectations
+            )
+            represented_regions.add(region_index)
+            expected_z = (
+                plane.z_at(stage["x_pos"], stage["y_pos"])
                 if strategy.with_coverslip
-                else "flat_parent_z"
+                else bounds[4]
             )
-            assert spatial_summary["coverslip_source"] == expected_source
-            if strategy.with_coverslip:
-                assert all(
-                    region["coverslip_plane"] is not None
-                    for region in spatial_summary["regions"]
-                )
-
-        if strategy.kind == "literal":
-            assert handler.index_sizes["p"] == strategy.position_count
-        elif strategy.kind == "stage_explorer":
-            represented_regions: set[int] = set()
-            first_event_by_position = {}
-            for event in image_events:
-                first_event_by_position.setdefault(event.index["p"], event)
-            for event in first_event_by_position.values():
-                stage = event.metadata["Stage"]
-                region_index, bounds, plane = _matching_region(
-                    float(stage["x_pos"]),
-                    float(stage["y_pos"]),
-                    region_expectations,
-                )
-                represented_regions.add(region_index)
-                expected_z = (
-                    plane.z_at(stage["x_pos"], stage["y_pos"])
-                    if strategy.with_coverslip
-                    else bounds[4]
-                )
-                assert stage["z_pos"] == pytest.approx(expected_z, abs=0.01)
-            assert represented_regions == set(range(strategy.position_count))
-
-        if mode == "stage":
-            assert strategy.name == "native_grid" or (
-                strategy.name in _STAGE_SINGLE_REGION_STRATEGIES
-            )
-    finally:
-        handler.close()
+            assert stage["z_pos"] == pytest.approx(expected_z, abs=0.01)
+        assert represented_regions == set(range(strategy.position_count))
+    if mode == "stage":
+        assert (
+            strategy.name == "native_grid"
+            or strategy.name in _STAGE_SINGLE_REGION_STRATEGIES
+        )
+        assert len(devices.scan_starts) == handler.index_sizes["p"]
+    else:
+        assert not devices.scan_starts
+    assert not devices.daq.running() and not devices.drivers.daq.digital.any()
 
 
 @pytest.mark.parametrize(

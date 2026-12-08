@@ -23,6 +23,10 @@ with fake vendor SDKs in [_hardware_mocks.py](_hardware_mocks.py).
 Native Live, Snap, Config Groups, and alignment-shutter controls use those same
 SDK fakes. Tests verify camera/DAQ readback, acquisition handoffs, and cleanup
 after rejected hardware commands.
+All nonempty interleaved laser masks and all three simultaneous pairs are
+clocked through the four NI waveform programs with both blanking states. Saved
+Qt acquisitions cover projection, stage, swept and static mirror scans, and
+swept and static timelapse, including continuous and timed series.
 Demo-only waveform tests use `OPMNIDAQ(simulate=True)`; task and reset failures
 are tested at the NI SDK boundary.
 [_simulated_opm.py](_simulated_opm.py) clocks the actual NI buffers, simulates ASI
@@ -30,6 +34,12 @@ motion, and renders sensor-space images from illumination, exposure, focus,
 galvo samples, and actuator readback. The native MMCore runner delivers frames
 and metadata to the real storage handlers. AO metrics and optimization remain
 active.
+
+AO scheduling tests compare the saved optimized coefficients with actuator
+readbacks at each image exposure, including distinct tile corrections,
+previous-Z initialization, and zero versus nonzero time intervals. STOP,
+camera retry, rejected plans, device failures, and missing relay terminal
+notifications exercise the same acquisition and storage paths.
 
 [_specimen.py](_specimen.py) defines fixed, multicolor fluorescent beads in
 laboratory coordinates. The camera integrates their fluorescence through a

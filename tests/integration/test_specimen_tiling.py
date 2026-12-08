@@ -7,7 +7,7 @@ import pytest
 from pymmcore_gui._qt.QtCore import Qt
 from scipy import ndimage as ndi
 from tests._specimen import FluorescentBeads, assert_landmarks
-from useq import AbsolutePosition, GridFromEdges, MDASequence
+from useq import AbsolutePosition, GridFromEdges, GridFromPolygon, MDASequence
 
 
 def _specimen():
@@ -108,8 +108,10 @@ def _assemble_laboratory_volume(tiles, manifest, *, time, channel, xyz):
 
 
 @pytest.mark.parametrize("mode", ["mirror", "stage", "timelapse"])
+@pytest.mark.parametrize("polygon", [False, True], ids=["rectangle", "polygon"])
 def test_multicolor_depth_tiles_recover_fixed_specimen(
     mode,
+    polygon,
     demo_core,
     mock_app,
     mock_microscope,
@@ -157,13 +159,20 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
     devices = mock_microscope(controller, sample=sample)
     demo_core.setPosition(devices.o3, devices.focus_um)
     devices.mirror.set_mirror_voltage(devices.target_voltage)
+    grid = (
+        GridFromPolygon(
+            vertices=[(0, 0), (16, 0), (16, 14), (8, 14), (8, 12), (0, 12)],
+            fov_width=12,
+            fov_height=16,
+        )
+        if polygon
+        else GridFromEdges(
+            left=0, right=16, top=14, bottom=0, fov_width=12, fov_height=16
+        )
+    )
     region = AbsolutePosition(
         z=0,
-        sequence=MDASequence(
-            grid_plan=GridFromEdges(
-                left=0, right=16, top=14, bottom=0, fov_width=12, fov_height=16
-            )
-        ),
+        sequence=MDASequence(grid_plan=grid),
     )
     controller.mda_widget.setValue(
         MDASequence(stage_positions=[region], time_plan={"loops": 2, "interval": 0})
@@ -227,7 +236,9 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
             reference = image
 
 
+@pytest.mark.parametrize("polygon", [False, True], ids=["literal", "polygon"])
 def test_saved_projection_tiles_recover_planar_specimen(
+    polygon,
     demo_core,
     mock_app,
     mock_microscope,
@@ -258,8 +269,31 @@ def test_saved_projection_tiles_recover_planar_specimen(
     demo_core.setPosition(devices.o3, devices.focus_um)
     devices.mirror.set_mirror_voltage(devices.target_voltage)
     positions = [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)]
+    plan = (
+        [
+            AbsolutePosition(
+                z=0,
+                sequence=MDASequence(
+                    grid_plan=GridFromPolygon(
+                        vertices=[
+                            (0, 0),
+                            (20, 0),
+                            (20, 20),
+                            (10, 20),
+                            (10, 16),
+                            (0, 16),
+                        ],
+                        fov_width=16,
+                        fov_height=16,
+                    )
+                ),
+            )
+        ]
+        if polygon
+        else positions
+    )
     controller.mda_widget.setValue(
-        MDASequence(stage_positions=positions, time_plan={"loops": 2, "interval": 0})
+        MDASequence(stage_positions=plan, time_plan={"loops": 2, "interval": 0})
     )
     controller.mda_widget.save_info.setValue(workspace_tmp_path / "projection.ome.zarr")
     with qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=30000):
@@ -271,14 +305,15 @@ def test_saved_projection_tiles_recover_planar_specimen(
     tiles = list(
         _read_tiles(controller.data_handler.path, read_tensorstore_array, axes="tcyx")
     )
-    assert len(tiles) == len(positions)
+    if not polygon:
+        assert len(tiles) == len(positions)
     y, x = np.meshgrid(np.arange(-7, 18, 0.5), np.arange(-8, 19, 0.5), indexing="ij")
     total = np.zeros((2, 2, *x.shape))
     coverage = np.zeros_like(x, dtype=int)
-    for (volume, scale, translation, metadata), (stage_x, stage_y, _) in zip(
-        tiles, positions, strict=True
-    ):
-        np.testing.assert_allclose(translation[-2:], [stage_y, stage_x])
+    for i, (volume, scale, translation, metadata) in enumerate(tiles):
+        stage_y, stage_x = translation[-2:]
+        if not polygon:
+            np.testing.assert_allclose([stage_x, stage_y], positions[i][:2])
         assert volume.shape == (2, 2, 32, 32)
         offset = metadata[0]["event_metadata"]["Camera"]["offset"]
         assert offset == 100.0
@@ -300,4 +335,5 @@ def test_saved_projection_tiles_recover_planar_specimen(
     np.testing.assert_array_equal(reconstructed[0], reconstructed[1])
     for c, laser in enumerate((1, 3)):
         assert_landmarks(reconstructed[0, c], (x, y), xyz[spectra[:, laser] > 0, :2])
-    assert coverage[(x == 4) & (y == 4)].item() == 4
+    if not polygon:
+        assert coverage[(x == 4) & (y == 4)].item() == 4

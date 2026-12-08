@@ -1,5 +1,6 @@
 """Run the physical NI task-programming paths against a device-boundary fake."""
 
+from itertools import combinations
 from unittest.mock import call
 
 import numpy as np
@@ -7,15 +8,26 @@ import pytest
 
 
 @pytest.mark.parametrize("mode", ["2d", "projection", "mirror", "stage"])
-@pytest.mark.parametrize("simultaneous", [False, True])
+@pytest.mark.parametrize(
+    "active,simultaneous",
+    [
+        pytest.param(channels, False, id="interleaved-" + "".join(map(str, channels)))
+        for count in range(1, 6)
+        for channels in combinations(range(5), count)
+    ]
+    + [
+        pytest.param(pair, True, id="simultaneous-" + "".join(map(str, pair)))
+        for pair in ((1, 3), (2, 3), (1, 2))
+    ],
+)
 @pytest.mark.parametrize("blanking", [False, True])
 def test_physical_task_programming_preserves_waveforms_and_timing(
-    physical_daq, mode, simultaneous, blanking
+    physical_daq, mode, active, simultaneous, blanking
 ):
     daq, driver = physical_daq
     daq.set_acquisition_params(
         scan_type=mode,
-        channel_states=[False, True, False, True, False],
+        channel_states=[index in active for index in range(5)],
         exposure_ms=10,
         image_mirror_range_um=4,
         image_mirror_step_um=1,
@@ -55,13 +67,20 @@ def test_physical_task_programming_preserves_waveforms_and_timing(
     daq.start_waveform_playback()
     assert daq.running()
     assert all(tasks[name].running for name in ("TaskDI", "TaskDO", "TaskAO"))
-    channels = [[1, 3]] if simultaneous else [[1], [3]]
+    channels = [list(active)] if simultaneous else [[index] for index in active]
     n_planes = 4 if mode == "mirror" else 1
-    for plane in range(n_planes):
+    assert digital.shape == (2 * n_planes * len(channels), 8)
+    # Clock two complete cycles, including the last-to-first plane transition.
+    for plane_index in range(2 * n_planes):
+        plane = plane_index % n_planes
         for lines in channels:
             frame = driver.expose(10)
-            assert list(np.flatnonzero(frame.rising)) == (lines if blanking else [1, 3])
-            assert list(np.flatnonzero(frame.falling)) == ([] if blanking else [1, 3])
+            assert list(np.flatnonzero(frame.rising)) == (
+                lines if blanking else list(active)
+            )
+            assert list(np.flatnonzero(frame.falling)) == (
+                [] if blanking else list(active)
+            )
             if mode == "mirror":
                 assert frame.galvos[0, 0] == pytest.approx(
                     (plane - 1.5) * daq.image_mirror_calibration
@@ -79,7 +98,7 @@ def test_physical_task_programming_preserves_waveforms_and_timing(
                 np.testing.assert_array_equal(frame.galvos_after, frame.galvos[0])
             else:
                 np.testing.assert_array_equal(frame.galvos, [[0, 0]])
-    assert driver.camera_edges == 2 * n_planes * len(channels)
+    assert driver.camera_edges == 4 * n_planes * len(channels)
     daq.stop_waveform_playback()
     assert not daq.running()
     assert all(not task.running for task in tasks.values())
