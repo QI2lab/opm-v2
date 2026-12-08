@@ -1,5 +1,9 @@
 """Exercise the native GUI controls against the microscope's SDK boundaries."""
 
+import json
+from datetime import datetime
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from pymmcore_gui import WidgetAction
@@ -10,10 +14,13 @@ from pymmcore_widgets.control._rois.roi_model import RectangleROI
 from tests._fixtures import (
     channel_widgets,
     load_demo_live_controls,
+    run_saved_acquisition,
     wait_for_acquisition,
 )
 from tests._hardware_mocks import UsbError
 from useq import MDASequence
+
+from opm_v2.utils import script_io
 
 
 @pytest.fixture
@@ -428,6 +435,69 @@ def test_stage_explorer_dispatch_failure_releases_hardware(
     frame = _next_frame(devices, qtbot, live.trigger)
     assert frame.clocked
     live.trigger()
+
+
+def test_saved_mirror_slots_are_isolated_from_later_acquisitions_and_preview(
+    live_microscope, qtbot, workspace_tmp_path, monkeypatch
+):
+    controller, devices = live_microscope
+    # Repeat the user's output selection within one timestamp bucket.
+    frozen = datetime(2026, 1, 1, 12, 0, 0)
+    monkeypatch.setattr(script_io, "datetime", SimpleNamespace(now=lambda: frozen))
+    output = workspace_tmp_path / "first.ome.zarr"
+    settings = _prepare_mirror_acquisition(controller, output)
+    settings.cmbx_ao_mode.setCurrentText("none")
+    devices.mirror.output_path = workspace_tmp_path / "manual_mirror_state"
+    settings.cmbx_ao_starting_correction.setCurrentText("zeros")
+
+    def acquire(positions, destination):
+        correction = devices.mirror.current_coeffs.copy()
+        voltage = devices.mirror.current_voltage.copy()
+        run_saved_acquisition(
+            controller, qtbot, MDASequence(stage_positions=positions), destination
+        )
+        root = controller.data_handler.path.parent
+        paths = (
+            root / "ao_position_mode_amplitude.json",
+            root / "ao_position_voltage.json",
+        )
+        for path, expected in zip(paths, (correction, voltage), strict=True):
+            np.testing.assert_allclose(
+                json.loads(path.read_text()),
+                np.tile(expected, (len(positions), 1)),
+                atol=1e-7,
+            )
+        return paths
+
+    first = acquire([(0, 0, 0), (0, 12, 0)], output)
+    original = {path: path.read_bytes() for path in first}
+    settings.cmbx_ao_starting_correction.setCurrentText("system flat")
+    second = acquire([(0, 0, 0)], output)
+    assert first[0].parent != second[0].parent
+    original.update({path: path.read_bytes() for path in second})
+    assert devices.mirror.n_positions == 1
+
+    # A native Explorer preview has no acquisition-owned AO sidecar destination.
+    save = devices.mirror.save_positions_array
+    writes = []
+
+    def record_save(*args, **kwargs):
+        writes.append((args, kwargs))
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(devices.mirror, "save_positions_array", record_save)
+    controller.win.get_action(WidgetAction.STAGE_EXPLORER).trigger()
+    explorer = controller.win.get_widget(WidgetAction.STAGE_EXPLORER)
+    qtbot.waitUntil(lambda: explorer._scan_handler is not None)
+    roi = RectangleROI((0, 0), (20, 20), fov_size=explorer.camera_fov_size_um())
+    explorer.roi_manager.add_roi(roi)
+    explorer.roi_manager.select_roi(roi)
+    with wait_for_acquisition(controller, qtbot):
+        explorer.toolBar().scan_action.trigger()
+    assert controller.mmc.mda.status.finish_reason.name == "COMPLETED"
+    assert not writes
+    assert {path: path.read_bytes() for path in original} == original
+    assert not devices.mirror.output_path.exists()
 
 
 def test_closing_live_gui_releases_core_connections_and_outputs(live_microscope, qtbot):

@@ -767,7 +767,7 @@ def test_optimization_without_output_directory_retains_correction(ao_loop):
     assert sensorless_ao.run_ao_optimization(
         **{**ao_loop.kwargs, "save_dir_path": None}, mode_acceptance="optimal"
     )
-    assert ao_loop.mirror.output_path is None
+    assert ao_loop.mirror.output_path == ao_loop.kwargs["save_dir_path"]
     assert ao_loop.mirror.current_coeffs[7] > ao_loop.seed[7]
     np.testing.assert_array_equal(
         ao_loop.mirror.optimized_modal_coeffs, ao_loop.mirror.current_coeffs

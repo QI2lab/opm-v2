@@ -208,6 +208,24 @@ def test_ao_schedule_applies_the_saved_optical_correction(
             results[(time_idx, p)] = coeffs
             previous = coeffs
 
+    # Position slots belong to the complete acquisition, not to the last
+    # optimization directory (which may be a single grid point or timepoint).
+    root = controller.data_handler.path.parent
+    stored_coeffs = np.asarray(
+        json.loads((root / "ao_position_mode_amplitude.json").read_text())
+    )
+    stored_volts = np.asarray(
+        json.loads((root / "ao_position_voltage.json").read_text())
+    )
+    assert stored_coeffs.shape == (positions, len(devices.mirror.current_coeffs))
+    assert stored_volts.shape == (positions, len(flat))
+    for p in range(positions if grid or per_position else 1):
+        coefficients = results[(due[-1], p)]
+        np.testing.assert_allclose(stored_coeffs[p], coefficients, atol=1e-7)
+        voltage = flat.copy()
+        voltage[: len(coefficients)] += coefficients * 0.01
+        np.testing.assert_allclose(stored_volts[p], voltage, atol=1e-7)
+
     assert abs(results[(0, 0)][2]) > 0.05
     if grid or per_position:
         assert results[(0, 1)][2] - results[(0, 0)][2] > 0.05

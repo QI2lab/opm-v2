@@ -198,5 +198,6 @@ def test_acquisition_mode_and_illumination_paths(
                 for event in actions
             )
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()
+    devices.assert_galvo_handoff()
     assert all(float(devices.properties[key]) == 0 for key in devices.laser_keys)
     assert devices.drivers.shutter.device.State == "Closed"

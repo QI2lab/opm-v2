@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 
 import json
 from copy import deepcopy
-from datetime import datetime
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -66,6 +65,7 @@ from opm_v2.utils.coverslip import (
     fit_coverslip_plane,
 )
 from opm_v2.utils.laser_modes import COMBINED_CHANNELS
+from opm_v2.utils.script_io import create_run_directory
 from opm_v2.widgets._calibration_controls import StageExplorerCalibrationControls
 from opm_v2.widgets._stage_explorer import StageExplorer
 
@@ -2505,15 +2505,12 @@ class OPMAppController:
         Path
             Output path inside a newly created timestamped directory.
         """
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_name = output.name
         if output_name.endswith(".ome.zarr"):
             parent_stem = output_name.removesuffix(".ome.zarr")
         else:
             parent_stem = output.stem
-        new_dir = output.parent / Path(f"{timestamp}_{parent_stem}")
-        new_dir.mkdir(exist_ok=True)
-        return new_dir / Path(output.name)
+        return create_run_directory(output.parent, parent_stem) / output.name
 
     def confirm_fluidics_ready(self) -> bool:
         """Ask whether the external ESI/fluidics sequence is ready.
@@ -2579,7 +2576,6 @@ class OPMAppController:
             output=output, mode=opm_mode
         )
 
-        self.opm_ao_mirror.output_path = output.parents[0]
         return opm_events, handler
 
 

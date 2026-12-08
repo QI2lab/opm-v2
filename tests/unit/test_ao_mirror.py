@@ -101,6 +101,19 @@ def test_simulated_mirror_saves_controller_state_without_vendor_sdk(tmp_path):
     assert (tmp_path / "optimized_aoMirror_zernike.json").is_file()
 
 
+def test_explicit_save_destination_does_not_replace_default(tmp_path):
+    mirror = AOMirror(simulate=True)
+    mirror.output_path = tmp_path / "default"
+    destination = tmp_path / "acquisition"
+    mirror.save_current_state("optimized", output_path=destination)
+    mirror.save_positions_array("ao_position", output_path=destination)
+    assert mirror.output_path == tmp_path / "default"
+    assert not mirror.output_path.exists()
+    assert (destination / "optimized_aoMirror_state.json").is_file()
+    assert (destination / "ao_position_mode_amplitude.json").is_file()
+    assert (destination / "ao_position_voltage.json").is_file()
+
+
 def test_simulated_ao_mirror_preserves_position_corrections() -> None:
     """Verify saved modal corrections round-trip through mirror positions."""
     mirror = AOMirror(simulate=True, n_modes=4, n_positions=2)

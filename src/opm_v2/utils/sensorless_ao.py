@@ -706,8 +706,8 @@ def _save_and_plot_ao_run(
         Measurement and coefficient histories to store.
     """
     save_dir_path.mkdir(parents=True, exist_ok=True)
-    mirror.save_current_state("optimized")
-    mirror.save_positions_array("optimized")
+    mirror.save_current_state("optimized", output_path=save_dir_path)
+    mirror.save_positions_array("optimized", output_path=save_dir_path)
     step = "Saving AO results"
     try:
         save_optimization_results(
@@ -909,7 +909,6 @@ def run_ao_optimization(
     if verbose:
         print("\n+++++++++++      RUNNING SENSORLESS AO      +++++++++++\n")
 
-    mirror.output_path = save_dir_path
     # This routine executes the feedback loop behind the AO custom event.  Use
     # the active camera and the Core exposure API; only adapter-specific
     # trigger properties require direct property access.

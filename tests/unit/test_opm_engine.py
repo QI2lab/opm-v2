@@ -14,6 +14,7 @@ from tests._hardware_mocks import make_mock_engine
 from useq import CustomAction, MDAEvent, MDASequence
 
 from opm_v2.engine.opm_custom_events import (
+    ACQUISITION_STATE_METADATA_KEY,
     ACTION_AO_GRID,
     ACTION_AO_OPTIMIZE,
     ACTION_ASI_SETUP_SCAN,
@@ -22,7 +23,9 @@ from opm_v2.engine.opm_custom_events import (
     ACTION_STAGE_MOVE,
     STAGE_MOVE_SPEED_METADATA_KEY,
     TILE_RETRY_ATTEMPT_METADATA_KEY,
+    create_ao_mirror_update_event,
     create_asi_scan_setup_event,
+    create_daq_move_event,
     create_o2o3_autofocus_event,
     create_stage_event,
 )
@@ -30,6 +33,7 @@ from opm_v2.engine.opm_engine import (
     IncompleteHardwareSequenceError,
     OPMEngineV2,
 )
+from opm_v2.hardware.AOMirror import AOMirror
 
 
 def test_engine_reloads_configuration_without_replacing_device_state(tmp_path):
@@ -1224,16 +1228,46 @@ def test_saved_acquisition_teardown_uses_extended_return_timeout(save_error) -> 
 )
 def test_ao_position_sidecars_are_mode_neutral_and_always_saved(
     ao_mode: str,
+    tmp_path: Path,
 ) -> None:
-    """Record deformable-mirror arrays even when optimization is disabled."""
-    engine = make_mock_engine()
-    engine._config = {"acq_config": {"AO": {"ao_mode": ao_mode}}}
-    engine.AOMirror = MagicMock()
-    engine.AOMirror.output_path = Path("acquisition")
-
+    """Initialize run-owned slots once, including when the first tile is replayed."""
+    mirror = AOMirror(simulate=True, n_modes=4, n_positions=3)
+    mirror.output_path = tmp_path / "previous"
+    assert mirror.set_modal_coefficients(np.full(4, 0.1))
+    engine = make_mock_engine(
+        mirror=mirror, config={"acq_config": {"AO": {"ao_mode": ao_mode}}}
+    )
+    destination = tmp_path / "acquisition"
+    event = create_ao_mirror_update_event(
+        mirror_coeffs=mirror.current_coeffs
+    ).model_copy(
+        update={
+            "metadata": {
+                ACQUISITION_STATE_METADATA_KEY: {
+                    "position_count": 2,
+                    "output_directory": str(destination),
+                }
+            }
+        }
+    )
     engine._save_ao_position_arrays()
-
-    engine.AOMirror.save_positions_array.assert_called_once_with(prefix="ao_position")
+    assert not mirror.output_path.exists()
+    engine.setup_event(event)
+    expected = mirror.current_coeffs if ao_mode == "none" else np.zeros(4)
+    np.testing.assert_array_equal(
+        mirror.positions_modal_array, np.tile(expected, (2, 1))
+    )
+    mirror.update_positions_array(1)
+    retained = mirror.positions_modal_array.copy()
+    engine.setup_event(event)
+    np.testing.assert_array_equal(mirror.positions_modal_array, retained)
+    engine._save_ao_position_arrays()
+    np.testing.assert_array_equal(
+        json.loads((destination / "ao_position_mode_amplitude.json").read_text()),
+        retained,
+    )
+    assert (destination / "ao_position_voltage.json").is_file()
+    assert not mirror.output_path.exists()
 
 
 def test_daq_exposure_validation_uses_only_enabled_channels() -> None:
@@ -1260,3 +1294,17 @@ def test_daq_exposure_validation_uses_only_enabled_channels() -> None:
     payload["Camera"]["exposure_channels"] = [4.0]
     with pytest.raises(ValueError, match="equal lengths"):
         OPMEngineV2._active_daq_exposures(payload)
+
+
+def test_mirror_move_programs_a_fresh_daq_without_planning_side_effects(physical_daq):
+    daq, _driver = physical_daq
+    engine = make_mock_engine()
+    engine.opmDAQ = daq
+    states = [False, True, False, True, False]
+    engine.setup_event(create_daq_move_event(0.15, states))
+    assert daq.channel_states == states
+    assert daq.scan_type == "2d"
+    assert daq.programmed() and not daq.running()
+    np.testing.assert_allclose(daq.analog_waveform[0], [0.15, 0])
+    np.testing.assert_array_equal(np.flatnonzero(daq.digital_waveform[0]), [1])
+    np.testing.assert_array_equal(np.flatnonzero(daq.digital_waveform[2]), [3])

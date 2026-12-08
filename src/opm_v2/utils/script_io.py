@@ -1,8 +1,10 @@
-"""Shared JSON and TensorStore file I/O."""
+"""Shared output-directory and file I/O."""
 
 from __future__ import annotations
 
 import json
+from datetime import datetime
+from itertools import count
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -10,6 +12,32 @@ import tensorstore as ts
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def create_run_directory(parent: Path, name: str) -> Path:
+    """Reserve a new timestamped directory without reusing an earlier run.
+
+    Parameters
+    ----------
+    parent : Path
+        User-selected output directory.
+    name : str
+        Acquisition or optimization name.
+
+    Returns
+    -------
+    Path
+        Newly created directory; same-second collisions receive a numeric suffix.
+    """
+    parent.mkdir(parents=True, exist_ok=True)
+    stem = f"{datetime.now():%Y%m%d_%H%M%S}_{name}"
+    for index in count():
+        directory = parent / (stem if index == 0 else f"{stem}_{index:02d}")
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            continue
+        return directory
 
 
 def load_json(path: Path) -> Any:

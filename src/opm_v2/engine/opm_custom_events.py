@@ -28,6 +28,10 @@ ACTION_ASI_SETUP_SCAN = "ASI-setupscan"
 # upstream engine, then restores the captured speeds during teardown.
 STAGE_MOVE_SPEED_METADATA_KEY = "opm_stage_move_speeds_mm_s"
 
+# The first custom action owns the acquisition's position slots and sidecar
+# destination. Unlike the mirror's default output path, this belongs to one run.
+ACQUISITION_STATE_METADATA_KEY = "opm_acquisition_state"
+
 # Added to camera events emitted by a restarted hardware-triggered tile.  The
 # OPM data handler uses this marker to overwrite every frame already written by
 # the failed attempt instead of treating the repeated indices as duplicates.
@@ -310,13 +314,17 @@ def create_o2o3_autofocus_event(
     )
 
 
-def create_daq_move_event(image_mirror_v: float) -> MDAEvent:
+def create_daq_move_event(
+    image_mirror_v: float, channel_states: Sequence[bool]
+) -> MDAEvent:
     """Create an event that changes the image-mirror neutral voltage.
 
     Parameters
     ----------
     image_mirror_v : float
         Requested image-mirror voltage.
+    channel_states : sequence of bool
+        Planned imaging channels for the held-plane waveform.
 
     Returns
     -------
@@ -325,7 +333,12 @@ def create_daq_move_event(image_mirror_v: float) -> MDAEvent:
     """
     return _custom_event(
         ACTION_MIRROR_MOVE,
-        {"DAQ": {"image_mirror_v": float(image_mirror_v)}},
+        {
+            "DAQ": {
+                "image_mirror_v": float(image_mirror_v),
+                "channel_states": list(channel_states),
+            }
+        },
     )
 
 

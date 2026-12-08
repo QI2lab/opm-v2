@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from math import ceil
+from pathlib import Path
 from threading import Event as ThreadEvent
 from time import monotonic, sleep
 from typing import TYPE_CHECKING
@@ -26,6 +27,7 @@ from opm_v2.engine.debug_printing import (
     warning,
 )
 from opm_v2.engine.opm_custom_events import (
+    ACQUISITION_STATE_METADATA_KEY,
     ACTION_AO_GRID,
     ACTION_AO_MIRROR_UPDATE,
     ACTION_AO_OPTIMIZE,
@@ -58,7 +60,6 @@ from opm_v2.utils.sensorless_ao import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
     from numpy.typing import NDArray
     from pymmcore_plus import CMMCorePlus
@@ -168,6 +169,7 @@ class OPMEngineV2(MDAEngine):
         self._stage_move_count = 0
         self._pending_stage_scan_progress: dict[str, object] | None = None
         self._ao_corrections: AOCorrectionHistory | None = None
+        self._acquisition_output_directory: Path | None = None
         self._safe_stop_requested = ThreadEvent()
         self._tile_setup_events: dict[str, MDAEvent] = {}
         self._tile_retry_prepare: (
@@ -378,6 +380,7 @@ class OPMEngineV2(MDAEngine):
         """
         self._stage_move_count = 0
         self._tile_setup_events = {}
+        self._acquisition_output_directory = None
         self._capture_stage_speeds()
         metadata = getattr(sequence, "metadata", {})
         is_stage_explorer_preview = STAGE_MOVE_SPEED_METADATA_KEY in metadata
@@ -876,6 +879,10 @@ class OPMEngineV2(MDAEngine):
                 num_frames=0,
                 reason=f"OPM STOP before software command {action_name!r}",
             )
+        if self._acquisition_output_directory is None and (
+            state := event.metadata.get(ACQUISITION_STATE_METADATA_KEY)
+        ):
+            self._initialize_acquisition_state(state)
         data_dict = event.action.data
         if action_name == ACTION_O2O3_AUTOFOCUS:
             # Stop DAQ playback
@@ -930,7 +937,9 @@ class OPMEngineV2(MDAEngine):
                 image_mirror_v=float(data_dict["DAQ"]["image_mirror_v"])
             )
 
-            self.opmDAQ.set_acquisition_params(scan_type="2d")
+            self.opmDAQ.set_acquisition_params(
+                scan_type="2d", channel_states=data_dict["DAQ"]["channel_states"]
+            )
             debug(
                 "IMAGE MIRROR MOVE",
                 f"image mirror voltage: {data_dict['DAQ']['image_mirror_v']}",
@@ -938,6 +947,23 @@ class OPMEngineV2(MDAEngine):
             self.opmDAQ.generate_waveforms()
             self.opmDAQ.program_daq_waveforms()
         self._remember_tile_setup_event(event)
+
+    def _initialize_acquisition_state(self, state: dict) -> None:
+        """Allocate run-local AO slots when the first instrument action executes.
+
+        Parameters
+        ----------
+        state : dict
+            Planned position count and sidecar destination from the first event.
+        """
+        mirror = self.AOMirror
+        mirror.n_positions = state["position_count"]
+        if self._config["acq_config"]["AO"]["ao_mode"] == "none":
+            # No optimization will populate the slots. Record the retained GUI
+            # correction rather than zeros or results from a previous acquisition.
+            mirror.positions_modal_array[:] = mirror.current_coeffs
+            mirror.positions_voltage_array[:] = mirror.current_voltage
+        self._acquisition_output_directory = Path(state["output_directory"])
 
     def _setup_stage_move(self, event: MDAEvent, data_dict: dict) -> None:
         """Move through the upstream engine with ASI speed, timeout, and readback handling.
@@ -1646,12 +1672,12 @@ class OPMEngineV2(MDAEngine):
             # and any residual physical scan motion before commanding a return.
             try:
                 self.opmDAQ.clear_tasks()
-                self.opmDAQ.reset()
                 self.opmDAQ.set_mirror_neutral_position(
                     image_mirror_v=float(
                         self._config["NIDAQ"]["image_mirror_neutral_v"]
                     )
                 )
+                self.opmDAQ.reset()
             finally:
                 self._prepare_xy_for_point_move(recover_for_teardown=True)
 
@@ -1708,9 +1734,12 @@ class OPMEngineV2(MDAEngine):
             self._is_stage_explorer_preview = False
             self._tile_setup_events = {}
             self._tile_retry_prepare = None
+            self._acquisition_output_directory = None
             self.clear_safe_stop()
 
     def _save_ao_position_arrays(self) -> None:
-        """Persist position-indexed deformable-mirror state for every run."""
-        if self.AOMirror.output_path:
-            self.AOMirror.save_positions_array(prefix="ao_position")
+        """Persist position-indexed state only to this acquisition's directory."""
+        if self._acquisition_output_directory is not None:
+            self.AOMirror.save_positions_array(
+                prefix="ao_position", output_path=self._acquisition_output_directory
+            )

@@ -98,6 +98,7 @@ def test_stop_finishes_the_active_image_block_only(
     assert devices.properties[(devices.xy, "ScanState")] == "Idle"
     assert devices.properties[(devices.camera, "TRIGGER SOURCE")] == "INTERNAL"
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()
+    devices.assert_galvo_handoff()
     assert all(float(devices.properties[key]) == 0 for key in devices.laser_keys)
     assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
 

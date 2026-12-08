@@ -943,7 +943,9 @@ class AOMirror:
 
         return phase
 
-    def save_current_state(self, prefix: str = "current") -> None:
+    def save_current_state(
+        self, prefix: str = "current", *, output_path: str | Path | None = None
+    ) -> None:
         """Refresh mirror readback and write the current and last optimized states.
 
         Physical hardware also writes a WaveKit-compatible voltage file. Output
@@ -953,75 +955,61 @@ class AOMirror:
         ----------
         prefix : str
             Filename prefix for the mirror-state files.
+        output_path : str, Path or None
+            Explicit destination; None uses the mirror's configured default.
         """
         self._update_current_state()
+        directory = self.output_path if output_path is None else Path(output_path)
 
         try:
-            if self._output_path is None:
+            if directory is None:
                 raise ValueError("Cannot save current state, missing output path")
-            else:
-                self._output_path.mkdir(parents=True, exist_ok=True)
-                # save wfc compatible file
-                actuator_save_path = self._output_path / Path(
-                    f"{prefix}_wfc_voltage.wcs"
+            directory.mkdir(parents=True, exist_ok=True)
+            if not self.simulate:
+                self.wfc.save_current_positions_to_file(
+                    str(directory / f"{prefix}_wfc_voltage.wcs")
                 )
-                if not self.simulate:
-                    self.wfc.save_current_positions_to_file(str(actuator_save_path))
-
-                # save current state and last optimized positions to disk
-                metadata_path = self._output_path / Path(
-                    f"{prefix}_aoMirror_state.json"
-                )
-                metadata = {
-                    "mode_names": self.mode_names,
-                    "optimized_state": {
-                        "reference_state": self.optimized_reference_state,
-                        "mode_amplitudes": self.optimized_modal_coeffs.tolist(),
-                        "volt_amplitudes": self.optimized_voltage.tolist(),
-                    },
-                    "current_state": {
-                        "mode_amplitudes": self.current_coeffs.tolist(),
-                        "volt_amplitudes": self.current_voltage.tolist(),
-                    },
-                }
-                with open(metadata_path, "w") as f:
-                    json.dump(metadata, f)
-
-                # Save dictionary of current coefficients where the key is the mode name
-                modal_save_path = self._output_path / Path(
-                    f"{prefix}_aoMirror_zernike.json"
-                )
-                mode_dict = self.current_zernikes
-
-                with open(modal_save_path, "w") as f:
-                    json.dump(mode_dict, f)
+            metadata = {
+                "mode_names": self.mode_names,
+                "optimized_state": {
+                    "reference_state": self.optimized_reference_state,
+                    "mode_amplitudes": self.optimized_modal_coeffs.tolist(),
+                    "volt_amplitudes": self.optimized_voltage.tolist(),
+                },
+                "current_state": {
+                    "mode_amplitudes": self.current_coeffs.tolist(),
+                    "volt_amplitudes": self.current_voltage.tolist(),
+                },
+            }
+            with open(directory / f"{prefix}_aoMirror_state.json", "w") as f:
+                json.dump(metadata, f)
+            with open(directory / f"{prefix}_aoMirror_zernike.json", "w") as f:
+                json.dump(self.current_zernikes, f)
 
         except Exception as e:
             print(f"------- AOmirror -------\nFailed to save current state!\n{e}")
 
-    def save_positions_array(self, prefix: str = "stage_position") -> None:
+    def save_positions_array(
+        self, prefix: str = "stage_position", *, output_path: str | Path | None = None
+    ) -> None:
         """Save per-position voltages and modal coefficients as JSON.
 
-        No files are written if the output directory is unset.
+        No files are written if neither an explicit nor a default path is set.
 
         Parameters
         ----------
         prefix : str
             Common filename prefix for both arrays.
+        output_path : str, Path or None
+            Explicit destination; None uses the mirror's configured default.
         """
-        if self._output_path:
-            self._output_path.mkdir(parents=True, exist_ok=True)
-            positions_file_path = self._output_path / Path(f"{prefix}_voltage.json")
-            positions_list = self.positions_voltage_array.tolist()
-            with open(positions_file_path, "w") as f:
-                json.dump(positions_list, f)
-
-            positions_file_path = self._output_path / Path(
-                f"{prefix}_mode_amplitude.json"
-            )
-            wfc_coeffs_list = self.positions_modal_array.tolist()
-            with open(positions_file_path, "w") as f:
-                json.dump(wfc_coeffs_list, f)
+        directory = self.output_path if output_path is None else Path(output_path)
+        if directory is not None:
+            directory.mkdir(parents=True, exist_ok=True)
+            with open(directory / f"{prefix}_voltage.json", "w") as f:
+                json.dump(self.positions_voltage_array.tolist(), f)
+            with open(directory / f"{prefix}_mode_amplitude.json", "w") as f:
+                json.dump(self.positions_modal_array.tolist(), f)
 
     def load_positions_array(self, prefix: str = "stage_position") -> None:
         """Load both per-position arrays from the configured output directory.

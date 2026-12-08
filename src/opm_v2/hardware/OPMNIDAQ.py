@@ -382,10 +382,6 @@ class OPMNIDAQ:
         """
         self._image_mirror_step_um = value
 
-        self._image_axis_step_volts = (
-            self._image_mirror_step_um * self._image_mirror_calibration
-        )
-
     @property
     def image_mirror_range_um(self) -> float:
         """Image mirror sweep in microns.
@@ -418,11 +414,6 @@ class OPMNIDAQ:
         self._image_axis_range_volts = (
             self._image_mirror_range_um * self._image_mirror_calibration
         )
-        self._image_scan_steps = max(
-            1,
-            int(np.rint(self._image_axis_range_volts / self._image_axis_step_volts)),
-        )  # galvo planes
-
         # setup projection galvo mirror
         self._projection_scan_range_volts = (
             self._image_mirror_range_um * self._projection_mirror_calibration
@@ -438,7 +429,44 @@ class OPMNIDAQ:
             Number of scan steps for a mirror sweep.
 
         """
-        return int(getattr(self, "_image_scan_steps", None))
+        return self.mirror_scan_plane_count(
+            self.image_mirror_range_um, self.image_mirror_step_um
+        )
+
+    def mirror_scan_plane_count(self, range_um: float, step_um: float) -> int:
+        """Calculate the calibrated number of planes without configuring the DAQ.
+
+        Parameters
+        ----------
+        range_um, step_um : float
+            Mirror sweep and plane spacing in micrometers.
+
+        Returns
+        -------
+        int
+            Number of planes, rounded in calibrated voltage units.
+        """
+        calibration = self.image_mirror_calibration
+        return max(1, int(np.rint(range_um * calibration / (step_um * calibration))))
+
+    def mirror_scan_voltages(self, range_um: float, step_um: float) -> np.ndarray:
+        """Calculate stationary galvo voltages without changing playback state.
+
+        Parameters
+        ----------
+        range_um, step_um : float
+            Mirror sweep and plane spacing in micrometers.
+
+        Returns
+        -------
+        numpy.ndarray
+            Plane voltages centered on the calibrated neutral position.
+        """
+        count = self.mirror_scan_plane_count(range_um, step_um)
+        indices = np.arange(count, dtype=float) - (count - 1) / 2
+        return self._ao_neutral_positions[0] + indices * (
+            step_um * self.image_mirror_calibration
+        )
 
     @property
     def channel_states(self) -> Sequence:
@@ -705,10 +733,8 @@ class OPMNIDAQ:
         elif self.scan_type == "mirror":
             # Each plane occupies one complete channel cycle. Advance on its
             # final falling edge and return to the first plane after the last.
-            plane_indices = np.arange(n_planes, dtype=float) - (n_planes - 1) / 2
-            voltages = (
-                self._ao_neutral_positions[0]
-                + plane_indices * self._image_axis_step_volts
+            voltages = self.mirror_scan_voltages(
+                self.image_mirror_range_um, self.image_mirror_step_um
             )
             analog = np.column_stack(
                 (

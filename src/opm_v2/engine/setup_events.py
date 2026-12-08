@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +44,7 @@ from opm_v2.engine.debug_printing import (
     warning,
 )
 from opm_v2.engine.opm_custom_events import (
+    ACQUISITION_STATE_METADATA_KEY,
     ACTION_AO_OPTIMIZE,
     create_ao_grid_event,
     create_ao_mirror_update_event,
@@ -83,6 +83,7 @@ from opm_v2.utils.position_tools import (
     stage_coordinate_metadata,
     tile_footprints_um,
 )
+from opm_v2.utils.script_io import create_run_directory
 
 DEBUGGING = True
 
@@ -1313,19 +1314,48 @@ def _imaging_daq_event(
     )
 
 
-def create_zarr_handler(
+def _annotate_acquisition_start(
+    events: list[MDAEvent], directory: Path, position_count: int
+) -> None:
+    """Attach run-owned mirror storage settings to the first setup action.
+
+    Parameters
+    ----------
+    events : list[MDAEvent]
+        Ordered instrument actions and image events.
+    directory : Path
+        Destination for the run's AO position sidecars.
+    position_count : int
+        Number of acquisition-position correction slots.
+    """
+    first = events[0]
+    events[0] = first.model_copy(
+        update={
+            "metadata": {
+                **first.metadata,
+                ACQUISITION_STATE_METADATA_KEY: {
+                    "output_directory": str(directory),
+                    "position_count": position_count,
+                },
+            }
+        }
+    )
+
+
+def _finish_image_plan(
     output: Path,
     index_sizes: dict,
     *,
     events: list[MDAEvent],
+    stage_positions: list[dict],
     config: dict,
     spatial_plan: dict,
     pixel_size_um: float,
     acquisition_order: tuple[str, ...] | None = None,
     max_time_chunk_size: int = 1,
     time_chunk_concurrency: int | None = None,
-) -> OpmDataHandler:
-    """Create the Zarr writer and publish its acquisition manifest.
+) -> tuple[list[MDAEvent], OpmDataHandler]:
+    """Finalize run metadata and create the indexed OME-Zarr writer.
 
     Parameters
     ----------
@@ -1334,7 +1364,9 @@ def create_zarr_handler(
     index_sizes : dict
         Planned extents of the indexed acquisition axes.
     events : list[MDAEvent]
-        Final ordered event plan including camera metadata.
+        Ordered event plan including camera metadata.
+    stage_positions : list[dict]
+        Resolved physical stage positions used by the AO schedule.
     config : dict
         Acquisition configuration snapshot.
     spatial_plan : dict
@@ -1350,12 +1382,14 @@ def create_zarr_handler(
 
     Returns
     -------
-    OpmDataHandler
-        TensorStore-backed writer with its published live-processing manifest.
+    tuple[list[MDAEvent], OpmDataHandler]
+        Completed event plan and its writer, with published live-processing manifest.
     """
     output = Path(output)
     if not output.name.endswith(".zarr"):
         raise ValueError("Default handler selected, modify save path!")
+    annotate_ao_positions(events, stage_positions)
+    _annotate_acquisition_start(events, output.parent, index_sizes["p"])
     resolved_order = list(acquisition_order or index_sizes)
     resolved_order.extend(
         axis for axis in ("t", "p", "c", "z") if axis not in resolved_order
@@ -1380,7 +1414,7 @@ def create_zarr_handler(
         live_manifest=manifest,
     )
     info("QI2LAB HANDLER", f"indices: {index_sizes}")
-    return handler
+    return events, handler
 
 
 def apply_timepoint_timing(
@@ -1481,7 +1515,6 @@ class AOEventScheduler:
                 self._z_groups = {
                     group[0]: (index, group) for index, group in enumerate(groups)
                 }
-        AOMirror.instance().n_positions = len(stage_positions)
 
     def append_timepoint_setup(
         self,
@@ -1921,12 +1954,12 @@ def setup_optimizenow(
         opm_events.append(_configured_autofocus_event(config))
 
     if "now" in ao_mode:
-        time = datetime.now().strftime("%Y%m%d_%H%M%S")
-        ao_output_path = Path(str(config["acq_config"]["AO"]["save_dir_path"])) / Path(
-            f"{time}_ao_optimizeNOW"
+        ao_output_path = create_run_directory(
+            Path(acq_config["AO"]["save_dir_path"]), "ao_optimizeNOW"
         )
         ao_optimize_event = create_ao_optimize_event(config, ao_output_path)
         opm_events.append(ao_optimize_event)
+        _annotate_acquisition_start(opm_events, ao_output_path, 1)
 
     return opm_events, None
 
@@ -1963,8 +1996,6 @@ def setup_timelapse(
     """
     debug("SETUP TIMELAPSE", "Setting up a timelapse acquisition.")
 
-    OPMdaq_setup = OPMNIDAQ.instance()
-
     acq_config = config["acq_config"]
     daq_config = acq_config["DAQ"]
     ao_mode = acq_config["AO"]["ao_mode"]
@@ -1980,7 +2011,6 @@ def setup_timelapse(
 
     # Get channel and camera metadata settings
     channel_plan = get_channel_plan(config, "DAQ")
-    channel_states = channel_plan["states"]
     n_active_channels = channel_plan["active_count"]
     active_channel_exps = channel_plan["active_exposures_ms"]
     camera_conversion = get_camera_conversion(mmc, config)
@@ -1989,33 +2019,20 @@ def setup_timelapse(
     scan_range_um = daq_config["scan_range_um"]
     scan_step_um = daq_config["scan_axis_step_um"]
 
-    # get the number of scan steps as expected by the daq
+    # Resolve the held-plane positions from the calibrated galvo geometry.
     if scan_range_um == 0.0:
-        # setup daq for 2d scan
-        scan_mode = "2d"
-        OPMdaq_setup.set_acquisition_params(
-            scan_type=scan_mode,
-            channel_states=channel_states,
-        )
-        n_scan_steps = 1
         mirror_voltages = np.array([config["NIDAQ"]["image_mirror_neutral_v"]])
     else:
-        scan_mode = "mirror"
         info(
             "MIRROR SCAN",
             "Mirror scan acquisition selected.",
             f"Range: {scan_range_um} um",
             f"Step: {scan_step_um} um",
         )
-        OPMdaq_setup.set_acquisition_params(
-            scan_type=scan_mode,
-            channel_states=channel_states,
-            image_mirror_range_um=scan_range_um,
-            image_mirror_step_um=scan_step_um,
+        mirror_voltages = np.unique(
+            OPMNIDAQ.instance().mirror_scan_voltages(scan_range_um, scan_step_um)
         )
-        OPMdaq_setup.generate_waveforms()
-        mirror_voltages = np.unique(OPMdaq_setup.analog_waveform[:, 0])
-        n_scan_steps = mirror_voltages.shape[0]
+    n_scan_steps = mirror_voltages.size
 
     sequence_plans = get_sequence_plans(sequence)
     mda_grid_plan = sequence_plans["grid"]
@@ -2092,8 +2109,6 @@ def setup_timelapse(
     if not stage_positions:
         raise ValueError("Timelapse spatial planning produced no stage positions")
     n_stage_positions = len(stage_positions)
-    if ao_mode != "none":
-        AOmirror_setup.n_positions = n_stage_positions
     spatial_plan = resolved_spatial_plan_summary(
         spatial_items=spatial_items,
         stage_positions=stage_positions,
@@ -2149,7 +2164,9 @@ def setup_timelapse(
             n_scan_steps, desc="Mirror scan positions:", leave=False
         ):
             # Move the image mirror to position
-            daq_move_event = create_daq_move_event(mirror_voltages[scan_idx])
+            daq_move_event = create_daq_move_event(
+                mirror_voltages[scan_idx], channel_plan["states"]
+            )
             opm_events.append(daq_move_event)
 
             for time_idx in trange(n_time_steps, desc="Timepoints:", leave=False):
@@ -2214,12 +2231,12 @@ def setup_timelapse(
         "c": int(np.maximum(1, n_active_channels)),
         "z": int(np.maximum(1, n_scan_steps)),
     }
-    annotate_ao_positions(opm_events, stage_positions)
-    return opm_events, create_zarr_handler(
+    return _finish_image_plan(
         output,
         indice_sizes,
         acquisition_order=("p", "z", "t", "c"),
         events=opm_events,
+        stage_positions=stage_positions,
         config=config,
         spatial_plan=spatial_plan,
         max_time_chunk_size=16,
@@ -2328,15 +2345,14 @@ def _setup_image_scan(
         scan_step_um = float(daq_config["scan_axis_step_um"])
         camera_crop_y = int(acq["camera_roi"]["crop_y"])
         mirror_geometry["image_mirror_step_um"] = scan_step_um
-        daq = OPMNIDAQ.instance()
         if scan_range_um == 0.0:
             scan_mode = "2d"
             info("SCAN MODE", "Setting up a 2d scan mode.")
-            daq.set_acquisition_params(scan_type=scan_mode)
         else:
             scan_mode = "mirror"
-            daq.set_acquisition_params(scan_type=scan_mode, **mirror_geometry)
-            n_scan_steps = daq.n_scan_steps
+            n_scan_steps = OPMNIDAQ.instance().mirror_scan_plane_count(
+                scan_range_um, scan_step_um
+            )
 
     channel_plan = get_channel_plan(config, "DAQ", round_active_exposures=True)
     n_active_channels = channel_plan["active_count"]
@@ -2449,12 +2465,12 @@ def _setup_image_scan(
     use_temporal_chunks = (
         n_time_steps > 100 and n_active_channels == 1 and 5 <= n_scan_steps <= 10
     )
-    annotate_ao_positions(opm_events, stage_positions)
-    return opm_events, create_zarr_handler(
+    return _finish_image_plan(
         output,
         index_sizes,
         acquisition_order=None if projection else ("t", "p", "z", "c"),
         events=opm_events,
+        stage_positions=stage_positions,
         config=config,
         spatial_plan=spatial_plan,
         max_time_chunk_size=16 if use_temporal_chunks else 1,
@@ -2985,12 +3001,12 @@ def setup_stagescan(
         "c": int(np.maximum(1, n_active_channels)),
         "z": int(np.maximum(1, n_scan_axis_indices)),
     }
-    annotate_ao_positions(opm_events, stage_positions)
-    return opm_events, create_zarr_handler(
+    return _finish_image_plan(
         output,
         indice_sizes,
         acquisition_order=("t", "p", "z", "c"),
         events=opm_events,
+        stage_positions=stage_positions,
         config=config,
         spatial_plan=spatial_plan,
         pixel_size_um=float(mmc.getPixelSizeUm()),

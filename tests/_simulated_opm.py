@@ -380,6 +380,29 @@ class SimulatedOPMDevices:
         """Disconnect the MDA frame listener before fixture teardown."""
         self.core.mda.events.frameReady.disconnect(self.record_frame)
 
+    def assert_galvo_handoff(self):
+        """Verify the physical neutral reset and any stopped preview preparation."""
+        driver = self.drivers.daq
+        reset_command = max(
+            i
+            for i, command in enumerate(driver.commands)
+            if command == ("ResetAO", "WriteAnalogF64")
+        )
+        playback_start = max(
+            i
+            for i, command in enumerate(driver.commands)
+            if command == ("TaskAO", "StartTask")
+        )
+        assert reset_command > playback_start
+        reset = next(task for task in reversed(driver.tasks) if task.name == "ResetAO")
+        np.testing.assert_allclose(reset.writes[-1][1][0], self.galvo_neutral)
+        # Preparing a stopped projection or mirror waveform deliberately writes
+        # its first analog sample after the reset. No camera exposure occurs.
+        expected = (
+            self.daq.analog_waveform[0] if self.daq.programmed() else self.galvo_neutral
+        )
+        np.testing.assert_allclose(driver.galvos, expected)
+
     def record_frame(self, image, _event, _metadata):
         """Associate the delivered image with its exact exposure readback, even after queued Qt delivery."""
         # Qt can deliver queued frameReady signals after the next exposure.

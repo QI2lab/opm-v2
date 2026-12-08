@@ -105,9 +105,12 @@ illumination exposure. Camera, readback, or save failures stop AO.
 | `ao_results.zarr` | Probe history, retained corrections, and separate `iteration_start_images` / `iteration_start_metrics` arrays. |
 | `ao_restore_checks.zarr/check_NNNNNN` | Restored image, score, coefficients, requested voltages, and controller readbacks, saved after each check. |
 | `ao_alignment_focus.zarr` | Alignment refocus positions, saved after each scan and included in final metadata. |
+| `ao_position_*.json` | Final mirror correction slots, saved beside the acquisition. Shared AO uses slot 0. |
 
 Controller readbacks describe actuator state; optical recovery requires image
 feedback.
+Without AO, position slots record the starting mirror correction. Acquisitions
+and immediate AO runs reserve distinct timestamped output directories.
 
 ### Alignment refocus
 
