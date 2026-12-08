@@ -591,21 +591,32 @@ def camera_frame_recorder(demo_core: CMMCorePlus) -> Iterator[CameraFrameRecorde
 
 
 @pytest.fixture
-def opm_config_factory(demo_core: CMMCorePlus) -> OpmConfigFactory:
+def opm_config_factory(
+    demo_core: CMMCorePlus, workspace_tmp_path: Path
+) -> OpmConfigFactory:
     """Provide a factory for isolated configurations bound to demo hardware.
 
     Parameters
     ----------
     demo_core : CMMCorePlus
         Core instance supplying demo camera properties.
+    workspace_tmp_path : Path
+        Test-local scratch and AO output directory.
 
     Returns
     -------
     OpmConfigFactory
         Scenario configuration factory.
     """
+    template = json.loads(CANONICAL_CONFIG_PATH.read_text())
+    template["OPM"]["stage_explorer_scratch_dir"] = str(
+        workspace_tmp_path / "stage_explorer_scratch"
+    )
+    template["acq_config"]["AO"]["save_dir_path"] = str(
+        workspace_tmp_path / "ao_results"
+    )
     return OpmConfigFactory(
-        template=json.loads(CANONICAL_CONFIG_PATH.read_text()),
+        template=template,
         camera_id=demo_core.getCameraDevice(),
         camera_width=demo_core.getImageWidth(),
         camera_height=demo_core.getImageHeight(),
@@ -640,6 +651,30 @@ def load_demo_live_controls(core, live_mode="1-Projection"):
     core.setPosition("ImageGalvoMirrorRange", 32 * core.getPixelSizeUm())
     core.waitForDevice("ImageGalvoMirrorRange")
     core.defineStateLabel("Laser", 1, "405nm")
+    other_mode = "0-Standard" if live_mode == "1-Projection" else "1-Projection"
+    core.defineStateLabel("OPM-live-mode", 1, other_mode)
+    core.defineConfig(
+        "OPM-live-mode", "Standard", "OPM-live-mode", "Label", "0-Standard"
+    )
+    core.defineConfig(
+        "OPM-live-mode", "Projection", "OPM-live-mode", "Label", "1-Projection"
+    )
+    core.defineStateLabel("ImageCameraCrop", 1, "16")
+    for crop in ("32", "16"):
+        core.defineConfig(
+            "Camera-CropY", f"{crop}-px", "ImageCameraCrop", "Label", crop
+        )
+    camera = core.getCameraDevice()
+    core.defineConfig(
+        "Camera-Exposure", "NewPreset", camera, "Exposure", str(core.getExposure())
+    )
+    core.defineConfig(
+        "ImageGalvoRange",
+        "NewPreset",
+        "ImageGalvoMirrorRange",
+        "Position",
+        str(core.getPosition("ImageGalvoMirrorRange")),
+    )
     for preset in core.getAvailableConfigs("Channel"):
         core.defineConfig(
             "Channel",
@@ -648,6 +683,13 @@ def load_demo_live_controls(core, live_mode="1-Projection"):
             "Label",
             "488nm" if preset == "FITC" else "405nm",
         )
+    for index, label in enumerate(("488 + 637", "561 + 637", "488 + 561", "Off"), 2):
+        core.defineStateLabel("Laser", index, label)
+        # Match the existing demo Channel group's optical properties as well.
+        for device, prop, value in core.getConfigData("Channel", "FITC"):
+            core.defineConfig(
+                "Channel", label, device, prop, label if device == "Laser" else value
+            )
     core.setConfig("Channel", "FITC")
     core.waitForConfig("Channel", "FITC")
 

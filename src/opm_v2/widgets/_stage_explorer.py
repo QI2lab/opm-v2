@@ -542,6 +542,8 @@ class StageExplorer(BaseStageExplorer):
     @Slot(object)
     def _on_mouse_double_click(self, event: MouseEvent) -> None:
         """Move the stage to the clicked position."""
+        if self._mmc.mda.is_running():
+            return
         if not self._mmc.getXYStageDevice() or self._stage_controller is None:
             return
         if self.roi_manager.mode == "create-poly":

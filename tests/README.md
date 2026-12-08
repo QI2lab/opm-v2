@@ -20,6 +20,9 @@ tests in their own process and combines coverage.
 
 Full Qt acquisitions and Stage Explorer snaps use the production controllers
 with fake vendor SDKs in [_hardware_mocks.py](_hardware_mocks.py).
+Native Live, Snap, Config Groups, and alignment-shutter controls use those same
+SDK fakes. Tests verify camera/DAQ readback, acquisition handoffs, and cleanup
+after rejected hardware commands.
 Demo-only waveform tests use `OPMNIDAQ(simulate=True)`; task and reset failures
 are tested at the NI SDK boundary.
 [_simulated_opm.py](_simulated_opm.py) clocks the actual NI buffers, simulates ASI
@@ -42,3 +45,4 @@ deterministic optical models do not simulate calibrated diffraction, noise,
 or stage acceleration.
 
 The harness blocks instrument configuration and native SDK/transport access.
+Scratch and AO output paths are local to each test, not the instrument's paths.

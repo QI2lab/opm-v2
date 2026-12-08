@@ -143,6 +143,11 @@ For live imaging, `OPM_mmgr.cfg` provides **488 + 637**, **561 + 637**, and
 current laser powers and camera exposure. Acquisitions use the OPM power and
 exposure settings.
 
+Live and Snap use the current Micro-Manager camera and galvo settings. Changes
+to live exposure, projection range, or channel reconfigure the DAQ. During an
+OPM acquisition, device controls are locked; live exposure is restored during
+teardown.
+
 ## Utilities
 
 Run scripts from the repository root; `--help` lists their arguments:

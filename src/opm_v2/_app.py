@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from pymmcore_gui._qt.QtAds import CDockWidget
+    from pymmcore_gui._qt.QtGui import QAction
     from pymmcore_gui._qt.QtWidgets import QWidget
     from pymmcore_gui.widgets.image_preview._ndv_preview import NDVPreview
     from pymmcore_widgets import MDAWidget
@@ -39,6 +40,8 @@ from pymmcore_gui._qt.QtWidgets import (
     QTabBar,
 )
 from pymmcore_gui.actions import ActionInfo, CoreAction, QCoreAction, WidgetActionInfo
+from pymmcore_gui.actions.core_actions import snap_image, toggle_live
+from pymmcore_gui.widgets._toolbars import OCToolBar
 from pymmcore_plus import CMMCorePlus
 from pymmcore_plus.core import DeviceProperty
 
@@ -159,12 +162,54 @@ def _initialize_live_action_safely(action: QCoreAction) -> None:
     mmc.events.sequenceAcquisitionStopped.connect(_on_change)
 
 
-def _install_safe_core_action_initializers() -> None:
-    """Replace two unsafe pymmcore-gui teardown hooks before actions are created."""
+def _install_camera_action_hooks() -> None:
+    """Install OPM preview preparation and deletion-safe camera action hooks."""
     ActionInfo.for_key(CoreAction.SNAP).on_created = _initialize_camera_action_safely
+    ActionInfo.for_key(CoreAction.SNAP).on_triggered = _snap_with_opm_preview
     ActionInfo.for_key(
         CoreAction.TOGGLE_LIVE
     ).on_created = _initialize_live_action_safely
+    ActionInfo.for_key(
+        CoreAction.TOGGLE_LIVE
+    ).on_triggered = _toggle_live_with_opm_preview
+
+
+def _snap_with_opm_preview(action: QCoreAction, checked: bool) -> None:
+    """Arm illumination for the native Snap action and release it afterwards."""
+    controller = getattr(action.parent(), "opm_controller", None)
+    if controller is None:
+        snap_image(action, checked)
+        return
+    if not controller.bootstrap_complete or controller._acquisition_is_running():
+        return
+    if action.mmc.isSequenceRunning():
+        action.mmc.stopSequenceAcquisition()
+    try:
+        controller.setup_preview_mode_callback()
+        snap_image(action, checked)
+    except Exception as exc:
+        controller.warning("SNAP FAILED", str(exc))
+    finally:
+        controller.reset_preview_outputs()
+
+
+def _toggle_live_with_opm_preview(action: QCoreAction, checked: bool) -> None:
+    """Prepare the DAQ before the native action starts the camera."""
+    controller = getattr(action.parent(), "opm_controller", None)
+    if controller is None:
+        toggle_live(action, checked)
+        return
+    if not controller.bootstrap_complete or controller._acquisition_is_running():
+        action.setChecked(False)
+        return
+    try:
+        if not action.mmc.isSequenceRunning():
+            controller.setup_preview_mode_callback()
+        toggle_live(action, checked)
+    except Exception as exc:
+        controller.reset_preview_outputs()
+        action.setChecked(action.mmc.isSequenceRunning())
+        controller.warning("LIVE START/STOP FAILED", str(exc))
 
 
 def _stage_explorer_display_footprint_w_h(
@@ -755,7 +800,7 @@ def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
     controller = _stage_explorer_controller(stage_explorer)
     if controller is None:
         return
-    if controller.mmc.mda.is_running():
+    if controller._acquisition_is_running():
         return
     selected_rois = stage_explorer.roi_manager.selected_rois()
     if not selected_rois:
@@ -782,8 +827,17 @@ def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
             f"Accelerated stage speeds: {accelerated}",
             "Output: preview only (not saved)",
         )
-        controller.data_handler = None
-        controller.suspend_live_preview_for_mda()
+    except (ValueError, RuntimeError) as exc:
+        controller.warning("STAGE EXPLORER PREVIEW", str(exc))
+        return
+
+    controller.data_handler = None
+    controller.opm_engine.set_config(controller.config)
+    controller.suspend_live_preview_for_mda()
+    controller.opm_settings_widget.set_acquisition_running(True)
+    controller.opm_settings_widget.stop_button.setEnabled(False)
+    scratch_count = len(controller._stage_explorer_scratch_dirs)
+    try:
         _prepare_stage_explorer_blended_preview(stage_explorer)
         stage_explorer.set_mda_capture_active(True)
         scratch_output = _stage_explorer_scratch_output(controller)
@@ -794,13 +848,16 @@ def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
         controller._opm_mda_thread = controller.mmc.run_mda(
             sequence, output=scratch_output
         )
-    except ValueError as exc:
-        controller.warning("STAGE EXPLORER PREVIEW", str(exc))
-    except Exception:
+    except Exception as exc:
         stage_explorer.set_mda_capture_active(False)
-        controller.opm_nidaq.clear_tasks()
-        controller.restore_live_preview_after_mda(force=True)
-        raise
+        try:
+            controller.reset_preview_outputs()
+        finally:
+            controller.opm_settings_widget.set_acquisition_idle()
+            controller.restore_live_preview_after_mda(force=True)
+            if len(controller._stage_explorer_scratch_dirs) > scratch_count:
+                controller._stage_explorer_scratch_dirs.pop().cleanup()
+        controller.warning("STAGE EXPLORER PREVIEW", str(exc))
 
 
 def _connect_stage_explorer_to_mda(
@@ -818,7 +875,7 @@ def _connect_stage_explorer_to_mda(
     if controller is None:
         return
 
-    if controller.mmc.isSequenceRunning() is True:
+    if controller.mmc.isSequenceRunning() or controller.mmc.mda.is_running():
         was_polling = bool(stage_explorer.poll_stage_position)
         if controller._stage_explorer_polling_was_enabled is None:
             controller._stage_explorer_polling_was_enabled = was_polling
@@ -836,7 +893,7 @@ def _connect_stage_explorer_to_mda(
     stage_explorer.set_scan_handler(_scan_stage_explorer_roi)
     stage_explorer.set_snap_lifecycle(
         prepare=lambda: _prepare_stage_explorer_blended_preview(stage_explorer),
-        cleanup=controller.opm_nidaq.clear_tasks,
+        cleanup=controller.reset_preview_outputs,
     )
     stage_explorer.set_roi_position_transform(
         partial(
@@ -887,7 +944,7 @@ def _create_opm_settings_widget(parent: MicroManagerGUI) -> OPMSettingsV2:
 
 def _ensure_opm_widget_registered() -> None:
     """Register the OPM settings widget with pymmcore-gui exactly once."""
-    _install_safe_core_action_initializers()
+    _install_camera_action_hooks()
     WidgetActionInfo.for_key(
         WidgetAction.STAGE_EXPLORER
     ).create_widget = _create_opm_stage_explorer
@@ -1095,7 +1152,9 @@ class OPMAppController:
         self._stage_explorer_scratch_dirs: list[TemporaryDirectory] = []
         self._opm_mda_thread = None
         self._suspended_live_preview = None
-        self._live_action_was_enabled = None
+        self._live_exposure_before_mda: float | None = None
+        self._suspended_hardware_controls: dict[QAction | QWidget, bool] = {}
+        self._core_signal_connections: list[tuple[Any, Callable[..., Any]]] = []
         self._opm_acquisition_active = False
         self._opm_scan_footprint_active = False
         self._updating_live_state = False
@@ -1272,16 +1331,23 @@ class OPMAppController:
             if self._shutdown_poll_timer is not None:
                 self._shutdown_poll_timer.stop()
 
+            for signal, callback in self._core_signal_connections:
+                self._cleanup(
+                    "disconnect core signal", partial(signal.disconnect, callback)
+                )
+            self._core_signal_connections.clear()
+
             if self.mmc is not None and self.mmc.isSequenceRunning():
                 self._cleanup(
                     "stop live camera sequence",
                     self.mmc.stopSequenceAcquisition,
                 )
+                self._cleanup("clear camera buffer", self.mmc.clearCircularBuffer)
             if self.data_handler is not None:
                 self._cleanup("close acquisition writer", self.data_handler.close)
                 self.data_handler = None
             if self.opm_nidaq is not None:
-                self._cleanup("clear NI-DAQ tasks", self.opm_nidaq.clear_tasks)
+                self._cleanup("reset NI-DAQ outputs", self.reset_preview_outputs)
             if self.opm_picard_shutter is not None:
                 self._cleanup(
                     "close Picard shutter",
@@ -1526,11 +1592,6 @@ class OPMAppController:
         self.opm_settings_widget.picard_shutter_requested.connect(
             self.set_picard_shutter_open
         )
-        self.mmc.mda.events.sequenceFinished.connect(self._on_mda_sequence_finished)
-        self.mmc.mda.events.sequenceStarted.connect(self._on_mda_sequence_started)
-        self.mmc.mda.events.sequenceFinished.connect(
-            self.opm_settings_widget.set_acquisition_idle
-        )
         self.sync_picard_shutter_button()
         self._picard_state_timer = QTimer(self.win)
         self._picard_state_timer.setInterval(100)
@@ -1568,26 +1629,48 @@ class OPMAppController:
         )
         self._schedule_stage_explorer_configuration()
 
-        # Changes to the mm config
-        self.mmc.events.configSet.connect(self.update_live_state)
+        # Track Core connections because the provided core can outlive this window.
+        events = self.mmc.events
+        mda_events = self.mmc.mda.events
+        self._core_signal_connections = [
+            (mda_events.sequenceFinished, self._on_mda_sequence_finished),
+            (mda_events.sequenceStarted, self._on_mda_sequence_started),
+            (
+                mda_events.sequenceFinished,
+                self.opm_settings_widget.set_acquisition_idle,
+            ),
+            (events.configSet, self._on_live_controls_changed),
+            (events.exposureChanged, self._on_live_controls_changed),
+            (events.exposureChanged, self._schedule_live_preview_refresh_interval),
+            (
+                events.continuousSequenceAcquisitionStarting,
+                self.setup_preview_mode_callback,
+            ),
+            (
+                events.continuousSequenceAcquisitionStarted,
+                self._on_live_sequence_started,
+            ),
+            (events.sequenceAcquisitionStopped, self._on_live_sequence_stopped),
+        ]
+        for device, prop in (
+            (self.config["Camera"]["camera_id"], "Exposure"),
+            ("ImageGalvoMirrorRange", "Position"),
+            ("OPM-live-mode", "Label"),
+            ("ImageCameraCrop", "Label"),
+            ("Laser", "Label"),
+        ):
+            self._core_signal_connections.append(
+                (
+                    events.devicePropertyChanged(device, prop),
+                    self._on_live_controls_changed,
+                )
+            )
+        for signal, callback in self._core_signal_connections:
+            signal.connect(callback)
         self.update_live_state()
 
         self.opm_settings_widget.cmbx_ao_starting_correction.currentIndexChanged.connect(
             self.update_ao_mirror_state
-        )
-
-        # Connect live preview
-        self.mmc.events.continuousSequenceAcquisitionStarting.connect(
-            self.setup_preview_mode_callback
-        )
-        self.mmc.events.continuousSequenceAcquisitionStarted.connect(
-            self._on_live_sequence_started
-        )
-        self.mmc.events.exposureChanged.connect(
-            self._schedule_live_preview_refresh_interval
-        )
-        self.mmc.events.sequenceAcquisitionStopped.connect(
-            self._on_live_sequence_stopped
         )
 
         self.debug(
@@ -1596,7 +1679,7 @@ class OPMAppController:
             "OPM run button -> OPM acquisition",
             "OPM STOP button -> cooperative software-boundary stop",
             "Picard shutter button -> O2-O3 shutter state",
-            "mmc.events.configSet -> update_live_state",
+            "MMCore live settings -> camera and DAQ update",
             "AO starting correction -> update_ao_mirror_state",
             "continuousSequenceAcquisitionStarting -> setup_preview_mode_callback",
             "Live start/stop -> suspend/restore Stage Explorer polling",
@@ -1745,19 +1828,25 @@ class OPMAppController:
 
     def _on_live_sequence_stopped(self, _camera_label: str | None = None) -> None:
         """Release Live resources and restore Explorer polling."""
+        if self._acquisition_is_running() or self._opm_acquisition_active:
+            return
         if self.opm_nidaq is not None:
             try:
-                if self.opm_nidaq.running():
-                    self.opm_nidaq.stop_waveform_playback()
-                self.opm_nidaq.clear_tasks()
+                self.reset_preview_outputs()
             except Exception as exc:
                 self.warning("LIVE STOP WARNING", f"DAQ cleanup failed: {exc}")
         try:
             self.mmc.clearCircularBuffer()
         except RuntimeError as exc:
             self.warning("LIVE STOP WARNING", f"Camera buffer cleanup failed: {exc}")
-        if not self.mmc.mda.is_running() and not self._opm_acquisition_active:
-            self._set_stage_explorer_position_polling(True)
+        self._set_stage_explorer_position_polling(True)
+
+    def reset_preview_outputs(self) -> None:
+        """Remove illumination and return the galvos to neutral after a preview."""
+        try:
+            self.opm_nidaq.reset_do_channels()
+        finally:
+            self.opm_nidaq.reset_ao_channels()
 
     def sync_live_button_state(self) -> None:
         """Clear a stale live-button highlight after an MDA camera sequence."""
@@ -1770,13 +1859,38 @@ class OPMAppController:
 
     def suspend_live_preview_for_mda(self) -> None:
         """Prevent the live preview timer from consuming MDA camera frames."""
+        self.restore_live_preview_after_mda()
         if self.mmc.isSequenceRunning():
             self.mmc.stopSequenceAcquisition()
+        self._live_exposure_before_mda = self.mmc.getExposure()
+        self._set_stage_explorer_position_polling(False)
 
         live_action = self.win.get_action(CoreAction.TOGGLE_LIVE)
-        self._live_action_was_enabled = live_action.isEnabled()
         live_action.setChecked(False)
-        live_action.setEnabled(False)
+        controls = [live_action, self.win.get_action(CoreAction.SNAP)]
+        try:
+            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
+        except KeyError:
+            pass
+        else:
+            controls.append(explorer.toolBar().poll_stage_action)
+        controls.extend(self.win.findChildren(OCToolBar))
+        for key in (
+            WidgetAction.CONFIG_GROUPS,
+            WidgetAction.PROP_BROWSER,
+            WidgetAction.STAGE_CONTROL,
+            WidgetAction.CAMERA_ROI,
+        ):
+            controls.append(self.win.get_action(key))
+            try:
+                controls.append(self.win.get_widget(key, create=False))
+            except KeyError:
+                pass
+        self._suspended_hardware_controls = {
+            control: control.isEnabled() for control in controls
+        }
+        for control in controls:
+            control.setEnabled(False)
         viewers_manager = getattr(self.win, "_viewers_manager", None)
         preview_dock = getattr(viewers_manager, "_current_image_preview", None)
         preview = preview_dock.widget() if preview_dock is not None else None
@@ -1804,13 +1918,17 @@ class OPMAppController:
             self.mmc.events.sequenceAcquisitionStarted.connect(
                 preview._on_streaming_start
             )
-        if self._live_action_was_enabled is not None:
-            self.win.get_action(CoreAction.TOGGLE_LIVE).setEnabled(
-                self._live_action_was_enabled
-            )
+        for control, enabled in self._suspended_hardware_controls.items():
+            try:
+                control.setEnabled(enabled)
+            except RuntimeError:
+                # A dock may have been destroyed during the acquisition.
+                pass
         self._suspended_live_preview = None
-        self._live_action_was_enabled = None
+        self._live_exposure_before_mda = None
+        self._suspended_hardware_controls.clear()
         self._opm_mda_thread = None
+        self._set_stage_explorer_position_polling(True)
 
     def set_picard_shutter_open(self, is_open: bool) -> None:
         """Apply a Picard shutter state requested by the settings widget.
@@ -1829,6 +1947,8 @@ class OPMAppController:
                 self.opm_picard_shutter.openShutter()
             else:
                 self.opm_picard_shutter.closeShutter()
+        except (RuntimeError, TimeoutError) as exc:
+            self.warning("PICARD SHUTTER UPDATE FAILED", str(exc))
         finally:
             self.sync_picard_shutter_button()
 
@@ -1854,9 +1974,24 @@ class OPMAppController:
         config : dict
             Complete OPM configuration represented by current GUI controls.
         """
+        old_acq = self.config["acq_config"]
+        new_acq = config["acq_config"]
+        live_changed = (
+            any(
+                old_acq["camera_roi"][key] != new_acq["camera_roi"][key]
+                for key in ("center_x", "center_y", "crop_x")
+            )
+            or old_acq["DAQ"]["laser_blanking"] != new_acq["DAQ"]["laser_blanking"]
+        )
         self.config_store.replace(config)
-        if self.opm_engine is not None:
+        if (
+            self.opm_engine is not None
+            and not self._acquisition_is_running()
+            and not self._opm_acquisition_active
+        ):
             self.opm_engine.set_config(self.config)
+        if live_changed and self.mmc is not None:
+            self._on_live_controls_changed()
         # An inactive Explorer always uses the physical camera FOV, so ordinary
         # settings edits cannot change its footprint.  Retiling every ROI on
         # each spin-box update is especially expensive for a 128-pixel crop.
@@ -1886,9 +2021,20 @@ class OPMAppController:
         if explorer is not None:
             _connect_stage_explorer_to_mda(explorer, self.mda_widget)
 
-    def update_live_state(
-        self, device_name: str | None = None, property_name: str | None = None
-    ) -> None:
+    def _on_live_controls_changed(self, *_args: object) -> None:
+        """Do not let GUI property signals reconfigure an active MDA camera."""
+        if (
+            not self._shutdown_in_progress
+            and not self._shutdown_complete
+            and not self._acquisition_is_running()
+            and not self._opm_acquisition_active
+        ):
+            try:
+                self.update_live_state()
+            except (RuntimeError, ValueError) as exc:
+                self.warning("LIVE CONFIGURATION FAILED", str(exc))
+
+    def update_live_state(self) -> None:
         """Apply one non-reentrant live camera and DAQ configuration update."""
         if self._updating_live_state:
             self.debug(
@@ -1898,37 +2044,19 @@ class OPMAppController:
             return
         self._updating_live_state = True
         try:
-            self._update_live_state_once(device_name, property_name)
+            self._update_live_state_once()
         finally:
             self._updating_live_state = False
 
-    def _update_live_state_once(
-        self, device_name: str | None = None, property_name: str | None = None
-    ) -> None:
+    def _update_live_state_once(self) -> None:
         """Apply live camera, DAQ, and channel state after MM config changes.
 
         The callback may temporarily stop continuous sequence acquisition while
         the DAQ waveform and camera settings are updated, then restart preview.
 
-        Parameters
-        ----------
-        device_name : str or None
-            Micro-Manager device that emitted the configuration change.
-        property_name : str or None
-            Device property that changed.
         """
         daq_config = self.config["acq_config"]["DAQ"]
         camera_roi = self.config["acq_config"]["camera_roi"]
-
-        # Ignore shutter signals
-        if device_name == self.mmc.getShutterDevice() and property_name == "State":
-            return
-
-        self.debug(
-            "LIVE STATE TRIGGERED",
-            f"Device name: {device_name}",
-            f"Property name: {property_name}",
-        )
 
         if "OPM-live-mode" not in set(self.mmc.getLoadedDevices()):
             self.debug(
@@ -1953,16 +2081,6 @@ class OPMAppController:
         # ------------------------------------------------------------------------------#
         # Update the DAQ state
         # ------------------------------------------------------------------------------#
-
-        # Stop / restart live preview
-        restart_sequence = False
-        if self.mmc.isSequenceRunning():
-            self.mmc.stopSequenceAcquisition()
-            restart_sequence = True
-
-        # Stop the DAQ playback
-        if self.opm_nidaq.running():
-            self.opm_nidaq.stop_waveform_playback()
 
         # Get the current camera exposure
         exposure_ms = round(
@@ -1994,7 +2112,7 @@ class OPMAppController:
                 self.warning(
                     "PROJECTION EXPOSURE TOO LOW",
                     f"Requested exposure: {exposure_ms} ms",
-                    f"Defualting to {DEFAULT_PROJECTION_EXPOSURE}ms",
+                    f"Defaulting to {DEFAULT_PROJECTION_EXPOSURE} ms",
                 )
                 exposure_ms = DEFAULT_PROJECTION_EXPOSURE
         else:
@@ -2021,7 +2139,22 @@ class OPMAppController:
             int(camera_roi["crop_x"]),
             crop_y,
         )
-        if tuple(self.mmc.getROI()) != roi:
+        roi_changed = tuple(self.mmc.getROI()) != roi
+        exposure_changed = self.mmc.getExposure() != exposure_ms
+        if (
+            not roi_changed
+            and not exposure_changed
+            and self.opm_nidaq.running()
+            and self.opm_nidaq.programmed()
+        ):
+            return
+        restart_sequence = self.mmc.isSequenceRunning()
+        if restart_sequence:
+            self.mmc.stopSequenceAcquisition()
+        elif self.opm_nidaq.running():
+            self.reset_preview_outputs()
+
+        if roi_changed:
             self.mmc.clearROI()
             self.mmc.waitForDevice(str(self.config["Camera"]["camera_id"]))
             self.mmc.setROI(*roi)
@@ -2030,7 +2163,7 @@ class OPMAppController:
             self.debug("CAMERA ROI UPDATED", f"ROI: {roi}")
 
         # Set / check camera exposure
-        if self.mmc.getExposure() != exposure_ms:
+        if exposure_changed:
             self.mmc.setProperty(
                 str(self.config["Camera"]["camera_id"]),
                 "Exposure",
@@ -2051,6 +2184,7 @@ class OPMAppController:
 
         # Start live preview
         if restart_sequence:
+            self.setup_preview_mode_callback()
             self.mmc.startContinuousSequenceAcquisition()
             self.debug("LIVE PREVIEW RESTARTED")
 
@@ -2073,27 +2207,38 @@ class OPMAppController:
 
         self.debug("AO MIRROR STATE UPDATED", f"Mirror state: {ao_mirror_state}")
 
-    def setup_preview_mode_callback(self) -> None:
+    def setup_preview_mode_callback(self, *, require_channel: bool = False) -> None:
         """Program the OPM NIDAQ waveform before continuous preview starts."""
         # A stopped sequence may leave frames in MMCore's circular buffer.  If
         # retained, the GUI preview drains that backlog synchronously on restart.
         self.mmc.clearCircularBuffer()
-        if self.opm_nidaq.running():
-            self.opm_nidaq.stop_waveform_playback()
-
         self.update_live_state()
-        if any(self.opm_nidaq.channel_states):
+        if not any(self.opm_nidaq.channel_states):
+            if require_channel:
+                raise RuntimeError(
+                    "The active Micro-Manager Channel preset enables no OPM laser"
+                )
+            return
+        try:
             if not self.opm_nidaq.programmed():
                 self.opm_nidaq.clear_tasks()
                 self.opm_nidaq.generate_waveforms()
                 self.opm_nidaq.program_daq_waveforms()
+                if not self.opm_nidaq.programmed():
+                    raise RuntimeError("Could not program the preview DAQ")
                 self.debug(
                     "PREVIEW DAQ REPROGRAMMED",
                     f"Channel states: {self.opm_nidaq.channel_states}",
                 )
             else:
                 self.debug("PREVIEW DAQ ALREADY PREPARED")
-            self.opm_nidaq.start_waveform_playback()
+            if not self.opm_nidaq.running():
+                self.opm_nidaq.start_waveform_playback()
+            if not self.opm_nidaq.running():
+                raise RuntimeError("Could not start the preview DAQ")
+        except Exception:
+            self.reset_preview_outputs()
+            raise
 
     def prepare_stage_explorer_preview(self) -> None:
         """Arm the current config-group waveform for an Explorer MDA.
@@ -2104,38 +2249,12 @@ class OPMAppController:
             If the active Micro-Manager channel preset produces no DAQ channel
             or if the waveform cannot be programmed or started.
         """
-        if self.opm_nidaq.running():
-            self.opm_nidaq.stop_waveform_playback()
-
-        # This reads the live Micro-Manager device properties: Channel, camera
-        # exposure, image-galvo range, and OPM-live-mode.  It deliberately does
-        # not use the OPM acquisition widget's channel/power/exposure arrays.
-        self.update_live_state()
-        if not any(self.opm_nidaq.channel_states):
-            raise RuntimeError(
-                "The active Micro-Manager Channel preset enables no OPM laser"
-            )
-
-        self.opm_nidaq.clear_tasks()
-        self.opm_nidaq.generate_waveforms()
-        self.opm_nidaq.program_daq_waveforms()
-        if not self.opm_nidaq.programmed():
-            raise RuntimeError("Could not program the Stage Explorer preview DAQ")
-
-        self.opm_nidaq.start_waveform_playback()
-        if not self.opm_nidaq.running():
-            raise RuntimeError("Could not start the Stage Explorer preview DAQ")
-
-        self.debug(
-            "STAGE EXPLORER PREVIEW DAQ ARMED",
-            f"Scan type: {self.opm_nidaq.scan_type}",
-            f"Channel states: {self.opm_nidaq.channel_states}",
-            f"Exposure: {self.opm_nidaq.exposure_ms} ms",
-            f"Image mirror range: {self.opm_nidaq.image_mirror_range_um} um",
-        )
+        self.setup_preview_mode_callback(require_channel=True)
 
     def prepare_live_preview_after_mda(self) -> None:
         """Prepare stopped live-preview DAQ tasks on the MDA worker thread."""
+        if self._live_exposure_before_mda is not None:
+            self.mmc.setExposure(self._live_exposure_before_mda)
         self.update_live_state()
         if not any(self.opm_nidaq.channel_states):
             return
@@ -2151,6 +2270,8 @@ class OPMAppController:
 
     def run_opm_acquisition(self) -> None:
         """Prepare the standard MDA plan and dispatch it through OPM controls."""
+        if self._acquisition_is_running():
+            return
         # Capture the visible controls synchronously at the Run boundary.  The
         # normal settings-changed signal also keeps this snapshot current, but
         # acquisition dispatch must never rely on a queued signal when choosing
@@ -2314,8 +2435,12 @@ class OPMAppController:
             self._set_acquisition_view_updates(True)
             self.refresh_stage_explorer_footprint()
             self.opm_engine.clear_safe_stop()
+            self.opm_engine.set_tile_retry_prepare(None)
             self.opm_settings_widget.set_acquisition_idle()
             self.restore_live_preview_after_mda(force=True)
+            if handler is not None:
+                handler.close()
+                self.data_handler = None
             raise
 
     def timestamped_output_path(self, output: Path) -> Path:

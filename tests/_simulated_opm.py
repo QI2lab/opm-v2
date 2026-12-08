@@ -100,10 +100,14 @@ class SimulatedOPMDevices:
         self.commands = []
         self.measurements = []
         self.frames = []
+        self.live_frames = []
+        self.live_starts = []
         self.sequence_starts = []
+        self.sequence_attempts = []
         self.scan_starts = []
         self.settling_delays = []
         self._remaining = 0
+        self._live_active = False
         self._sequence_index = 0
         self._last_image = None
         self._last_state = None
@@ -175,8 +179,10 @@ class SimulatedOPMDevices:
         native_allowed = core.getAllowedPropertyValues
         native_limits = core.hasPropertyLimits
         native_start = core.startSequenceAcquisition
+        native_live_start = core._do_start_continuous_sequence_acquisition
         native_stop = core.stopSequenceAcquisition
         native_pop = core.popNextImageAndMD
+        native_pop_image = core.popNextImage
         native_image = core.getImage
 
         def get_property(device, prop):
@@ -227,6 +233,7 @@ class SimulatedOPMDevices:
             self.properties[key] = str(value)
 
         def start_sequence(*args):
+            self.sequence_attempts.append(args)
             assert self.daq.programmed() and self.daq.running()
             self._remaining = int(args[-3])
             self._sequence_index = 0
@@ -235,7 +242,23 @@ class SimulatedOPMDevices:
 
         def stop_sequence(*args):
             self._remaining = 0
+            self._live_active = False
             return native_stop(*args)
+
+        def start_live(interval_ms):
+            if any(self.daq.channel_states):
+                assert self.daq.programmed() and self.daq.running()
+            assert get_property(self.camera, "TRIGGER SOURCE") == "INTERNAL"
+            native_live_start(interval_ms)
+            self._live_active = True
+            self.live_starts.append((core.getExposure(), tuple(core.getROI())))
+
+        def pop_live_image(*args, **kwargs):
+            image = native_pop_image(*args, **kwargs)
+            if self._live_active:
+                image = self.expose()
+                self.live_frames.append(self._last_state)
+            return image
 
         def pop_frame(*args, **kwargs):
             _, metadata = native_pop(*args, **kwargs)
@@ -299,8 +322,10 @@ class SimulatedOPMDevices:
                 else native_allowed(d, p)
             ),
             "startSequenceAcquisition": start_sequence,
+            "_do_start_continuous_sequence_acquisition": start_live,
             "stopSequenceAcquisition": stop_sequence,
             "popNextImageAndMD": pop_frame,
+            "popNextImage": pop_live_image,
             "_do_snap_image": snap,
             "getImage": get_image,
         }.items():
