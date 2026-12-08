@@ -55,6 +55,7 @@ from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.ElveFlow import OB1Controller
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.PicardShutter import PicardShutter
+from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
 from opm_v2.utils.coverslip import (
     COVERSLIP_METADATA_KEY,
     CoverslipPlane,
@@ -560,8 +561,8 @@ def _equalize_stage_explorer_xy_speed(mmc: CMMCorePlus) -> float | None:
     xy_stage = mmc.getXYStageDevice()
     if not xy_stage:
         return None
-    x_property = "MotorSpeedX-S(mm/s)"
-    y_property = "MotorSpeedY-S(mm/s)"
+    x_property = XY_SPEED_PROPERTIES["x"]
+    y_property = XY_SPEED_PROPERTIES["y"]
     if not mmc.hasProperty(xy_stage, y_property):
         return None
 
@@ -584,33 +585,12 @@ def _stage_explorer_accelerated_speeds(mmc: CMMCorePlus) -> dict[str, float]:
     if not xy_stage or point_move_speed is None:
         return {}
 
-    speed_keys = {
-        "MotorSpeedX-S(mm/s)": "move_speed_x_mm_s",
-        "MotorSpeedY-S(mm/s)": "move_speed_y_mm_s",
-    }
     accelerated: dict[str, float] = {}
-    for property_name, event_key in speed_keys.items():
+    for axis, property_name in XY_SPEED_PROPERTIES.items():
         if mmc.hasProperty(xy_stage, property_name):
-            speed_property = DeviceProperty(
-                xy_stage,
-                property_name,
-                mmc,
+            accelerated[f"move_speed_{axis}_mm_s"] = constrain_stage_speed(
+                DeviceProperty(xy_stage, property_name, mmc), 4.0 * point_move_speed
             )
-            speed = 4.0 * point_move_speed
-            has_limits = speed_property.hasLimits()
-            if type(has_limits) is bool and has_limits:
-                lower, upper = speed_property.range()
-                speed = min(max(speed, float(lower)), float(upper))
-            numeric_allowed = []
-            for value in speed_property.allowedValues():
-                try:
-                    numeric_allowed.append(float(value))
-                except (TypeError, ValueError):
-                    continue
-            if numeric_allowed:
-                at_or_below = [value for value in numeric_allowed if value <= speed]
-                speed = max(at_or_below) if at_or_below else min(numeric_allowed)
-            accelerated[event_key] = speed
 
     return accelerated
 

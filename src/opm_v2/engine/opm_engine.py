@@ -40,6 +40,7 @@ from opm_v2.engine.opm_custom_events import (
 )
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
+from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
 from opm_v2.utils.ao_policy import PREVIOUS_Z, AOCorrectionHistory
 from opm_v2.utils.autofocus_remote_unit import manage_O3_focus
 from opm_v2.utils.elveflow_control import run_fluidic_program
@@ -476,7 +477,7 @@ class OPMEngineV2(MDAEngine):
         xy_stage = self.mmcore.getXYStageDevice()
         if not xy_stage:
             return
-        for prop in ("MotorSpeedX-S(mm/s)", "MotorSpeedY-S(mm/s)"):
+        for prop in XY_SPEED_PROPERTIES.values():
             if self.mmcore.hasProperty(xy_stage, prop):
                 self._stage_speeds_before_sequence[prop] = self.mmcore.getProperty(
                     xy_stage, prop
@@ -490,66 +491,40 @@ class OPMEngineV2(MDAEngine):
         dict[str, float]
             Accepted speed for each configured axis.
         """
-        speed_properties = {
-            "move_speed_x_mm_s": ("x", "MotorSpeedX-S(mm/s)"),
-            "move_speed_y_mm_s": ("y", "MotorSpeedY-S(mm/s)"),
-        }
         xy_stage = self.mmcore.getXYStageDevice()
         applied: dict[str, float] = {}
-        for speed_key, (axis, property_name) in speed_properties.items():
+        for axis, property_name in XY_SPEED_PROPERTIES.items():
+            speed_key = f"move_speed_{axis}_mm_s"
             if speed_key not in speeds:
                 continue
             requested_speed = float(speeds[speed_key])
-            speed = requested_speed
-            if xy_stage and self.mmcore.hasProperty(xy_stage, property_name):
-                speed_property = DeviceProperty(
-                    xy_stage,
-                    property_name,
-                    self.mmcore,
+            if not xy_stage or not self.mmcore.hasProperty(xy_stage, property_name):
+                applied[axis] = requested_speed
+                continue
+            speed_property = DeviceProperty(xy_stage, property_name, self.mmcore)
+            speed = constrain_stage_speed(speed_property, requested_speed)
+            if speed != requested_speed:
+                warning(
+                    "OPM STAGE SPEED LIMITED",
+                    f"{property_name}: requested {requested_speed:g} mm/s",
+                    f"Using adapter limit: {speed:g} mm/s",
                 )
-                has_limits = speed_property.hasLimits()
-                if type(has_limits) is bool and has_limits:
-                    lower, upper = speed_property.range()
-                    speed = min(max(speed, float(lower)), float(upper))
-                numeric_allowed = []
-                for value in speed_property.allowedValues():
-                    try:
-                        numeric_allowed.append(float(value))
-                    except (TypeError, ValueError):
-                        continue
-                if numeric_allowed:
-                    at_or_below = [value for value in numeric_allowed if value <= speed]
-                    speed = max(at_or_below) if at_or_below else min(numeric_allowed)
-                if speed != requested_speed:
-                    warning(
-                        "OPM STAGE SPEED LIMITED",
-                        f"{property_name}: requested {requested_speed:g} mm/s",
-                        f"Using adapter limit: {speed:g} mm/s",
-                    )
-            applied[axis] = speed
-            if xy_stage and self.mmcore.hasProperty(xy_stage, property_name):
-                try:
-                    speed_property.setValue(speed)
-                except RuntimeError as exc:
-                    try:
-                        applied[axis] = float(
-                            self.mmcore.getProperty(xy_stage, property_name)
-                        )
-                    except (TypeError, ValueError, RuntimeError):
-                        applied.pop(axis, None)
-                    warning(
-                        "OPM STAGE SPEED REJECTED",
-                        f"{property_name}: {speed:g} mm/s ({exc})",
-                        "Keeping the current adapter speed.",
-                    )
-                    continue
+            try:
+                speed_property.setValue(speed)
+            except RuntimeError as exc:
+                warning(
+                    "OPM STAGE SPEED REJECTED",
+                    f"{property_name}: {speed:g} mm/s ({exc})",
+                    "Keeping the current adapter speed.",
+                )
                 try:
                     applied[axis] = float(
                         self.mmcore.getProperty(xy_stage, property_name)
                     )
-                except (TypeError, ValueError):
-                    # Some simulated adapters do not expose a numeric readback.
+                except (ValueError, RuntimeError):
                     pass
+            else:
+                applied[axis] = float(self.mmcore.getProperty(xy_stage, property_name))
         if self.simulate_hardware and applied:
             self.simulated_stage_move_speeds.append(applied)
         return applied
@@ -873,7 +848,7 @@ class OPMEngineV2(MDAEngine):
             self._stage_speeds_before_sequence = {}
             return
         fallback_speed = self._config.get("OPM", {}).get("stage_move_speed", 0.05)
-        for prop in ("MotorSpeedX-S(mm/s)", "MotorSpeedY-S(mm/s)"):
+        for prop in XY_SPEED_PROPERTIES.values():
             if not self.mmcore.hasProperty(xy_stage, prop):
                 continue
             speed = self._stage_speeds_before_sequence.get(prop, fallback_speed)

@@ -845,6 +845,8 @@ def test_stage_explorer_preview_uses_four_times_y_speed_for_both_axes() -> None:
     mmc = MagicMock()
     mmc.getXYStageDevice.return_value = "XYStage"
     mmc.hasProperty.return_value = True
+    mmc.hasPropertyLimits.return_value = False
+    mmc.getAllowedPropertyValues.return_value = ()
     mmc.getProperty.side_effect = lambda _device, prop: {
         "MotorSpeedX-S(mm/s)": "0.05",
         "MotorSpeedY-S(mm/s)": "0.08",

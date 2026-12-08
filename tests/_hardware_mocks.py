@@ -18,6 +18,9 @@ def make_mock_engine(*, core=None, mirror=None, config=None, simulate_hardware=T
 
     if core is None:
         core = MagicMock()
+        core.hasPropertyLimits.return_value = False
+        core.getAllowedPropertyValues.return_value = ()
+        core.isPropertyReadOnly.return_value = False
     if mirror is None:
         mirror = MagicMock(
             current_coeffs=np.zeros(2), optimized_reference_state="system_flat"
