@@ -72,12 +72,14 @@ def test_repeated_acquisitions_release_closed_viewers(
             )
             if close_during_acquisition:
                 assert demo_core.mda.is_running()
+                assert not manager._follow_acquisition
             with qtbot.waitSignal(dock.destroyed):
                 dock.closeDockWidget()
             assert viewer.data_wrapper is None
             assert len(manager) == 0
             assert manager._active_mda_viewer is None
             qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=15000)
+            assert manager._follow_acquisition
             assert handler.is_finalized
             assert handler.get_preview_state()[0] == handler._frame_count
 

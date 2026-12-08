@@ -1699,6 +1699,15 @@ class OPMAppController:
         if previous:
             explorer.poll_stage_position = False
 
+    def _set_acquisition_view_updates(self, enabled: bool) -> None:
+        """Switch native viewer updates and stage polling together for OPM MDA."""
+        self._set_mda_follow_acquisition(enabled)
+        self._set_stage_explorer_frame_updates(enabled)
+        self._set_stage_explorer_position_polling(enabled)
+        if not enabled:
+            self._opm_preview_last_frame = -1
+            self._opm_scan_footprint_active = False
+
     def _on_live_sequence_started(self) -> None:
         """Stop Stage Explorer hardware polling while Live owns the camera loop."""
         if not self.mmc.mda.is_running():
@@ -2174,11 +2183,7 @@ class OPMAppController:
         # NDVViewersManager enables follow mode while constructing each new MDA
         # viewer.  This callback is connected after the manager, so turn it off
         # again before the first camera frame can enqueue a GUI refresh.
-        self._set_mda_follow_acquisition(False)
-        self._set_stage_explorer_frame_updates(False)
-        self._set_stage_explorer_position_polling(False)
-        self._opm_preview_last_frame = -1
-        self._opm_scan_footprint_active = False
+        self._set_acquisition_view_updates(False)
         self.refresh_stage_explorer_footprint()
 
     def sync_stage_explorer_acquisition_footprint(self) -> None:
@@ -2206,9 +2211,7 @@ class OPMAppController:
         if not self._opm_acquisition_active:
             return
         self.sync_opm_mda_preview(force=True)
-        self._set_mda_follow_acquisition(True)
-        self._set_stage_explorer_frame_updates(True)
-        self._set_stage_explorer_position_polling(True)
+        self._set_acquisition_view_updates(True)
         self._opm_acquisition_active = False
         self._opm_scan_footprint_active = False
         self.refresh_stage_explorer_footprint()
@@ -2300,11 +2303,7 @@ class OPMAppController:
         # Disable follow mode before dispatch as well as in sequenceStarted.  The
         # latter is required because pymmcore-gui enables it while creating the
         # new viewer.
-        self._set_mda_follow_acquisition(False)
-        self._set_stage_explorer_frame_updates(False)
-        self._set_stage_explorer_position_polling(False)
-        self._opm_preview_last_frame = -1
-        self._opm_scan_footprint_active = False
+        self._set_acquisition_view_updates(False)
         self._opm_acquisition_active = True
         self.opm_settings_widget.set_acquisition_running(True)
         try:
@@ -2312,9 +2311,7 @@ class OPMAppController:
         except Exception:
             self._opm_acquisition_active = False
             self._opm_scan_footprint_active = False
-            self._set_mda_follow_acquisition(True)
-            self._set_stage_explorer_frame_updates(True)
-            self._set_stage_explorer_position_polling(True)
+            self._set_acquisition_view_updates(True)
             self.refresh_stage_explorer_footprint()
             self.opm_engine.clear_safe_stop()
             self.opm_settings_widget.set_acquisition_idle()
