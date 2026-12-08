@@ -81,6 +81,7 @@ def test_simultaneous_planning_and_engine_powers(
         assert event.metadata["DAQ"]["channel_states"] == plan["states"]
         assert event.metadata["DAQ"]["laser_powers"] == plan["powers"]
         assert event.metadata["DAQ"]["laser_mode"] == laser_mode
+        assert event.metadata["DAQ"]["interleaved"] is False
 
     engine = OPMEngineV2(
         demo_core,

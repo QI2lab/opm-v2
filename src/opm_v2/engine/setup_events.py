@@ -58,13 +58,12 @@ from opm_v2.handlers.live_acquisition import build_live_acquisition_manifest
 from opm_v2.handlers.opm_data_handler import OpmDataHandler
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
+from opm_v2.hardware.stage import XY_SPEED_PROPERTIES
 from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
 from opm_v2.utils.laser_modes import (
-    COMBINED_CHANNELS,
     INTERLEAVED,
     SIMULTANEOUS_PRESETS,
     is_simultaneous,
-    laser_mode_for_channel,
     simultaneous_channel_indices,
     validate_interleaved_exposures,
     validate_simultaneous_exposures,
@@ -1065,7 +1064,6 @@ def get_channel_plan(
         "states": channel_states,
         "powers": channel_powers,
         "exposures_ms": channel_exposures_ms,
-        "names": channel_names,
         "active_exposures_ms": active_channel_exps,
         "active_count": len(active_indices),
         "active_names": [channel_names[index] for index in active_indices],
@@ -1107,6 +1105,32 @@ def get_camera_conversion(mmc: CMMCorePlus, config: dict) -> tuple[float, float]
         e_to_ADU = 1.0
 
     return float(offset), float(e_to_ADU)
+
+
+def _imaging_daq_event(
+    mode: str,
+    config: dict,
+    channel_plan: dict,
+    camera_crop_y: int,
+    *,
+    interleaved: bool,
+    **mirror_geometry: float,
+) -> MDAEvent:
+    """Build the DAQ event from the shared imaging settings and scan geometry."""
+    acq = config["acq_config"]
+    roi = acq["camera_roi"]
+    return create_daq_event(
+        mode=mode,
+        channel_states=channel_plan["states"],
+        channel_powers=channel_plan["powers"],
+        channel_exposures_ms=channel_plan["exposures_ms"],
+        laser_mode=channel_plan["laser_mode"],
+        camera_center=[int(roi["center_x"]), int(roi["center_y"])],
+        camera_crop=[int(roi["crop_x"]), camera_crop_y],
+        interleaved=interleaved,
+        laser_blanking=acq["DAQ"]["laser_blanking"],
+        **mirror_geometry,
+    )
 
 
 def create_zarr_handler(
@@ -1306,6 +1330,37 @@ class AOEventScheduler:
         self.append_position_update(events, pos_idx)
 
 
+def _append_scan_timepoint_events(
+    events: list[MDAEvent],
+    ao_scheduler: AOEventScheduler,
+    first_position: dict,
+    autofocus_event: MDAEvent | None,
+    *,
+    time_idx: int,
+    n_time_steps: int,
+    time_interval: float,
+    fluidics_mode: str,
+    o2o3_mode: str,
+) -> None:
+    """Schedule common mirror/stage setup in physical command order."""
+    if fluidics_mode != "none" and time_idx != 0:
+        events.append(create_fluidics_event(n_time_steps, time_idx))
+    if time_idx == 0:
+        events.append(create_stage_event(first_position))
+        if o2o3_mode == "once at start":
+            events.append(autofocus_event)
+        ao_scheduler.append_start(events)
+    if o2o3_mode == "per timepoint":
+        events.append(autofocus_event)
+    ao_scheduler.append_timepoint_event(events, time_idx)
+    if ao_scheduler.ao_mode == "none" and time_interval > 0:
+        events.append(
+            create_ao_mirror_update_event(
+                mirror_coeffs=AOMirror.instance().current_coeffs.copy()
+            )
+        )
+
+
 def stage_position_z_groups(
     stage_positions: list[dict[str, float]],
 ) -> list[list[int]]:
@@ -1373,26 +1428,22 @@ def create_opm_image_event(
     index: dict[str, int],
     config: dict,
     stage_position: dict,
-    daq_mode: str,
-    channel_states: list,
-    channel_exposures_ms: list,
-    laser_powers: list,
-    interleaved: bool,
-    blanking: bool,
-    current_channel: str,
-    exposure_ms: float,
-    camera_center_x: int,
-    camera_center_y: int,
-    camera_crop_x: int,
-    camera_crop_y: int,
-    offset: float,
-    e_to_ADU: float,
+    daq_event: MDAEvent,
+    channel_plan: dict,
+    camera_conversion: tuple[float, float],
     mirror_voltage: float | None = None,
-    image_mirror_range_um: float | None = None,
     mirror_step: float | None = None,
     is_excess_image: bool = False,
 ) -> MDAEvent:
-    """Create an indexed camera event with OPM geometry and acquisition metadata."""
+    """Describe an indexed frame using the DAQ event that configures it."""
+    daq = daq_event.action.data["DAQ"]
+    camera = daq_event.action.data["Camera"]
+    daq_mode = daq["mode"]
+    source_channel = channel_plan["active_indices"][index["c"]]
+    current_channel = channel_plan["active_names"][index["c"]]
+    exposure_ms = float(camera["exposure_channels"][source_channel])
+    offset, e_to_ADU = camera_conversion
+    camera_x, camera_y, camera_crop_x, camera_crop_y = camera["camera_crop"]
     opm = config["OPM"]
     opm_metadata = {
         "angle_deg": float(opm["angle_deg"]),
@@ -1413,10 +1464,11 @@ def create_opm_image_event(
             excess_scan_start_positions=start,
             excess_scan_end_positions=end,
         )
-        # Stage-scan metadata stores the crop origin in these existing fields.
-        camera_center_x -= camera_crop_x // 2
-        camera_center_y -= camera_crop_y // 2
     else:
+        # Stage-scan metadata stores the crop origin; other modes use its center.
+        camera_x += camera_crop_x // 2
+        camera_y += camera_crop_y // 2
+        image_mirror_range_um = daq["image_mirror_range_um"]
         daq_geometry = {
             "image_mirror_position": float(mirror_voltage) if mirror_voltage else None,
             "image_mirror_range_um": float(image_mirror_range_um)
@@ -1446,18 +1498,18 @@ def create_opm_image_event(
         "DAQ": {
             "mode": daq_mode,
             **daq_geometry,
-            "channel_states": channel_states,
-            "exposure_channels_ms": channel_exposures_ms,
-            "laser_powers": laser_powers,
-            "interleaved": interleaved and current_channel not in COMBINED_CHANNELS,
-            "laser_mode": laser_mode_for_channel(current_channel),
-            "blanking": blanking,
+            "channel_states": daq["channel_states"],
+            "exposure_channels_ms": camera["exposure_channels"],
+            "laser_powers": daq["channel_powers"],
+            "interleaved": daq["interleaved"],
+            "laser_mode": daq["laser_mode"],
+            "blanking": daq["blanking"],
             "current_channel": current_channel,
         },
         "Camera": {
-            "exposure_ms": float(exposure_ms),
-            "camera_center_x": int(camera_center_x),
-            "camera_center_y": int(camera_center_y),
+            "exposure_ms": exposure_ms,
+            "camera_center_x": camera_x,
+            "camera_center_y": camera_y,
             "camera_crop_x": int(camera_crop_x),
             "camera_crop_y": int(camera_crop_y),
             "offset": float(offset),
@@ -1470,7 +1522,7 @@ def create_opm_image_event(
         stage["excess_image"] = is_excess_image
     else:
         metadata["AO_mirror"] = {"modal_coeffs": None, "voltages": None}
-    return MDAEvent(index=index, exposure=float(exposure_ms), metadata=metadata)
+    return MDAEvent(index=index, exposure=exposure_ms, metadata=metadata)
 
 
 def _configured_autofocus_event(config: dict) -> MDAEvent:
@@ -1576,25 +1628,17 @@ def setup_timelapse(
 
     camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
-    camera_center_y = int(acq_config["camera_roi"]["center_y"])
-    camera_center_x = int(acq_config["camera_roi"]["center_x"])
 
     # Get channel and camera metadata settings
     channel_plan = get_channel_plan(config, "DAQ")
     channel_states = channel_plan["states"]
-    channel_powers = channel_plan["powers"]
-    channel_exposures_ms = channel_plan["exposures_ms"]
-    channel_names = channel_plan["names"]
-    active_channel_indices = channel_plan["active_indices"]
     n_active_channels = channel_plan["active_count"]
     active_channel_exps = channel_plan["active_exposures_ms"]
-    interleaved_acq = channel_plan["interleaved"]
-    offset, e_to_ADU = get_camera_conversion(mmc, config)
+    camera_conversion = get_camera_conversion(mmc, config)
 
     # get the scan mirror positions
     scan_range_um = daq_config["scan_range_um"]
     scan_step_um = daq_config["scan_axis_step_um"]
-    laser_blanking = daq_config["laser_blanking"]
 
     # get the number of scan steps as expected by the daq
     if scan_range_um == 0.0:
@@ -1635,16 +1679,12 @@ def setup_timelapse(
     # Create custom events
 
     # Create DAQ event
-    daq_event = create_daq_event(
+    daq_event = _imaging_daq_event(
         "2d",
-        channel_states=channel_states,
-        channel_powers=channel_powers,
-        laser_mode=channel_plan["laser_mode"],
-        channel_exposures_ms=channel_exposures_ms,
-        camera_center=[camera_center_x, camera_center_y],
-        camera_crop=[camera_crop_x, camera_crop_y],
-        interleaved=interleaved_acq,
-        laser_blanking=laser_blanking,
+        config,
+        channel_plan,
+        camera_crop_y,
+        interleaved=channel_plan["interleaved"],
     )
 
     # Create the o2o3 AF event data
@@ -1796,32 +1836,21 @@ def setup_timelapse(
                     opm_events.append(ao_mirror_update)
 
                 # Create the timelapse image events
-                for current_chan_idx, chan_idx in enumerate(active_channel_indices):
+                for chan_idx in range(n_active_channels):
                     image_event = create_opm_image_event(
                         index={
                             "t": time_idx,
                             "p": pos_idx,
-                            "c": current_chan_idx,
+                            "c": chan_idx,
                             "z": scan_idx,
                         },
                         config=config,
                         stage_position=stage_positions[pos_idx],
-                        daq_mode="2d",
+                        daq_event=daq_event,
+                        channel_plan=channel_plan,
+                        camera_conversion=camera_conversion,
                         mirror_voltage=mirror_voltages[scan_idx],
                         mirror_step=scan_step_um,
-                        channel_states=channel_states,
-                        channel_exposures_ms=channel_exposures_ms,
-                        laser_powers=channel_powers,
-                        interleaved=interleaved_acq,
-                        blanking=laser_blanking,
-                        current_channel=channel_names[chan_idx],
-                        exposure_ms=channel_exposures_ms[chan_idx],
-                        camera_center_x=camera_center_x,
-                        camera_center_y=camera_center_y,
-                        camera_crop_x=camera_crop_x,
-                        camera_crop_y=camera_crop_y,
-                        offset=offset,
-                        e_to_ADU=e_to_ADU,
                     )
                     opm_events.append(image_event)
                 apply_timepoint_timing(
@@ -1906,20 +1935,11 @@ def setup_projection(
 
     camera_crop_y = int(scan_range_um / pixel_size_um)
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
-    camera_center_y = int(acq_config["camera_roi"]["center_y"])
-    camera_center_x = int(acq_config["camera_roi"]["center_x"])
 
     # Get channel and camera metadata settings
-    laser_blanking = daq_config["laser_blanking"]
     channel_plan = get_channel_plan(config, "DAQ", round_active_exposures=True)
-    channel_states = channel_plan["states"]
-    channel_powers = channel_plan["powers"]
-    channel_exposures_ms = channel_plan["exposures_ms"]
-    channel_names = channel_plan["names"]
-    active_channel_indices = channel_plan["active_indices"]
     n_active_channels = channel_plan["active_count"]
-    interleaved_acq = channel_plan["interleaved"]
-    offset, e_to_ADU = get_camera_conversion(mmc, config)
+    camera_conversion = get_camera_conversion(mmc, config)
 
     sequence_plans = get_sequence_plans(sequence)
     mda_grid_plan = sequence_plans["grid"]
@@ -1958,16 +1978,12 @@ def setup_projection(
     n_time_steps, time_interval = _timepoint_plan(mda_time_plan, fluidics_mode)
 
     # Create DAQ event
-    daq_event = create_daq_event(
-        mode="projection",
-        channel_states=channel_states,
-        channel_powers=channel_powers,
-        laser_mode=channel_plan["laser_mode"],
-        channel_exposures_ms=channel_exposures_ms,
-        camera_center=[camera_center_x, camera_center_y],
-        camera_crop=[camera_crop_x, camera_crop_y],
-        interleaved=interleaved_acq,
-        laser_blanking=laser_blanking,
+    daq_event = _imaging_daq_event(
+        "projection",
+        config,
+        channel_plan,
+        camera_crop_y,
+        interleaved=channel_plan["interleaved"],
         image_mirror_range_um=scan_range_um,
     )
 
@@ -2054,27 +2070,15 @@ def setup_projection(
             # Handle acquiring images
 
             opm_events.append(daq_event.model_copy(deep=True))
-            for current_chan_idx, chan_idx in enumerate(active_channel_indices):
+            for chan_idx in range(n_active_channels):
                 # Create image event for current t / p / c
                 image_event = create_opm_image_event(
-                    index={"t": time_idx, "p": pos_idx, "c": current_chan_idx},
+                    index={"t": time_idx, "p": pos_idx, "c": chan_idx},
                     config=config,
                     stage_position=stage_positions[pos_idx],
-                    daq_mode="projection",
-                    image_mirror_range_um=scan_range_um,
-                    channel_states=channel_states,
-                    channel_exposures_ms=channel_exposures_ms,
-                    laser_powers=channel_powers,
-                    interleaved=interleaved_acq,
-                    blanking=laser_blanking,
-                    current_channel=channel_names[chan_idx],
-                    exposure_ms=channel_exposures_ms[chan_idx],
-                    camera_center_x=camera_center_x,
-                    camera_center_y=camera_center_y,
-                    camera_crop_x=camera_crop_x,
-                    camera_crop_y=camera_crop_y,
-                    offset=offset,
-                    e_to_ADU=e_to_ADU,
+                    daq_event=daq_event,
+                    channel_plan=channel_plan,
+                    camera_conversion=camera_conversion,
                 )
                 opm_events.append(image_event)
 
@@ -2138,7 +2142,6 @@ def setup_mirrorscan(
     ValueError
         If exported Stage Explorer regions conflict with another spatial plan.
     """
-    AOmirror_setup = AOMirror.instance()
     OPMdaq_setup = OPMNIDAQ.instance()
 
     acq_config = config["acq_config"]
@@ -2172,23 +2175,11 @@ def setup_mirrorscan(
 
     camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
-    camera_center_y = int(acq_config["camera_roi"]["center_y"])
-    camera_center_x = int(acq_config["camera_roi"]["center_x"])
 
     # Get channel and camera metadata settings
-    laser_blanking = daq_config["laser_blanking"]
     channel_plan = get_channel_plan(config, "DAQ", round_active_exposures=True)
-    channel_states = channel_plan["states"]
-    channel_powers = channel_plan["powers"]
-    channel_exposures_ms = channel_plan["exposures_ms"]
-    channel_names = channel_plan["names"]
-    active_channel_indices = channel_plan["active_indices"]
     n_active_channels = channel_plan["active_count"]
-    # The mirror waveform holds each plane for all camera channels. Exposure
-    # differences must never change this into one complete sweep per color.
-    # Simultaneous illumination is already represented as one camera channel.
-    interleaved_acq = True
-    offset, e_to_ADU = get_camera_conversion(mmc, config)
+    camera_conversion = get_camera_conversion(mmc, config)
 
     sequence_plans = get_sequence_plans(sequence)
     mda_grid_plan = sequence_plans["grid"]
@@ -2199,25 +2190,21 @@ def setup_mirrorscan(
         raise Exception("Must select MDA grid or positions plan for mirror scanning")
 
     # Create DAQ event
-    daq_event = create_daq_event(
-        mode=scan_mode,
-        channel_states=channel_states,
-        channel_powers=channel_powers,
-        laser_mode=channel_plan["laser_mode"],
-        channel_exposures_ms=channel_exposures_ms,
+    # Keep every scan plane paired with all its camera channels.
+    daq_event = _imaging_daq_event(
+        scan_mode,
+        config,
+        channel_plan,
+        camera_crop_y,
         image_mirror_range_um=scan_range_um,
         image_mirror_step_um=scan_step_um,
-        camera_center=[camera_center_x, camera_center_y],
-        camera_crop=[camera_crop_x, camera_crop_y],
-        interleaved=interleaved_acq,
-        laser_blanking=laser_blanking,
+        interleaved=True,
     )
 
     # Create the AO event data
     ao_scheduler = AOEventScheduler(config, output)
     # Create the o2o3 AF event data
-    if o2o3_mode != "none":
-        o2o3_event = _configured_autofocus_event(config)
+    o2o3_event = _configured_autofocus_event(config) if o2o3_mode != "none" else None
 
     # Define the time indexing
     n_time_steps, time_interval = _timepoint_plan(
@@ -2296,34 +2283,17 @@ def setup_mirrorscan(
 
     for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
         timepoint_start_index = len(opm_events)
-        # Run fluidics starting at the second timepoint if present
-        if fluidics_mode != "none" and time_idx != 0:
-            current_fluidics_event = create_fluidics_event(n_time_steps, time_idx)
-            opm_events.append(current_fluidics_event)
-
-        # Create events to run before acquisition
-        if time_idx == 0:
-            # move stage to starting position
-            initial_stage_event = create_stage_event(stage_positions[0])
-            opm_events.append(initial_stage_event)
-
-            # Create 'start' optimization events
-
-            if o2o3_mode == "once at start":
-                opm_events.append(o2o3_event)
-            ao_scheduler.append_start(opm_events)
-
-        # Create events to run each timepoint
-        if o2o3_mode == "per timepoint":
-            opm_events.append(o2o3_event)
-
-        ao_scheduler.append_timepoint_event(opm_events, time_idx)
-
-        if ao_mode == "none" and time_interval > 0:
-            ao_mirror_update_event = create_ao_mirror_update_event(
-                mirror_coeffs=AOmirror_setup.current_coeffs.copy()
-            )
-            opm_events.append(ao_mirror_update_event)
+        _append_scan_timepoint_events(
+            opm_events,
+            ao_scheduler,
+            stage_positions[0],
+            o2o3_event,
+            time_idx=time_idx,
+            n_time_steps=n_time_steps,
+            time_interval=time_interval,
+            fluidics_mode=fluidics_mode,
+            o2o3_mode=o2o3_mode,
+        )
 
         # iterate over stage positions
         for pos_idx in range(n_stage_positions):
@@ -2355,32 +2325,20 @@ def setup_mirrorscan(
                 opm_events.append(daq_event.model_copy(deep=True))
 
             for scan_idx in range(n_scan_steps):
-                for current_chan_idx, chan_idx in enumerate(active_channel_indices):
+                for chan_idx in range(n_active_channels):
                     image_event = create_opm_image_event(
                         index={
                             "t": time_idx,
                             "p": pos_idx,
-                            "c": current_chan_idx,
+                            "c": chan_idx,
                             "z": scan_idx,
                         },
                         config=config,
                         stage_position=stage_positions[pos_idx],
-                        daq_mode=scan_mode,
-                        image_mirror_range_um=scan_range_um,
+                        daq_event=daq_event,
+                        channel_plan=channel_plan,
+                        camera_conversion=camera_conversion,
                         mirror_step=scan_step_um,
-                        channel_states=channel_states,
-                        channel_exposures_ms=channel_exposures_ms,
-                        laser_powers=channel_powers,
-                        interleaved=interleaved_acq,
-                        blanking=laser_blanking,
-                        current_channel=channel_names[chan_idx],
-                        exposure_ms=channel_exposures_ms[chan_idx],
-                        camera_center_x=camera_center_x,
-                        camera_center_y=camera_center_y,
-                        camera_crop_x=camera_crop_x,
-                        camera_crop_y=camera_crop_y,
-                        offset=offset,
-                        e_to_ADU=e_to_ADU,
                     )
                     opm_events.append(image_event)
 
@@ -2453,8 +2411,6 @@ def setup_stagescan(
         If spatial plans conflict, exported positions cannot define a scan, or the
         transposed grid does not define a nonzero physical X scan span.
     """
-    AOmirror_setup = AOMirror.instance()
-
     acq_config = config["acq_config"]
     daq_config = acq_config["DAQ"]
     positions_config = acq_config["Positions"]
@@ -2465,8 +2421,6 @@ def setup_stagescan(
 
     camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
-    camera_center_y = int(acq_config["camera_roi"]["center_y"])
-    camera_center_x = int(acq_config["camera_roi"]["center_x"])
 
     # Get pixel size and the oblique camera contribution in laboratory axes.
     pixel_size_um = np.round(float(mmc.getPixelSizeUm()), 3)  # unit: um
@@ -2491,21 +2445,15 @@ def setup_stagescan(
     excess_end_images = int(stage_config["excess_end_frames"])
 
     # Get channel and camera metadata settings
-    laser_blanking = daq_config["laser_blanking"]
     channel_plan = get_channel_plan(config, "DAQ", round_active_exposures=True)
-    channel_states = channel_plan["states"]
-    channel_powers = channel_plan["powers"]
-    channel_exposures_ms = channel_plan["exposures_ms"]
-    active_channel_indices = channel_plan["active_indices"]
     n_active_channels = channel_plan["active_count"]
-    active_channel_names = channel_plan["active_names"]
     active_channel_exps = channel_plan["active_exposures_ms"]
 
     # Get the exposure, assumes equal exposures
     exposure_ms = np.round(active_channel_exps[0], 2)
     exposure_s = np.round(exposure_ms / 1000.0, 2)
 
-    offset, e_to_ADU = get_camera_conversion(mmc, config)
+    camera_conversion = get_camera_conversion(mmc, config)
 
     sequence_plans = get_sequence_plans(sequence)
     mda_grid_plan = sequence_plans["grid"]
@@ -2517,24 +2465,19 @@ def setup_stagescan(
         raise Exception("Must select MDA grid or positions plan for stage scanning")
 
     # Create DAQ event
-    daq_event = create_daq_event(
-        mode="stage",
-        channel_states=channel_states,
-        channel_powers=channel_powers,
-        laser_mode=channel_plan["laser_mode"],
-        channel_exposures_ms=channel_exposures_ms,
-        camera_center=[camera_center_x, camera_center_y],
-        camera_crop=[camera_crop_x, camera_crop_y],
+    daq_event = _imaging_daq_event(
+        "stage",
+        config,
+        channel_plan,
+        camera_crop_y,
         interleaved=True,
-        laser_blanking=laser_blanking,
     )
 
     # Create the AO event data
     ao_scheduler = AOEventScheduler(config, output)
 
     # Create the o2o3 AF event data
-    if o2o3_mode != "none":
-        o2o3_event = _configured_autofocus_event(config)
+    o2o3_event = _configured_autofocus_event(config) if o2o3_mode != "none" else None
 
     # Define the time indexing
     n_time_steps, time_interval = _timepoint_plan(mda_time_plan, fluidics_mode)
@@ -2696,8 +2639,8 @@ def setup_stagescan(
     )
     # Check for scan speed actual settings
     xy_stage = mmc.getXYStageDevice()
-    if mmc.hasProperty(xy_stage, "MotorSpeedX-S(mm/s)"):
-        speed_property = "MotorSpeedX-S(mm/s)"
+    speed_property = XY_SPEED_PROPERTIES["x"]
+    if mmc.hasProperty(xy_stage, speed_property):
         original_speed_x = mmc.getProperty(xy_stage, speed_property)
         try:
             mmc.setProperty(xy_stage, speed_property, scan_axis_speed)
@@ -2714,10 +2657,10 @@ def setup_stagescan(
     actual_exposure = np.round(
         scan_axis_step_mm / actual_speed_x / n_active_channels, 5
     )
-    channel_exposures_ms = [actual_exposure * 1000] * len(channel_exposures_ms)
-
     # update acq settings with the actual exposure and stage scan speed
-    daq_event.action.data["Camera"]["exposure_channels"] = channel_exposures_ms
+    daq_event.action.data["Camera"]["exposure_channels"] = [
+        actual_exposure * 1000
+    ] * len(channel_plan["states"])
     exposure_ms = actual_exposure * 1000
     exposure_s = actual_exposure
     scan_axis_speed = actual_speed_x
@@ -2917,33 +2860,17 @@ def setup_stagescan(
 
     for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
         timepoint_start_index = len(opm_events)
-        # Run fluidics starting at the second timepoint if present
-        if fluidics_mode != "none" and time_idx != 0:
-            current_fluidics_event = create_fluidics_event(n_time_steps, time_idx)
-            opm_events.append(current_fluidics_event)
-
-        # Create events to run before acquisition
-        if time_idx == 0:
-            # move stage to starting position
-            initial_stage_event = create_stage_event(stage_positions[0])
-            opm_events.append(initial_stage_event)
-
-            # Create 'start' optimization events
-            if o2o3_mode == "once at start":
-                opm_events.append(o2o3_event)
-            ao_scheduler.append_start(opm_events)
-
-        # Create events to run each timepoint
-        if o2o3_mode == "per timepoint":
-            opm_events.append(o2o3_event)
-
-        ao_scheduler.append_timepoint_event(opm_events, time_idx)
-
-        if ao_mode == "none" and time_interval > 0:
-            ao_mirror_update_event = create_ao_mirror_update_event(
-                mirror_coeffs=AOmirror_setup.current_coeffs.copy()
-            )
-            opm_events.append(ao_mirror_update_event)
+        _append_scan_timepoint_events(
+            opm_events,
+            ao_scheduler,
+            stage_positions[0],
+            o2o3_event,
+            time_idx=time_idx,
+            n_time_steps=n_time_steps,
+            time_interval=time_interval,
+            fluidics_mode=fluidics_mode,
+            o2o3_mode=o2o3_mode,
+        )
 
         # iterate over stage positions
         pos_idx = 0
@@ -3015,7 +2942,6 @@ def setup_stagescan(
                     # c/z ordering must not alter this hardware sequence.
                     for scan_axis_idx in range(n_scan_axis_indices):
                         for chan_idx in range(n_active_channels):
-                            source_chan_idx = active_channel_indices[chan_idx]
                             is_excess_image = not (
                                 excess_start_images
                                 <= scan_axis_idx
@@ -3030,20 +2956,9 @@ def setup_stagescan(
                                 },
                                 config=config,
                                 stage_position=stage_positions[pos_idx],
-                                daq_mode="stage",
-                                interleaved=True,
-                                channel_states=channel_states,
-                                channel_exposures_ms=channel_exposures_ms,
-                                laser_powers=channel_powers,
-                                blanking=laser_blanking,
-                                current_channel=active_channel_names[chan_idx],
-                                exposure_ms=channel_exposures_ms[source_chan_idx],
-                                camera_center_x=camera_center_x,
-                                camera_center_y=camera_center_y,
-                                camera_crop_x=camera_crop_x,
-                                camera_crop_y=camera_crop_y,
-                                offset=offset,
-                                e_to_ADU=e_to_ADU,
+                                daq_event=daq_event,
+                                channel_plan=channel_plan,
+                                camera_conversion=camera_conversion,
                                 is_excess_image=is_excess_image,
                             )
                             opm_events.append(image_event)

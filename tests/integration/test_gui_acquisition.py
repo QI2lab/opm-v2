@@ -85,7 +85,14 @@ def assert_physical_frames(devices, recorder, scenario, powers):
         np.testing.assert_allclose(state.powers, powers)
         assert state.exposure_ms == pytest.approx(event.exposure)
         camera = event.metadata["Camera"]
-        assert state.roi[2:] == (camera["camera_crop_x"], camera["camera_crop_y"])
+        width, height = camera["camera_crop_x"], camera["camera_crop_y"]
+        x, y = camera["camera_center_x"], camera["camera_center_y"]
+        if mode != "stage":
+            x -= width // 2
+            y -= height // 2
+        assert state.roi == (x, y, width, height)
+        assert camera["offset"] == devices.optics.offset_adu
+        assert camera["e_to_ADU"] == 1.0
         stage = event.metadata["Stage"]["physical_stage_command_um"]
         expected_x = stage["x"]
         if mode == "stage":
@@ -402,11 +409,17 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
         if mode == "stage":
             stage_speed_mm_s = devices.scan_starts[0]["speed_mm_s"]
             actual_exposure_ms = (
-                scenario["scan_axis_step_um"]
-                / 1000
-                / stage_speed_mm_s
-                / (1 if simultaneous else sum(expected_states))
+                round(
+                    scenario["scan_axis_step_um"]
+                    / 1000
+                    / stage_speed_mm_s
+                    / (1 if simultaneous else sum(expected_states)),
+                    5,
+                )
                 * 1000
+            )
+            assert actual_exposure_ms == pytest.approx(
+                scenario["expected_stage_exposure_ms"]
             )
             stored_exposures = [actual_exposure_ms] * len(expected_states)
         else:

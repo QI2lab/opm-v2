@@ -32,20 +32,6 @@ def is_simultaneous(mode: str | None) -> bool:
     return mode in SIMULTANEOUS_PRESETS
 
 
-def laser_mode_for_channel(channel: str) -> str:
-    """Resolve a stored channel name.
-
-    Returns
-    -------
-    str
-        Corresponding illumination mode.
-    """
-    return next(
-        (mode for mode, name in SIMULTANEOUS_PRESETS.items() if name == channel),
-        INTERLEAVED,
-    )
-
-
 def validate_interleaved_exposures(
     exposures: Sequence[float],
     names: Sequence[str] | None = None,
