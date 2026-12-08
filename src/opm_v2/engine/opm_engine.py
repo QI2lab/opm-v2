@@ -50,7 +50,11 @@ from opm_v2.utils.laser_modes import (
     validate_interleaved_exposures,
     validate_simultaneous_exposures,
 )
-from opm_v2.utils.sensorless_ao import run_ao_grid_mapping, run_ao_optimization
+from opm_v2.utils.sensorless_ao import (
+    ao_optimization_kwargs,
+    run_ao_grid_mapping,
+    run_ao_optimization,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1290,10 +1294,11 @@ class OPMEngineV2(MDAEngine):
                     mmc=self.mmcore,
                 )
 
-            elif action_name == ACTION_AO_OPTIMIZE:
+            elif action_name in (ACTION_AO_OPTIMIZE, ACTION_AO_GRID):
                 ao = data_dict["AO"]
                 pos_idx = ao["pos_idx"]
-                if ao["apply_existing"]:
+                is_grid = action_name == ACTION_AO_GRID
+                if ao["apply_ao_map" if is_grid else "apply_existing"]:
                     if not self.AOMirror.apply_positions_array(int(pos_idx)):
                         raise RuntimeError(
                             f"Could not apply saved AO correction for acquisition position {pos_idx}"
@@ -1303,7 +1308,7 @@ class OPMEngineV2(MDAEngine):
                         f"pos: {int(pos_idx)}",
                         f"modal coefficients: {self.AOMirror.current_coeffs.copy()}",
                     )
-                else:
+                elif not is_grid:
                     history = self._ao_history(ao)
                     context = {
                         "time_idx": int(ao.get("time_idx", 0)),
@@ -1321,19 +1326,7 @@ class OPMEngineV2(MDAEngine):
                         stop_requested=self._ao_stop_requested,
                         **history.initializer(**context),
                         exposure_ms=float(data_dict["Camera"]["exposure_ms"]),
-                        channel_states=ao["channel_states"],
-                        metric_to_use=ao["metric"],
-                        daq_mode=ao["daq_mode"],
-                        image_mirror_range_um=float(ao["image_mirror_range_um"]),
-                        num_iterations=int(ao["iterations"]),
-                        num_mode_samples=int(ao["num_mode_samples"]),
-                        starting_coef_delta=float(ao["modal_delta"]),
-                        coef_delta_scale=float(ao["modal_alpha"]),
-                        metric_precision=int(ao["metric_precision"]),
-                        modes_to_optimize=ao["modes_to_optimize"],
-                        starting_mirror_state=ao["starting_correction"],
-                        mode_acceptance=ao["metric_acceptance"],
-                        num_averaged_frames=int(ao["num_averaged_frames"]),
+                        **ao_optimization_kwargs(ao),
                         alignment_stage_name=ao["alignment_stage_name"],
                         alignment_refocus_every_n_modes=ao[
                             "alignment_refocus_every_n_modes"
@@ -1349,21 +1342,6 @@ class OPMEngineV2(MDAEngine):
                         raise RuntimeError("AO optimization did not complete")
                     history.complete(self.AOMirror.current_coeffs, **context)
 
-            elif action_name == ACTION_AO_GRID:
-                ao = data_dict["AO"]
-                pos_idx = ao["pos_idx"]
-                if ao["apply_ao_map"]:
-                    applied = self.AOMirror.apply_positions_array(int(pos_idx))
-                    if not applied:
-                        raise RuntimeError(
-                            "Failed to apply AO grid correction for acquisition "
-                            f"position {int(pos_idx)}"
-                        )
-                    debug(
-                        "AO GRID EXISTING POSITIONS",
-                        f"pos: {int(pos_idx)}",
-                        f"positions: {self.AOMirror.current_coeffs.copy()}",
-                    )
                 else:
                     time_idx = int(ao.get("time_idx", 0))
                     z_idx = int(ao.get("z_idx", 0))

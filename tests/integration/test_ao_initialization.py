@@ -15,6 +15,7 @@ from opm_v2.engine.opm_custom_events import (
 )
 from opm_v2.engine.setup_events import annotate_ao_positions
 from opm_v2.utils.ao_policy import PREVIOUS_AO
+from opm_v2.utils.sensorless_ao import ao_optimization_kwargs
 
 
 def _mirror():
@@ -65,6 +66,25 @@ def test_ao_events_share_camera_and_illumination_settings(opm_config_factory, da
     assert optimization["AO"] == grid["AO"]["ao_dict"]
     assert optimization["AO"]["channel_states"] == [False, False, False, True, False]
     assert optimization["AO"]["channel_powers"] == [0, 0, 0, 37, 0]
+    assert (
+        ao_optimization_kwargs(optimization["AO"])
+        == ao_optimization_kwargs(grid["AO"]["ao_dict"])
+        == {
+            "channel_states": [False, False, False, True, False],
+            "metric_to_use": "DCT",
+            "daq_mode": daq_mode,
+            "image_mirror_range_um": 10.0,
+            "num_iterations": 2,
+            "num_mode_samples": 3,
+            "starting_coef_delta": 0.15,
+            "coef_delta_scale": 0.5,
+            "metric_precision": 6,
+            "modes_to_optimize": config["acq_config"]["AO"]["modes_to_optimize"],
+            "starting_mirror_state": "system flat",
+            "mode_acceptance": "zero",
+            "num_averaged_frames": 1,
+        }
+    )
 
 
 def test_alignment_refocus_event_reaches_engine(opm_config_factory):

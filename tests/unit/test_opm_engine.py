@@ -15,6 +15,7 @@ from useq import CustomAction, MDAEvent, MDASequence
 
 from opm_v2.engine.opm_custom_events import (
     ACTION_AO_GRID,
+    ACTION_AO_OPTIMIZE,
     ACTION_ASI_SETUP_SCAN,
     ACTION_DAQ,
     ACTION_O2O3_AUTOFOCUS,
@@ -685,17 +686,19 @@ def test_ao_grid_engine_rejects_missing_previous_z_result(tmp_path, partial) -> 
     assert not (tmp_path / "ao_grid_geometry.json").exists()
 
 
-def test_ao_grid_engine_applies_global_position_correction() -> None:
+@pytest.mark.parametrize(
+    "action,apply_key",
+    [(ACTION_AO_GRID, "apply_ao_map"), (ACTION_AO_OPTIMIZE, "apply_existing")],
+)
+def test_engine_applies_global_position_correction(action, apply_key) -> None:
     """Apply the mapped mirror state for the exact acquisition position index."""
-    engine = make_mock_engine()
-    engine.simulate_hardware = False
-    engine.AOMirror = MagicMock()
+    engine = make_mock_engine(simulate_hardware=False)
     engine.AOMirror.apply_positions_array.return_value = True
     engine.AOMirror.current_coeffs = np.asarray([1.0, 2.0])
     event = MDAEvent(
         action=CustomAction(
-            name=ACTION_AO_GRID,
-            data={"AO": {"apply_ao_map": True, "pos_idx": 7}},
+            name=action,
+            data={"AO": {apply_key: True, "pos_idx": 7}},
         )
     )
 
@@ -704,16 +707,18 @@ def test_ao_grid_engine_applies_global_position_correction() -> None:
     engine.AOMirror.apply_positions_array.assert_called_once_with(7)
 
 
-def test_ao_grid_engine_stops_when_position_correction_fails() -> None:
+@pytest.mark.parametrize(
+    "action,apply_key",
+    [(ACTION_AO_GRID, "apply_ao_map"), (ACTION_AO_OPTIMIZE, "apply_existing")],
+)
+def test_engine_stops_when_position_correction_fails(action, apply_key) -> None:
     """Do not proceed to imaging after a requested mirror state is rejected."""
-    engine = make_mock_engine()
-    engine.simulate_hardware = False
-    engine.AOMirror = MagicMock()
+    engine = make_mock_engine(simulate_hardware=False)
     engine.AOMirror.apply_positions_array.return_value = False
     event = MDAEvent(
         action=CustomAction(
-            name=ACTION_AO_GRID,
-            data={"AO": {"apply_ao_map": True, "pos_idx": 3}},
+            name=action,
+            data={"AO": {apply_key: True, "pos_idx": 3}},
         )
     )
 

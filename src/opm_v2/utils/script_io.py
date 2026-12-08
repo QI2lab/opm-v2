@@ -1,4 +1,4 @@
-"""Shared file readers and writers for OPM command-line scripts."""
+"""Shared JSON and TensorStore file I/O."""
 
 from __future__ import annotations
 

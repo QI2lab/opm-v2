@@ -195,6 +195,11 @@ def test_ao_grid_passes_gui_integer_counts(
     ),
     ids=("flat", "positive-xy-tilt", "mixed-xy-tilt"),
 )
+@pytest.mark.parametrize(
+    "position_indices",
+    [list(range(9)), [12, 2, 8, 4, 10, 6, 0, 14, 16]],
+    ids=["contiguous", "noncontiguous"],
+)
 def test_ao_grid_mapping_distributes_results_by_xy_region(
     monkeypatch: pytest.MonkeyPatch,
     workspace_tmp_path,
@@ -202,6 +207,7 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
     demo_core: CMMCorePlus,
     z_slope_x: float,
     z_slope_y: float,
+    position_indices,
 ) -> None:
     """Execute AO optimization and distribute its results by lateral region."""
     config = opm_config_factory(
@@ -225,9 +231,10 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
         for x in (0.0, 1.0, 2.0)
         for y in (0.0, 1.0, 2.0)
     ]
+    n_positions = max(position_indices) + 2
     mirror = SimpleNamespace(
-        positions_modal_array=np.full((len(stage_positions), 2), -1.0),
-        positions_voltage_array=np.full((len(stage_positions), 3), -1.0),
+        positions_modal_array=np.full((n_positions, 2), -1.0),
+        positions_voltage_array=np.full((n_positions, 3), -1.0),
         current_coeffs=np.zeros(2),
         current_voltage=np.zeros(3),
     )
@@ -270,7 +277,7 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
         daq=MagicMock(),
         ao_dict=ao_dict,
         stage_positions=stage_positions,
-        position_indices=list(range(len(stage_positions))),
+        position_indices=position_indices,
         num_tile_positions=3,
         num_scan_positions=3,
         save_dir_path=output,
@@ -307,26 +314,30 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
         np.zeros((len(ao_positions), 2)),
     )
     np.testing.assert_allclose(
-        mirror.positions_modal_array[:, 0],
+        mirror.positions_modal_array[position_indices, 0],
         expected_first_coefficients,
     )
     np.testing.assert_allclose(
-        mirror.positions_modal_array[:, 1],
+        mirror.positions_modal_array[position_indices, 1],
         -expected_first_coefficients,
     )
     np.testing.assert_allclose(
-        mirror.positions_voltage_array[:, 0],
+        mirror.positions_voltage_array[position_indices, 0],
         expected_first_coefficients,
     )
     np.testing.assert_allclose(
-        mirror.positions_voltage_array[:, 1],
+        mirror.positions_voltage_array[position_indices, 1],
         expected_first_coefficients + 0.1,
     )
     np.testing.assert_allclose(
-        mirror.positions_voltage_array[:, 2],
+        mirror.positions_voltage_array[position_indices, 2],
         expected_first_coefficients + 0.2,
     )
+    untouched = sorted(set(range(n_positions)) - set(position_indices))
+    np.testing.assert_array_equal(mirror.positions_modal_array[untouched], -1.0)
+    np.testing.assert_array_equal(mirror.positions_voltage_array[untouched], -1.0)
     geometry = json.loads((output / "ao_grid_geometry.json").read_text())
+    assert geometry["position_indices"] == position_indices
     assert geometry["tile_ao_indices"] == expected_grid_indices.tolist()
     assert geometry["correction_scope"] == "entire_tile"
     assert geometry["ao_positions"][0]["physical_stage_command_um"] == {

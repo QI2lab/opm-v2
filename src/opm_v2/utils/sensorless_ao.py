@@ -35,6 +35,7 @@ from opm_v2.utils.position_tools import (
     rounded_geometry_metadata,
     stage_coordinate_metadata,
 )
+from opm_v2.utils.script_io import save_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -48,8 +49,6 @@ if TYPE_CHECKING:
     from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
     from opm_v2.utils.ao_policy import AOCorrectionHistory
 
-
-DEBUGGING = True
 
 # Metric global parameters
 MAXIMUM_MODE_DELTA = 0.5
@@ -736,6 +735,37 @@ def _save_and_plot_ao_run(
     except Exception as exc:
         print(f"{step} failed: {exc}")
         traceback.print_exc()
+
+
+def ao_optimization_kwargs(ao: dict) -> dict:
+    """Translate the shared AO event settings into optimizer arguments.
+
+    Parameters
+    ----------
+    ao : dict
+        AO settings from either a single optimization or a coarse grid event.
+
+    Returns
+    -------
+    dict
+        Shared measurement and correction settings. The caller supplies the
+        exposure, hardware, initialization history, and output destination.
+    """
+    return {
+        "channel_states": ao["channel_states"],
+        "metric_to_use": ao["metric"],
+        "daq_mode": ao["daq_mode"],
+        "image_mirror_range_um": float(ao["image_mirror_range_um"]),
+        "num_iterations": int(ao["iterations"]),
+        "num_mode_samples": int(ao["num_mode_samples"]),
+        "starting_coef_delta": float(ao["modal_delta"]),
+        "coef_delta_scale": float(ao["modal_alpha"]),
+        "metric_precision": int(ao["metric_precision"]),
+        "modes_to_optimize": ao["modes_to_optimize"],
+        "starting_mirror_state": ao["starting_correction"],
+        "mode_acceptance": ao["metric_acceptance"],
+        "num_averaged_frames": int(ao["num_averaged_frames"]),
+    }
 
 
 def run_ao_optimization(
@@ -2248,6 +2278,8 @@ def run_ao_grid_mapping(
                 correction_history.initializer(**context) for context in contexts
             ]
 
+    optimization_kwargs = ao_optimization_kwargs(ao_dict)
+
     # Run AO optimization for each stage position
     if verbose:
         print(
@@ -2263,38 +2295,30 @@ def run_ao_grid_mapping(
         "---------------- AO Save path ---------------"
         f"\nSaving AO grid mapping data to: {save_dir_path} \n"
     )
-    # save stage positions
-    import json
-
-    ao_positions_path = save_dir_path / Path("ao_stage_positions.json")
-    exp_positions_path = save_dir_path / Path("exp_stage_positions.json")
-    with open(ao_positions_path, "w") as file:
-        json.dump(ao_stage_positions, file, indent=4)
-    with open(exp_positions_path, "w") as file:
-        json.dump(
-            [
-                {
-                    key: (
-                        float(np.round(value, 3))
-                        if key
-                        in {
-                            "x",
-                            "y",
-                            "z",
-                            "lab_scan_um",
-                            "scan_reference_z_um",
-                            "sample_depth_um",
-                            "stage_depth_offset_um",
-                        }
-                        else value
-                    )
-                    for key, value in position.items()
-                }
-                for position in stage_positions
-            ],
-            file,
-            indent=4,
-        )
+    save_json(ao_stage_positions, save_dir_path / "ao_stage_positions.json")
+    save_json(
+        [
+            {
+                key: (
+                    float(np.round(value, 3))
+                    if key
+                    in {
+                        "x",
+                        "y",
+                        "z",
+                        "lab_scan_um",
+                        "scan_reference_z_um",
+                        "sample_depth_um",
+                        "stage_depth_offset_um",
+                    }
+                    else value
+                )
+                for key, value in position.items()
+            }
+            for position in stage_positions
+        ],
+        save_dir_path / "exp_stage_positions.json",
+    )
 
     geometry_path = save_dir_path / "ao_grid_geometry.json"
     geometry_metadata = {
@@ -2322,8 +2346,7 @@ def run_ao_grid_mapping(
             for position in ao_stage_positions
         ],
     }
-    with open(geometry_path, "w") as file:
-        json.dump(geometry_metadata, file, indent=4)
+    save_json(geometry_metadata, geometry_path)
 
     # Visit AO stage positions and measure best WFC positions
     if verbose:
@@ -2356,8 +2379,7 @@ def run_ao_grid_mapping(
             "y": float(np.round(current_y, 3)),
             "z": float(np.round(mmc.getZPosition(), 3)),
         }
-        with open(geometry_path, "w") as file:
-            json.dump(geometry_metadata, file, indent=4)
+        save_json(geometry_metadata, geometry_path)
 
         current_save_dir = save_dir_path / Path(f"grid_pos_{int(ao_pos_idx)}")
         current_save_dir.mkdir(exist_ok=True)
@@ -2384,20 +2406,8 @@ def run_ao_grid_mapping(
             daq=daq,
             stop_requested=stop_requested,
             exposure_ms=ao_dict["exposure_ms"],
-            channel_states=ao_dict["channel_states"],
-            metric_to_use=ao_dict["metric"],
-            daq_mode=ao_dict["daq_mode"],
-            image_mirror_range_um=ao_dict["image_mirror_range_um"],
-            num_iterations=ao_dict["iterations"],
-            num_mode_samples=ao_dict["num_mode_samples"],
-            starting_coef_delta=ao_dict["modal_delta"],
-            coef_delta_scale=ao_dict["modal_alpha"],
-            metric_precision=ao_dict["metric_precision"],
-            modes_to_optimize=ao_dict["modes_to_optimize"],
-            starting_mirror_state=mirror_state,
+            **optimization_kwargs,
             **initializer,
-            mode_acceptance=ao_dict["metric_acceptance"],
-            num_averaged_frames=ao_dict["num_averaged_frames"],
             pos_idx=None,
             save_dir_path=current_save_dir,
             verbose=verbose,
@@ -2417,17 +2427,9 @@ def run_ao_grid_mapping(
     # Map ao_grid_wfc_coeffs to experiment stage positions.
     position_wfc_coeffs = mirror.positions_modal_array.copy()
     position_wfc_positions = mirror.positions_voltage_array.copy()
-    for local_pos_idx, ao_grid_idx in enumerate(ao_grid_indices):
-        # Assign AO data
-        pos_idx = int(position_indices[local_pos_idx])
-        position_wfc_positions[pos_idx] = ao_grid_wfc_positions[ao_grid_idx]
-        position_wfc_coeffs[pos_idx] = ao_grid_wfc_coeffs[ao_grid_idx]
-
-        if DEBUGGING:
-            print(
-                f"\n\n ++++ AO grid position: {ao_stage_positions[ao_grid_idx]} ++++",
-                f"\n ++++ Exp. stage position: {stage_positions[local_pos_idx]} ++++",
-            )
+    indices = np.asarray(position_indices, dtype=int)
+    position_wfc_positions[indices] = ao_grid_wfc_positions[ao_grid_indices]
+    position_wfc_coeffs[indices] = ao_grid_wfc_coeffs[ao_grid_indices]
     mirror.positions_modal_array = position_wfc_coeffs
     mirror.positions_voltage_array = position_wfc_positions
 
