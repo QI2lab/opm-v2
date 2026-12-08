@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import numpy as np
 from pymmcore_widgets.control._stage_explorer._stage_viewer import (
     StageViewer as BaseStageViewer,
 )
@@ -24,6 +23,7 @@ from opm_v2.widgets._mosaic_compositor import (
 if TYPE_CHECKING:
     from collections.abc import Hashable
 
+    import numpy as np
     from pymmcore_gui._qt.QtWidgets import QWidget
 
 
@@ -111,19 +111,17 @@ class StageViewer(BaseStageViewer):
             4-by-4 affine, typically composed from stage position and camera
             calibration. None uses the identity transform.
         """
-        row_transform = _normalize_transform(transform)
-
         if self._blending_enabled:
             try:
-                updates = self._mosaic.add_image(img, row_transform)
+                updates = self._mosaic.add_image(img, transform)
             except IncompatibleMosaicError:
                 self._clear_image_visuals()
                 self._mosaic.clear()
-                updates = self._mosaic.add_image(img, row_transform)
+                updates = self._mosaic.add_image(img, transform)
             self._apply_mosaic_updates(updates)
             return
 
-        super().add_image(img, row_transform)
+        super().add_image(img, transform)
 
     def clear(self) -> None:
         """Clear the scene."""
@@ -154,38 +152,3 @@ class StageViewer(BaseStageViewer):
             else:
                 visual.set_data(chunk.data)
             visual.transform = scene.MatrixTransform(matrix=matrix)
-
-
-def _normalize_transform(
-    transform: np.ndarray | None,
-) -> np.ndarray:
-    """Return the conventional row-major affine.
-
-    Parameters
-    ----------
-    transform : numpy.ndarray or None
-        Row-major or transposed 4-by-4 affine, or None for identity.
-
-    Returns
-    -------
-    numpy.ndarray
-        Conventional row-major affine matrix.
-
-    Raises
-    ------
-    ValueError
-        If the transform is not a 4-by-4 affine matrix.
-    """
-    if transform is None:
-        row_major = np.eye(4)
-    else:
-        matrix = np.asarray(transform, dtype=float)
-        if matrix.shape != (4, 4):
-            raise ValueError("Transform must be a 4x4 matrix.")
-        if np.allclose(matrix[-1], (0, 0, 0, 1)):
-            row_major = matrix
-        elif np.allclose(matrix[:, -1], (0, 0, 0, 1)):
-            row_major = matrix.T
-        else:
-            raise ValueError("Transform must be an affine 4x4 matrix.")
-    return row_major

@@ -246,3 +246,28 @@ def test_clear_resets_tiles_chunks_and_session_geometry() -> None:
     assert compositor.chunk_count == 0
     compositor.add_image(np.ones((3, 3), dtype=np.uint8), _transform(x=20))
     assert compositor.tile_count == 1
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_mosaic_uses_the_viewers_affine_convention(transpose):
+    matrix = _transform(100, -20)
+    matrix[:2, :2] = ((0, -2), (3, 0))
+    compositor = MosaicCompositor()
+    compositor.add_image(np.ones((2, 4)), matrix.T if transpose else matrix)
+    np.testing.assert_array_equal(compositor.chunk_transform((0, 0)), matrix)
+
+
+@pytest.mark.parametrize(
+    "matrix, message",
+    [
+        (np.eye(3), "4x4"),
+        (np.full((4, 4), np.nan), "finite"),
+        (np.ones((4, 4)), "affine"),
+        (np.diag([0, 1, 1, 1]), "invertible"),
+    ],
+)
+def test_mosaic_rejects_invalid_spatial_transforms(matrix, message):
+    compositor = MosaicCompositor()
+    with pytest.raises(ValueError, match=message):
+        compositor.add_image(np.ones((2, 4)), matrix)
+    assert compositor.tile_count == compositor.chunk_count == 0

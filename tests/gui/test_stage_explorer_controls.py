@@ -10,6 +10,30 @@ from tests._fixtures import load_demo_live_controls
 from tests._specimen import FluorescentBeads, assert_landmarks
 
 from opm_v2.widgets._stage_explorer import StageExplorer
+from opm_v2.widgets._stage_viewer import StageViewer
+
+
+@pytest.mark.parametrize("blend", [False, True])
+@pytest.mark.parametrize("convention", ["identity", "row", "column"])
+def test_stage_viewer_preserves_affine_with_either_renderer(qtbot, blend, convention):
+    viewer = StageViewer()
+    qtbot.addWidget(viewer)
+    try:
+        viewer.set_blending_enabled(blend)
+        image = np.arange(8, dtype=np.uint16).reshape(2, 4)
+        matrix = np.eye(4)
+        transform = None
+        if convention != "identity":
+            matrix[:2, :2] = ((0, -2), (3, 0))
+            matrix[:2, 3] = (23, -35)
+            transform = matrix.T if convention == "column" else matrix
+        viewer.add_image(image, transform)
+        (visual,) = viewer._get_images()
+        np.testing.assert_allclose(visual.transform.matrix, matrix.T)
+        np.testing.assert_array_equal(visual._data, image)
+    finally:
+        viewer.clear()
+        viewer.canvas.close()
 
 
 def test_toolbar_scanning_blending_and_close_use_real_qt_signals(

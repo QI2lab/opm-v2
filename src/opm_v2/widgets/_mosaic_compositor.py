@@ -138,7 +138,7 @@ class MosaicCompositor:
         return self._chunk_updates(affected)
 
     def add_image(
-        self, image: np.ndarray, transform: np.ndarray
+        self, image: np.ndarray, transform: np.ndarray | None
     ) -> dict[ChunkKey, MosaicChunk]:
         """Add or replace an image and return changed rendered chunks.
 
@@ -146,8 +146,9 @@ class MosaicCompositor:
         ----------
         image : np.ndarray
             A two-dimensional grayscale or three-dimensional multichannel image.
-        transform : np.ndarray
-            A conventional row-major 4x4 transform from image pixels to stage world.
+        transform : np.ndarray or None
+            Row-major or transposed 4x4 transform from pixels to stage world.
+            None uses the identity transform.
 
         Returns
         -------
@@ -162,9 +163,8 @@ class MosaicCompositor:
             If image shape or the affine linear component changed in the session.
         """
         array = np.asarray(image)
-        matrix = np.asarray(transform, dtype=float)
         self._validate_image(array)
-        self._validate_transform(matrix)
+        matrix = self._normalized_transform(transform)
 
         if self._base_transform is None:
             self._base_transform = matrix.copy()
@@ -211,16 +211,31 @@ class MosaicCompositor:
         if image.shape[0] == 0 or image.shape[1] == 0:
             raise ValueError("Mosaic images must not be empty")
 
-    def _validate_transform(self, transform: np.ndarray) -> None:
-        """Require a finite, invertible XY transform in row-major affine form."""
-        if transform.shape != (4, 4):
+    def _normalized_transform(self, transform: np.ndarray | None) -> np.ndarray:
+        """Normalize the viewer affine for the mosaic's invertible XY lattice.
+
+        Parameters
+        ----------
+        transform : np.ndarray or None
+            Row-major or transposed affine, or None for identity.
+
+        Returns
+        -------
+        numpy.ndarray
+            Finite, row-major affine with an invertible XY linear component.
+        """
+        matrix = np.eye(4) if transform is None else np.asarray(transform, dtype=float)
+        if matrix.shape != (4, 4):
             raise ValueError("Transform must be a 4x4 matrix")
-        if not np.all(np.isfinite(transform)):
+        if not np.all(np.isfinite(matrix)):
             raise ValueError("Transform must contain only finite values")
-        if not np.allclose(transform[-1], (0, 0, 0, 1)):
-            raise ValueError("Transform must be a conventional row-major affine")
-        if abs(np.linalg.det(transform[:2, :2])) < np.finfo(float).eps:
+        if not np.allclose(matrix[-1], (0, 0, 0, 1)):
+            if not np.allclose(matrix[:, -1], (0, 0, 0, 1)):
+                raise ValueError("Transform must be an affine 4x4 matrix")
+            matrix = matrix.T
+        if abs(np.linalg.det(matrix[:2, :2])) < np.finfo(float).eps:
             raise ValueError("Transform linear component must be invertible")
+        return matrix
 
     def _validate_session(self, image: np.ndarray, transform: np.ndarray) -> None:
         """Require the established image shape and XY linear transform."""
