@@ -88,6 +88,8 @@ mirror, or stage mode.
 
 Invalid fits, metrics, or mirror commands reject the update. A zero-delta probe
 can refresh the retained correction's score and matching image.
+DCT entropy uses equal spatial-frequency support on both axes of rectangular
+ROIs, and uniform images are invalid focus measurements.
 
 At each later iteration, AO remeasures the retained correction and resets its
 best metric and image to account for photobleaching. Accepted coefficients carry

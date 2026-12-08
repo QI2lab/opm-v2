@@ -2,6 +2,8 @@
 
 import numpy as np
 import pytest
+from scipy.fft import idctn
+from scipy.ndimage import gaussian_filter
 
 from opm_v2.utils import sensorless_ao as ao
 
@@ -51,3 +53,47 @@ def test_quadratic_fit_recovers_known_coefficients():
     x = np.linspace(-2, 2, 9)
     expected = -2 * x**2 + 3 * x + 7
     np.testing.assert_allclose(ao.quadratic_fit(x, expected), [-2, 3, 7])
+
+
+@pytest.mark.parametrize("shape", [(48, 192), (192, 48), (64, 64)])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_dct_entropy_uses_physical_frequency_not_coefficient_index(shape, axis):
+    """Equal spatial frequencies have equal support independent of ROI aspect ratio."""
+    spectrum = np.zeros(shape)
+    spectrum[0, 0] = 4000
+    # A sinusoid at 1/16 cycles per pixel is inside the estimated OTF support;
+    # one at 1/6 cycles per pixel is outside, on either camera axis.
+    inside = [0, 0]
+    outside = [0, 0]
+    inside[axis] = shape[axis] // 8
+    outside[axis] = shape[axis] // 3
+    spectrum[tuple(inside)] = 1000
+    spectrum[tuple(outside)] = 2000
+    image = idctn(spectrum, norm="ortho")
+    probabilities = np.array([0.8, 0.2])
+    expected = np.log10(-np.sum(probabilities * np.log2(probabilities)))
+    assert ao.metric_shannon_dct(image) == pytest.approx(expected, abs=5e-5)
+
+
+@pytest.mark.parametrize("offset", [0, 100, 32768])
+def test_uniform_dct_image_is_not_a_valid_focus_measurement(offset):
+    """A dark or uniform image must not beat a valid low-entropy image."""
+    image = np.full((48, 192), offset, dtype=np.uint16)
+    assert np.isnan(ao.get_metric(image, "DCT"))
+    assert np.isnan(ao.shannon(np.zeros((48, 192))))
+    spectrum = np.zeros((48, 192))
+    spectrum[0, 0] = 1000
+    assert np.isnan(ao.shannon(spectrum))
+    spectrum[0, 1] = 1
+    assert ao.shannon(spectrum) < 0
+
+
+def test_dct_focus_metric_increases_as_fixed_photon_spots_sharpen():
+    specimen = np.zeros((48, 192))
+    specimen[10, 12] = 15000
+    specimen[26, 90] = 10000
+    specimen[35, 150] = 12000
+    images = [100 + gaussian_filter(specimen, sigma) for sigma in (4, 2, 1)]
+    np.testing.assert_allclose([image.sum() for image in images], images[0].sum())
+    metrics = [ao.metric_shannon_dct(image) for image in images]
+    assert np.all(np.diff(metrics) > 0)

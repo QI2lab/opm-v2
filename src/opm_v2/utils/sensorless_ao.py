@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import zarr
 from localize_psf.fit import gauss2d as Gaussian2D
-from scipy.fft import dct
+from scipy.fft import dctn
 from scipy.ndimage import center_of_mass, laplace
 from scipy.optimize import curve_fit
 
@@ -1604,8 +1604,7 @@ def gauss2d(
 
 
 def compute_otf_support_px(img: NDArray, psf_radius_px: float) -> int:
-    """
-    Compute the optical transfer function (OTF) cutoff frequency.
+    """Compute the DCT cutoff in bins of the shorter image dimension.
 
     Parameters
     ----------
@@ -1617,7 +1616,7 @@ def compute_otf_support_px(img: NDArray, psf_radius_px: float) -> int:
     Returns
     -------
     cutoff : int
-        OTF cutoff frequency in pixels.
+        OTF support radius in shorter-axis DCT frequency bins.
     """
     w = min(img.shape)
     psf_radius_px = max(1, np.ceil(psf_radius_px))  # clip all PSF radii below 1 px to 1
@@ -1627,34 +1626,36 @@ def compute_otf_support_px(img: NDArray, psf_radius_px: float) -> int:
 
 
 def shannon(spectrum_2d: NDArray, otf_support_px: int = 100) -> float:
-    """
-    Compute Shannon entropy within an image spectrum's OTF radius.
+    """Score logarithmic Shannon entropy within the DCT's OTF support.
 
     Parameters
     ----------
     spectrum_2d : NDArray
-        2D spectrum of an image (e.g., from DCT or FFT).
-    otf_support_px : int, optional
-        OTF support radius in pixels (default is 100).
+        Two-dimensional DCT spectrum in unshifted frequency order.
+    otf_support_px : int
+        OTF support radius in bins of the shorter image dimension.
 
     Returns
     -------
-    entropy : float
-        Shannon entropy of the spectrum.
+    float
+        Base-10 logarithm of spectral entropy, or NaN with no measurable entropy.
     """
     h, w = spectrum_2d.shape
     y, x = np.ogrid[:h, :w]
 
-    # Circular mask centered at (0,0) for DCT
-    support = (x**2 + y**2) < otf_support_px**2
-    # Exclude DC component at (0,0)
-    # support[0, 0] = False
+    # DCT bin spacing is inversely proportional to the corresponding image
+    # dimension. A circular cutoff in spatial frequency is an ellipse in
+    # coefficient indices for a rectangular sensor ROI.
+    short_axis = min(h, w)
+    support = ((x * short_axis / w) ** 2 + (y * short_axis / h) ** 2) < (
+        otf_support_px**2
+    )
     spectrum_values = np.abs(spectrum_2d[support])
 
     # Calculate total energy
     total_energy = np.sum(spectrum_values)
     if total_energy <= 0:
-        return 0.0
+        return np.nan
 
     # Define probabilities
     p = spectrum_values / total_energy
@@ -1662,8 +1663,7 @@ def shannon(spectrum_2d: NDArray, otf_support_px: int = 100) -> float:
 
     # Calculate entropy and metric
     entropy = -np.sum(p * np.log2(p))
-    metric = np.log10(entropy) if entropy > 0 else 0.0
-    return metric
+    return float(np.log10(entropy)) if entropy > 0 else np.nan
 
 
 def quadratic_fit(x: NDArray, y: NDArray) -> Sequence[float]:
@@ -1774,7 +1774,8 @@ def metric_shannon_dct(
     Returns
     -------
     float or tuple[float, NDArray]
-        DCT entropy score, optionally paired with the image used for the transform.
+        DCT entropy score, or NaN for a uniform image; optionally paired with the
+        image used for the transform.
     """
     # Crop image if necessary
     if crop_size:
@@ -1784,21 +1785,16 @@ def metric_shannon_dct(
             center = image_center
         image = get_cropped_image(image, crop_size, center)
 
-    # Compute the cutoff frequency based on OTF radius
-    cutoff = compute_otf_support_px(image, psf_radius_px)
-
-    # Compute DCT
-    dct_result = dct(
-        dct(image.astype(np.float32), axis=0, norm="ortho"), axis=1, norm="ortho"
+    # Uniform images contain no focus information (including DCT roundoff).
+    score = (
+        np.nan
+        if np.ptp(image) == 0
+        else shannon(
+            dctn(image.astype(np.float32), norm="ortho"),
+            compute_otf_support_px(image, psf_radius_px),
+        )
     )
-
-    # Compute Shannon entropy within the cutoff radius
-    shannon_dct = shannon(dct_result, cutoff)
-
-    if return_image:
-        return shannon_dct, image
-    else:
-        return shannon_dct
+    return (score, image) if return_image else score
 
 
 def metric_laplacian_variance(
