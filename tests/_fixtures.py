@@ -501,13 +501,18 @@ class CameraFrameRecorder:
 @contextmanager
 def wait_for_acquisition(controller, qtbot, *, timeout=30000):
     """Observe the runner's terminal signal and wait for GUI worker cleanup."""
-    from pymmcore_gui._qt.QtCore import QCoreApplication
-
     with qtbot.waitSignal(controller.mmc.mda.events.sequenceFinished, timeout=timeout):
         yield
+    wait_for_worker_cleanup(controller)
+
+
+def wait_for_worker_cleanup(controller, *, timeout=5):
+    """Pump Qt until the real acquisition worker's cleanup has completed."""
+    from pymmcore_gui._qt.QtCore import QCoreApplication
+
     # Pump the GUI's cleanup timer without repeatedly nesting QEventLoops.
     # Short qtbot.waitUntil loops can stall in native Qt on Windows.
-    deadline = monotonic() + 5
+    deadline = monotonic() + timeout
     while controller._opm_mda_thread is not None:
         assert monotonic() < deadline, "GUI did not release the acquisition worker"
         QCoreApplication.processEvents()

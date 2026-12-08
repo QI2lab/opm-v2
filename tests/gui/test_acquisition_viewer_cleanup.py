@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from pymmcore_gui._qt.QtCore import QAbstractEventDispatcher
+from tests._fixtures import wait_for_worker_cleanup
 from useq import MDASequence
 
 from opm_v2._app import launch_opm_app
@@ -59,9 +60,7 @@ def test_repeated_acquisitions_release_closed_viewers(
                 lambda handler=handler: handler.get_view() is not None, timeout=10000
             )
             if not close_during_acquisition:
-                qtbot.waitUntil(
-                    lambda: controller._opm_mda_thread is None, timeout=15000
-                )
+                wait_for_worker_cleanup(controller, timeout=15)
             controller.sync_opm_mda_preview(force=True)
             viewer = manager._active_mda_viewer
             assert viewer.data_wrapper is not None
@@ -78,7 +77,7 @@ def test_repeated_acquisitions_release_closed_viewers(
             assert viewer.data_wrapper is None
             assert len(manager) == 0
             assert manager._active_mda_viewer is None
-            qtbot.waitUntil(lambda: controller._opm_mda_thread is None, timeout=15000)
+            wait_for_worker_cleanup(controller, timeout=15)
             assert manager._follow_acquisition
             assert handler.is_finalized
             assert handler.get_preview_state()[0] == handler._frame_count
