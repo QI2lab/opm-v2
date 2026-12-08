@@ -25,21 +25,27 @@ class MosaicChunk:
 
 @dataclass(slots=True)
 class _Tile:
+    """An owned image at an integer origin in the mosaic pixel lattice."""
+
     image: np.ndarray
     x: int
     y: int
 
     @property
     def height(self) -> int:
+        """Image height in pixels."""
         return int(self.image.shape[0])
 
     @property
     def width(self) -> int:
+        """Image width in pixels."""
         return int(self.image.shape[1])
 
 
 @dataclass(slots=True)
 class _ChunkAccumulator:
+    """Normalized pixels, accumulated weights, and occupied local bounds."""
+
     image: np.ndarray
     weight_sum: np.ndarray
     x0: int
@@ -58,6 +64,21 @@ class MosaicCompositor:
     """
 
     def __init__(self, *, chunk_size: int = 1024, overlap: Overlap = 0.0) -> None:
+        """Initialize an empty sparse mosaic.
+
+        Parameters
+        ----------
+        chunk_size : int
+            Side length of each allocated square chunk, in pixels.
+        overlap : float or tuple[float, float]
+            Feather overlap in percent of the world footprint, for both axes
+            or separately for X and Y.
+
+        Raises
+        ------
+        ValueError
+            If the chunk size is not positive or the overlap pair is invalid.
+        """
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
         self._chunk_size = int(chunk_size)
@@ -94,10 +115,15 @@ class MosaicCompositor:
     def set_overlap(self, overlap: Overlap) -> dict[ChunkKey, MosaicChunk]:
         """Set feather overlap and rebuild occupied chunks if it changed.
 
+        Parameters
+        ----------
+        overlap : float or tuple[float, float]
+            World-axis overlap percentages, as in the constructor.
+
         Returns
         -------
         dict
-            Rebuilt chunks keyed by spatial chunk index.
+            Rebuilt chunks keyed by spatial chunk index; empty if unchanged.
         """
         normalized = _normalize_overlap(overlap)
         if normalized == self._overlap:
@@ -108,7 +134,7 @@ class MosaicCompositor:
         self._chunks.clear()
         affected: set[ChunkKey] = set()
         for tile in tiles:
-            affected.update(self._accumulate_new_tile(tile))
+            affected.update(self._accumulate_tile(tile))
         return self._chunk_updates(affected)
 
     def add_image(
@@ -127,6 +153,13 @@ class MosaicCompositor:
         -------
         dict
             Rendered chunks changed by adding or replacing the image.
+
+        Raises
+        ------
+        ValueError
+            If image dimensions or the affine are invalid.
+        IncompatibleMosaicError
+            If image shape or the affine linear component changed in the session.
         """
         array = np.asarray(image)
         matrix = np.asarray(transform, dtype=float)
@@ -143,15 +176,17 @@ class MosaicCompositor:
         key = (tile_x, tile_y)
         tile = _Tile(np.array(array, copy=True), tile_x, tile_y)
         previous = self._tiles.get(key)
-        if previous is None:
-            affected = self._accumulate_new_tile(tile)
-        else:
-            affected = self._replace_tile(previous, tile)
+        affected = self._accumulate_tile(tile, previous)
         self._tiles[key] = tile
         return self._chunk_updates(affected)
 
     def chunk_transform(self, pixel_origin: tuple[int, int]) -> np.ndarray:
         """Return the row-major world transform for a rendered chunk.
+
+        Parameters
+        ----------
+        pixel_origin : tuple[int, int]
+            Chunk X/Y origin in the common mosaic pixel lattice.
 
         Returns
         -------
@@ -170,12 +205,14 @@ class MosaicCompositor:
         return self._base_transform @ shift
 
     def _validate_image(self, image: np.ndarray) -> None:
+        """Reject empty images or arrays without two spatial axes."""
         if image.ndim not in (2, 3):
             raise ValueError("Mosaic images must be 2D or 3D")
         if image.shape[0] == 0 or image.shape[1] == 0:
             raise ValueError("Mosaic images must not be empty")
 
     def _validate_transform(self, transform: np.ndarray) -> None:
+        """Require a finite, invertible XY transform in row-major affine form."""
         if transform.shape != (4, 4):
             raise ValueError("Transform must be a 4x4 matrix")
         if not np.all(np.isfinite(transform)):
@@ -186,6 +223,7 @@ class MosaicCompositor:
             raise ValueError("Transform linear component must be invertible")
 
     def _validate_session(self, image: np.ndarray, transform: np.ndarray) -> None:
+        """Require the established image shape and XY linear transform."""
         assert self._base_transform is not None
         if tuple(image.shape) != self._image_shape:
             raise IncompatibleMosaicError("Image shape changed within mosaic session")
@@ -198,6 +236,7 @@ class MosaicCompositor:
             raise IncompatibleMosaicError("Image affine changed within mosaic session")
 
     def _pixel_offset(self, transform: np.ndarray) -> tuple[int, int]:
+        """Convert a world translation to the nearest common X/Y pixel origin."""
         assert self._base_transform is not None
         linear = self._base_transform[:2, :2]
         world_delta = transform[:2, 3] - self._base_transform[:2, 3]
@@ -205,6 +244,7 @@ class MosaicCompositor:
         return int(np.rint(pixel_delta[0])), int(np.rint(pixel_delta[1]))
 
     def _chunk_keys(self, tile: _Tile) -> set[ChunkKey]:
+        """Return all chunk indices intersecting the tile's pixel footprint."""
         size = self._chunk_size
         x_first = tile.x // size
         x_last = (tile.x + tile.width - 1) // size
@@ -216,7 +256,27 @@ class MosaicCompositor:
             for chunk_y in range(y_first, y_last + 1)
         }
 
-    def _accumulate_new_tile(self, tile: _Tile) -> set[ChunkKey]:
+    def _accumulate_tile(
+        self, tile: _Tile, previous: _Tile | None = None
+    ) -> set[ChunkKey]:
+        """Update only intersecting chunks for a new or replacement tile.
+
+        New tiles contribute to the weight sum. Replacements change the weighted
+        intensity by the difference from their prior image, without adding weight.
+        The same spatial weights are broadcast across all image channels.
+
+        Parameters
+        ----------
+        tile : _Tile
+            New or replacement tile in the mosaic pixel frame.
+        previous : _Tile or None
+            Previous image at the same tile origin, if replacing.
+
+        Returns
+        -------
+        set[ChunkKey]
+            Keys of chunks whose weighted intensities changed.
+        """
         affected = self._chunk_keys(tile)
         weights = self._weight_for_shape(tile.height, tile.width)
         for chunk_key in affected:
@@ -228,45 +288,26 @@ class MosaicCompositor:
             values = tile.image[tile_y, tile_x].astype(np.float32, copy=False)
             contribution_weights = weights[tile_y, tile_x]
             old_weights = chunk.weight_sum[chunk_y, chunk_x]
-            new_weights = old_weights + contribution_weights
             current = chunk.image[chunk_y, chunk_x]
+            if values.ndim == 3:
+                old_weights = old_weights[..., None]
+                contribution_weights = contribution_weights[..., None]
+            if previous is not None:
+                old_values = previous.image[tile_y, tile_x].astype(
+                    np.float32, copy=False
+                )
+                current += (values - old_values) * contribution_weights / old_weights
+                continue
+            new_weights = old_weights + contribution_weights
             current_values = np.nan_to_num(current, nan=0.0)
-            if values.ndim == 2:
-                numerator = current_values * old_weights + values * contribution_weights
-                np.divide(numerator, new_weights, out=current)
-            else:
-                old_weights_rgb = old_weights[..., np.newaxis]
-                contribution_rgb = contribution_weights[..., np.newaxis]
-                numerator = current_values * old_weights_rgb + values * contribution_rgb
-                np.divide(numerator, new_weights[..., np.newaxis], out=current)
+            numerator = current_values * old_weights + values * contribution_weights
+            np.divide(numerator, new_weights, out=current)
             old_weights[...] = new_weights
             self._expand_bounds(chunk, chunk_y, chunk_x)
         return affected
 
-    def _replace_tile(self, previous: _Tile, tile: _Tile) -> set[ChunkKey]:
-        affected = self._chunk_keys(tile)
-        weights = self._weight_for_shape(tile.height, tile.width)
-        for chunk_key in affected:
-            chunk = self._chunks[chunk_key]
-            tile_y, tile_x, chunk_y, chunk_x = self._intersection(tile, chunk_key)
-            old_values = previous.image[tile_y, tile_x].astype(np.float32, copy=False)
-            new_values = tile.image[tile_y, tile_x].astype(np.float32, copy=False)
-            contribution_weights = weights[tile_y, tile_x]
-            denominator = chunk.weight_sum[chunk_y, chunk_x]
-            current = chunk.image[chunk_y, chunk_x]
-            if current.ndim == 2:
-                current += (
-                    (new_values - old_values) * contribution_weights / denominator
-                )
-            else:
-                current += (
-                    (new_values - old_values)
-                    * contribution_weights[..., np.newaxis]
-                    / denominator[..., np.newaxis]
-                )
-        return affected
-
     def _new_chunk(self, image: np.ndarray) -> _ChunkAccumulator:
+        """Allocate an uncovered chunk with the tile's channel dimensions."""
         size = self._chunk_size
         channels = () if image.ndim == 2 else (image.shape[2],)
         return _ChunkAccumulator(
@@ -279,6 +320,7 @@ class MosaicCompositor:
     def _intersection(
         self, tile: _Tile, chunk_key: ChunkKey
     ) -> tuple[slice, slice, slice, slice]:
+        """Return matching tile-Y/X and chunk-Y/X slices of their intersection."""
         size = self._chunk_size
         chunk_x0 = chunk_key[0] * size
         chunk_y0 = chunk_key[1] * size
@@ -298,6 +340,7 @@ class MosaicCompositor:
     def _expand_bounds(
         self, chunk: _ChunkAccumulator, chunk_y: slice, chunk_x: slice
     ) -> None:
+        """Extend a chunk's occupied local pixel bounds to include new samples."""
         assert chunk_x.start is not None and chunk_x.stop is not None
         assert chunk_y.start is not None and chunk_y.stop is not None
         chunk.x0 = min(chunk.x0, chunk_x.start)
@@ -306,6 +349,7 @@ class MosaicCompositor:
         chunk.y1 = max(chunk.y1, chunk_y.stop)
 
     def _chunk_updates(self, chunk_keys: set[ChunkKey]) -> dict[ChunkKey, MosaicChunk]:
+        """Return occupied chunk views and their common pixel origins."""
         updates: dict[ChunkKey, MosaicChunk] = {}
         size = self._chunk_size
         for chunk_key in chunk_keys:
@@ -320,6 +364,7 @@ class MosaicCompositor:
         return updates
 
     def _weight_for_shape(self, height: int, width: int) -> np.ndarray:
+        """Cache separable spatial feather weights for an image shape."""
         cache_key = (height, width)
         cached = self._weight_cache.get(cache_key)
         if cached is not None:
@@ -334,6 +379,7 @@ class MosaicCompositor:
         return weights
 
     def _feather_pixels(self, height: int, width: int) -> tuple[int, int]:
+        """Map world overlap to local X/Y feather widths in pixels."""
         overlap_x, overlap_y = self._overlap
         fallback = np.array(
             [width * overlap_x / 100, height * overlap_y / 100], dtype=float
@@ -357,6 +403,7 @@ class MosaicCompositor:
 
 
 def _normalize_overlap(overlap: Overlap) -> tuple[float, float]:
+    """Expand a scalar to X/Y percentages and clamp negative overlap to zero."""
     if isinstance(overlap, tuple):
         if len(overlap) != 2:
             raise ValueError("overlap must contain world-X and world-Y percentages")
@@ -367,6 +414,7 @@ def _normalize_overlap(overlap: Overlap) -> tuple[float, float]:
 
 
 def _axis_weights(length: int, feather: int) -> np.ndarray:
+    """Construct positive, symmetric edge ramps for one image axis."""
     weights = np.ones(length, dtype=np.float32)
     if feather <= 0:
         return weights
