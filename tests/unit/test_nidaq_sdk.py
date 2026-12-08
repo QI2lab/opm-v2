@@ -154,6 +154,9 @@ def test_failed_programming_releases_partial_tasks(physical_daq):
     assert not daq.programmed()
     assert daq._task_di is None and daq._task_do is None and daq._task_ao is None
     assert all(task.cleared for task in driver.tasks)
+    with pytest.raises(RuntimeError, match="must be programmed"):
+        daq.start_waveform_playback()
+    assert not daq.running()
 
 
 def test_reset_invalidates_tasks_and_routing_waits_for_device(physical_daq):

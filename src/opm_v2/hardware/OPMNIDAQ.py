@@ -921,9 +921,9 @@ class OPMNIDAQ:
         # if already running, stop playback
         if self._running:
             self.stop_waveform_playback()
+        if not self.programmed():
+            raise RuntimeError("DAQ waveforms must be programmed before start")
         if self.simulate:
-            if not self.programmed():
-                raise RuntimeError("DAQ waveforms must be programmed before start")
             self._running = True
             return
         try:

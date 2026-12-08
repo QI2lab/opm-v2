@@ -849,7 +849,11 @@ def run_ao_optimization(
     )
     daq.generate_waveforms()
     daq.program_daq_waveforms()
+    if not daq.programmed():
+        raise RuntimeError("Could not program the AO DAQ")
     daq.start_waveform_playback()
+    if not daq.running():
+        raise RuntimeError("Could not start the AO DAQ")
 
     if not isinstance(modes_to_optimize, str):
         raise ValueError("modes_to_optimize must be a valid string")

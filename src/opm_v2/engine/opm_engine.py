@@ -251,15 +251,11 @@ class OPMEngineV2(MDAEngine):
             If a DAQ event has no enabled channel with a positive exposure or
             a non-DAQ camera exposure is not positive.
         """
-        if not (int(data_dict["Camera"]["camera_crop"][3]) == self.mmcore.getROI()[-1]):
+        roi = tuple(data_dict["Camera"]["camera_crop"])
+        if tuple(self.mmcore.getROI()) != roi:
             self.mmcore.clearROI()
             self.mmcore.waitForDevice(str(self._config["Camera"]["camera_id"]))
-            self.mmcore.setROI(
-                data_dict["Camera"]["camera_crop"][0],
-                data_dict["Camera"]["camera_crop"][1],
-                data_dict["Camera"]["camera_crop"][2],
-                data_dict["Camera"]["camera_crop"][3],
-            )
+            self.mmcore.setROI(*roi)
 
         if setting == "DAQ":
             exposure_ms = max(self._active_daq_exposures(data_dict))
@@ -954,6 +950,8 @@ class OPMEngineV2(MDAEngine):
             )
             self.opmDAQ.generate_waveforms()
             self.opmDAQ.program_daq_waveforms()
+            if not self.opmDAQ.programmed():
+                raise RuntimeError("Could not program the image mirror move")
         self._remember_tile_setup_event(event)
 
     def _setup_stage_move(self, event: MDAEvent, data_dict: dict) -> None:
@@ -1185,6 +1183,8 @@ class OPMEngineV2(MDAEngine):
         )
         self.opmDAQ.generate_waveforms()
         self.opmDAQ.program_daq_waveforms()
+        if not self.opmDAQ.programmed():
+            raise RuntimeError("Could not program the acquisition DAQ")
 
         # Setup camera properties
         self.configure_camera(data_dict, setting="DAQ")
@@ -1448,6 +1448,8 @@ class OPMEngineV2(MDAEngine):
 
             elif action_name == ACTION_DAQ:
                 self.opmDAQ.start_waveform_playback()
+                if not self.opmDAQ.running():
+                    raise RuntimeError("Could not start the acquisition DAQ")
 
             elif action_name == ACTION_FLUIDICS:
                 info(
@@ -1459,15 +1461,21 @@ class OPMEngineV2(MDAEngine):
             elif action_name == ACTION_AO_MIRROR_UPDATE:
                 coeffs = data_dict["AOmirror"]["modal_coeffs"]
                 if coeffs is not None:
-                    self.AOMirror.set_modal_coefficients(np.array(coeffs))
+                    if not self.AOMirror.set_modal_coefficients(np.array(coeffs)):
+                        raise RuntimeError(
+                            "Could not apply the acquisition AO coefficients"
+                        )
                     debug(
                         "AO MIRROR MODAL COEFFICIENTS",
                         f"modal coefficients: {self.AOMirror.current_coeffs.copy()}",
                     )
                 elif data_dict["AOmirror"].get("positions") is not None:
-                    self.AOMirror.set_mirror_voltage(
+                    if not self.AOMirror.set_mirror_voltage(
                         np.array(data_dict["AOmirror"]["positions"])
-                    )
+                    ):
+                        raise RuntimeError(
+                            "Could not apply the acquisition AO mirror voltages"
+                        )
                 else:
                     warning(
                         "AO MIRROR UPDATE",
