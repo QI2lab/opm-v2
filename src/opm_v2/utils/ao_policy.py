@@ -20,6 +20,23 @@ PREVIOUS_Z = "corresponding position in previous Z layer"
 SEQUENTIAL_CORRECTIONS = [USE_START, PREVIOUS_AO, PREVIOUS_Z]
 
 
+def initial_correction(mirror: AOMirror, state: str) -> tuple[NDArray, str]:
+    """Copy a named mirror correction and its coefficient reference."""
+    if state == "last optimized":
+        return np.array(
+            mirror.optimized_modal_coeffs, copy=True
+        ), mirror.optimized_reference_state
+    try:
+        reference = {
+            "system flat": "system_flat",
+            "factory flat": "factory_flat",
+            "zeros": "zeros_voltage",
+        }[state]
+    except KeyError as exc:
+        raise ValueError(f"Invalid starting mirror state: {state}") from exc
+    return np.zeros_like(mirror.current_coeffs), reference
+
+
 class AOCorrectionHistory:
     """Own a fixed starting correction and completed results for one acquisition."""
 
@@ -30,18 +47,8 @@ class AOCorrectionHistory:
             "starting_correction": config["starting_correction"],
             "sequential_correction": config["sequential_correction"],
         }
-        starting = self.settings["starting_correction"]
-        self.reference_state = {
-            "system flat": "system_flat",
-            "factory flat": "factory_flat",
-            "zeros": "zeros_voltage",
-            "last optimized": mirror.optimized_reference_state,
-        }[starting]
-        self._seed = np.array(
-            mirror.optimized_modal_coeffs
-            if starting == "last optimized"
-            else np.zeros_like(mirror.current_coeffs),
-            copy=True,
+        self._seed, self.reference_state = initial_correction(
+            mirror, self.settings["starting_correction"]
         )
         self._latest: NDArray | None = None
         self._positions: dict[tuple[int, int, Hashable], NDArray] = {}

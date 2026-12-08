@@ -82,6 +82,7 @@ def test_ao_schedule_applies_the_saved_optical_correction(
     workspace_tmp_path,
     camera_frame_recorder,
     read_tensorstore_array,
+    monkeypatch,
 ):
     policy = (
         "corresponding position in previous Z layer" if depth else "previous AO result"
@@ -116,6 +117,14 @@ def test_ao_schedule_applies_the_saved_optical_correction(
     )
     controller, _ = mock_app(config)
     devices = mock_microscope(controller)
+    position_updates = []
+    update_position = devices.mirror.update_positions_array
+
+    def record_position(index):
+        position_updates.append(index)
+        update_position(index)
+
+    monkeypatch.setattr(devices.mirror, "update_positions_array", record_position)
     flat = _install_spatial_aberration(devices)
     devices.core.setPosition(devices.o3, devices.focus_um if depth else 1.2)
     loops = 7 if mode == "projection" and "timepoints" in schedule else 2
@@ -143,6 +152,11 @@ def test_ao_schedule_applies_the_saved_optical_correction(
         if action.name == (ACTION_AO_GRID if grid else ACTION_AO_OPTIMIZE)
         and not action.data["AO"]["apply_ao_map" if grid else "apply_existing"]
     ]
+    assert position_updates == (
+        []
+        if grid
+        else [p["pos_idx"] for p in optimizations if p["pos_idx"] is not None]
+    )
     layers = 2 if depth else 1
     positions = 2 * layers
     assert controller.data_handler.index_sizes["p"] == positions

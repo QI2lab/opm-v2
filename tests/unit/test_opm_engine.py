@@ -29,7 +29,6 @@ from opm_v2.engine.opm_engine import (
     IncompleteHardwareSequenceError,
     OPMEngineV2,
 )
-from opm_v2.utils.sensorless_ao import AOGridResult
 
 
 def test_engine_reloads_configuration_without_replacing_device_state(tmp_path):
@@ -606,82 +605,8 @@ def test_asi_hardware_setup_preserves_millimetre_position_precision() -> None:
     engine.configure_stage_camera_trigger.assert_called_once_with()
 
 
-def test_ao_grid_engine_passes_previous_z_coarse_grid_result() -> None:
-    """Bridge completed coarse-grid coefficients to the next logical Z event."""
-    engine = make_mock_engine()
-    engine.simulate_hardware = False
-    z0_coefficients = np.asarray([[1.0, 2.0], [3.0, 4.0]])
-    z1_coefficients = np.asarray([[1.5, 2.5], [3.5, 4.5]])
-    z0_result = AOGridResult(
-        modal_coefficients=z0_coefficients,
-        actuator_positions=np.zeros((2, 3)),
-        reference_state="system_flat",
-    )
-    z1_result = AOGridResult(
-        modal_coefficients=z1_coefficients,
-        actuator_positions=np.zeros((2, 3)),
-        reference_state="system_flat",
-    )
-
-    def _event(z_idx: int) -> MDAEvent:
-        return MDAEvent(
-            action=CustomAction(
-                name=ACTION_AO_GRID,
-                data={
-                    "AO": {
-                        "apply_ao_map": False,
-                        "pos_idx": 0,
-                        "time_idx": 0,
-                        "z_idx": z_idx,
-                        "stage_positions": [{"x": 0.0, "y": 0.0, "z": z_idx}],
-                        "position_indices": [z_idx],
-                        "grid_bounds_um": {"x": [0.0, 100.0], "y": [-10.0, 10.0]},
-                        "tile_bounds_um": [[0.0, 100.0, -10.0, 10.0]],
-                        "angle_deg": 30.0,
-                        "camera_zstage_orientation": "positive",
-                        "ao_dict": {
-                            "starting_correction": "system flat",
-                            "sequential_correction": "corresponding position in previous Z layer",
-                        },
-                        "num_tile_positions": 1,
-                        "num_scan_positions": 2,
-                        "output_path": None,
-                    }
-                },
-            )
-        )
-
-    with patch(
-        "opm_v2.engine.opm_engine.run_ao_grid_mapping",
-        side_effect=(z0_result, z1_result),
-    ) as run_grid:
-        engine.exec_event(_event(0))
-        engine.exec_event(_event(1))
-
-    assert run_grid.call_count == 2
-    assert run_grid.call_args_list[0].kwargs["previous_grid_coefficients"] is None
-    assert run_grid.call_args_list[0].kwargs["grid_bounds_um"] == {
-        "x": [0.0, 100.0],
-        "y": [-10.0, 10.0],
-    }
-    assert run_grid.call_args_list[0].kwargs["tile_bounds_um"] == [
-        [0.0, 100.0, -10.0, 10.0]
-    ]
-    assert run_grid.call_args_list[0].kwargs["angle_deg"] == 30.0
-    assert run_grid.call_args_list[0].kwargs["camera_zstage_orientation"] == "positive"
-    np.testing.assert_array_equal(
-        run_grid.call_args_list[1].kwargs["previous_grid_coefficients"],
-        z0_coefficients,
-    )
-    assert engine._previous_ao_grid_key == (0, 1)
-    assert engine._previous_ao_grid_result is z1_result
-
-
-def test_ao_grid_engine_rejects_missing_previous_z_result() -> None:
-    """Never silently reset a later-Z grid when its predecessor is unavailable."""
-    engine = make_mock_engine()
-    engine.simulate_hardware = False
-    event = MDAEvent(
+def _grid_event(z_idx: int, output: Path | None = None) -> MDAEvent:
+    return MDAEvent(
         action=CustomAction(
             name=ACTION_AO_GRID,
             data={
@@ -689,23 +614,65 @@ def test_ao_grid_engine_rejects_missing_previous_z_result() -> None:
                     "apply_ao_map": False,
                     "pos_idx": 0,
                     "time_idx": 0,
-                    "z_idx": 1,
+                    "z_idx": z_idx,
+                    "stage_positions": [{"x": 0.0, "y": 0.0, "z": z_idx}],
+                    "position_indices": [z_idx],
+                    "grid_bounds_um": {"x": [0.0, 100.0], "y": [-10.0, 10.0]},
+                    "tile_bounds_um": [[0.0, 100.0, -10.0, 10.0]],
+                    "angle_deg": 30.0,
+                    "camera_zstage_orientation": "positive",
                     "ao_dict": {
                         "starting_correction": "system flat",
                         "sequential_correction": "corresponding position in previous Z layer",
                     },
+                    "num_tile_positions": 1,
+                    "num_scan_positions": 2,
+                    "output_path": output,
                 }
             },
         )
     )
 
-    with (
-        patch("opm_v2.engine.opm_engine.run_ao_grid_mapping") as run_grid,
-        pytest.raises(RuntimeError, match="expected completed grid"),
-    ):
+
+def test_ao_grid_engine_shares_acquisition_history_across_layers() -> None:
+    """Dispatch geometry and the same acquisition history to each grid."""
+    engine = make_mock_engine(simulate_hardware=False)
+    with patch("opm_v2.engine.opm_engine.run_ao_grid_mapping") as run_grid:
+        engine.exec_event(_grid_event(0))
+        engine.exec_event(_grid_event(1))
+
+    assert run_grid.call_count == 2
+    first, second = (call.kwargs for call in run_grid.call_args_list)
+    assert first["correction_history"] is second["correction_history"]
+    assert (first["time_idx"], first["z_idx"]) == (0, 0)
+    assert (second["time_idx"], second["z_idx"]) == (0, 1)
+    assert first["grid_bounds_um"] == {
+        "x": [0.0, 100.0],
+        "y": [-10.0, 10.0],
+    }
+    assert first["tile_bounds_um"] == [[0.0, 100.0, -10.0, 10.0]]
+    assert first["angle_deg"] == 30.0
+    assert first["camera_zstage_orientation"] == "positive"
+
+
+@pytest.mark.parametrize(
+    "partial", [False, True], ids=["missing-grid", "missing-point"]
+)
+def test_ao_grid_engine_rejects_missing_previous_z_result(tmp_path, partial) -> None:
+    """Resolve every previous-layer match before any stage motion."""
+    engine = make_mock_engine(simulate_hardware=False)
+    engine.AOMirror.positions_modal_array = np.zeros((2, 2))
+    engine.AOMirror.positions_voltage_array = np.zeros((2, 3))
+    event = _grid_event(1, tmp_path)
+    if partial:
+        history = engine._ao_history(event.action.data["AO"]["ao_dict"])
+        history.complete(np.ones(2), position=("grid", 2, 1, 0))
+    with pytest.raises(RuntimeError, match="Missing previous-Z AO correction"):
         engine.exec_event(event)
 
-    run_grid.assert_not_called()
+    engine.mmcore.setPosition.assert_not_called()
+    engine.mmcore.setXYPosition.assert_not_called()
+    assert not (tmp_path / "ao_grid_geometry.json").exists()
 
 
 def test_ao_grid_engine_applies_global_position_correction() -> None:

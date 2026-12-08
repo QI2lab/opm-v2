@@ -1,7 +1,6 @@
 """Test acquisition-scoped AO initialization without physical hardware."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -11,6 +10,7 @@ from opm_v2.utils.ao_policy import (
     PREVIOUS_Z,
     USE_START,
     AOCorrectionHistory,
+    initial_correction,
 )
 
 
@@ -26,7 +26,6 @@ def _mirror():
         current_coeffs=np.array([0.2, 0.3]),
         optimized_modal_coeffs=np.array([0.4, 0.5]),
         optimized_reference_state="factory_flat",
-        update_positions_array=MagicMock(),
     )
 
 
@@ -64,6 +63,11 @@ def test_starting_snapshot_is_independent_of_later_mirror_updates(starting, refe
     np.testing.assert_array_equal(
         history.initializer()["starting_mirror_coefficients"], expected
     )
+
+
+def test_unknown_initial_correction_is_rejected():
+    with pytest.raises(ValueError, match="Invalid starting mirror state"):
+        initial_correction(_mirror(), "unknown")
 
 
 def test_previous_ao_chains_across_positions_and_timepoints():

@@ -42,7 +42,7 @@ from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.camera import STAGE_TRIGGER_PROPERTIES, prepare_internal_snap
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
-from opm_v2.utils.ao_policy import PREVIOUS_Z, AOCorrectionHistory
+from opm_v2.utils.ao_policy import AOCorrectionHistory
 from opm_v2.utils.autofocus_remote_unit import manage_O3_focus
 from opm_v2.utils.elveflow_control import run_fluidic_program
 from opm_v2.utils.laser_modes import (
@@ -50,11 +50,7 @@ from opm_v2.utils.laser_modes import (
     validate_interleaved_exposures,
     validate_simultaneous_exposures,
 )
-from opm_v2.utils.sensorless_ao import (
-    AOGridResult,
-    run_ao_grid_mapping,
-    run_ao_optimization,
-)
+from opm_v2.utils.sensorless_ao import run_ao_grid_mapping, run_ao_optimization
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -173,8 +169,6 @@ class OPMEngineV2(MDAEngine):
         self._stage_move_count = 0
         self._pending_stage_scan_progress: dict[str, object] | None = None
         self._ao_corrections: AOCorrectionHistory | None = None
-        self._previous_ao_grid_result: AOGridResult | None = None
-        self._previous_ao_grid_key: tuple[int, int] | None = None
         self._safe_stop_requested = ThreadEvent()
         self._tile_setup_events: dict[str, MDAEvent] = {}
         self._tile_retry_prepare: (
@@ -373,8 +367,6 @@ class OPMEngineV2(MDAEngine):
         self._stage_move_count = 0
         self._tile_setup_events = {}
         self._capture_stage_speeds()
-        self._previous_ao_grid_result = None
-        self._previous_ao_grid_key = None
         metadata = getattr(sequence, "metadata", {})
         is_stage_explorer_preview = STAGE_MOVE_SPEED_METADATA_KEY in metadata
         self._is_stage_explorer_preview = is_stage_explorer_preview
@@ -1222,8 +1214,9 @@ class OPMEngineV2(MDAEngine):
                 )
 
             elif action_name == ACTION_AO_OPTIMIZE:
-                pos_idx = data_dict["AO"]["pos_idx"]
-                if data_dict["AO"]["apply_existing"]:
+                ao = data_dict["AO"]
+                pos_idx = ao["pos_idx"]
+                if ao["apply_existing"]:
                     if not self.AOMirror.apply_positions_array(int(pos_idx)):
                         raise RuntimeError(
                             f"Could not apply saved AO correction for acquisition position {pos_idx}"
@@ -1234,14 +1227,14 @@ class OPMEngineV2(MDAEngine):
                         f"modal coefficients: {self.AOMirror.current_coeffs.copy()}",
                     )
                 else:
-                    history = self._ao_history(data_dict["AO"])
+                    history = self._ao_history(ao)
                     context = {
-                        "time_idx": int(data_dict["AO"].get("time_idx", 0)),
-                        "z_idx": int(data_dict["AO"].get("z_idx", 0)),
+                        "time_idx": int(ao.get("time_idx", 0)),
+                        "z_idx": int(ao.get("z_idx", 0)),
                         "position": (
                             "tile",
-                            data_dict["AO"].get("logical_position_idx", pos_idx),
-                            data_dict["AO"].get("scan_idx", 0),
+                            ao.get("logical_position_idx", pos_idx),
+                            ao.get("scan_idx", 0),
                         ),
                     }
                     completed = run_ao_optimization(
@@ -1251,27 +1244,25 @@ class OPMEngineV2(MDAEngine):
                         stop_requested=self._ao_stop_requested,
                         **history.initializer(**context),
                         exposure_ms=float(data_dict["Camera"]["exposure_ms"]),
-                        channel_states=data_dict["AO"]["channel_states"],
-                        metric_to_use=data_dict["AO"]["metric"],
-                        daq_mode=data_dict["AO"]["daq_mode"],
-                        image_mirror_range_um=float(
-                            data_dict["AO"]["image_mirror_range_um"]
-                        ),
-                        num_iterations=int(data_dict["AO"]["iterations"]),
-                        num_mode_samples=int(data_dict["AO"]["num_mode_samples"]),
-                        starting_coef_delta=float(data_dict["AO"]["modal_delta"]),
-                        coef_delta_scale=float(data_dict["AO"]["modal_alpha"]),
-                        metric_precision=int(data_dict["AO"]["metric_precision"]),
-                        modes_to_optimize=data_dict["AO"]["modes_to_optimize"],
-                        starting_mirror_state=data_dict["AO"]["starting_correction"],
-                        mode_acceptance=data_dict["AO"]["metric_acceptance"],
-                        num_averaged_frames=int(data_dict["AO"]["num_averaged_frames"]),
-                        alignment_stage_name=data_dict["AO"]["alignment_stage_name"],
-                        alignment_refocus_every_n_modes=data_dict["AO"][
+                        channel_states=ao["channel_states"],
+                        metric_to_use=ao["metric"],
+                        daq_mode=ao["daq_mode"],
+                        image_mirror_range_um=float(ao["image_mirror_range_um"]),
+                        num_iterations=int(ao["iterations"]),
+                        num_mode_samples=int(ao["num_mode_samples"]),
+                        starting_coef_delta=float(ao["modal_delta"]),
+                        coef_delta_scale=float(ao["modal_alpha"]),
+                        metric_precision=int(ao["metric_precision"]),
+                        modes_to_optimize=ao["modes_to_optimize"],
+                        starting_mirror_state=ao["starting_correction"],
+                        mode_acceptance=ao["metric_acceptance"],
+                        num_averaged_frames=int(ao["num_averaged_frames"]),
+                        alignment_stage_name=ao["alignment_stage_name"],
+                        alignment_refocus_every_n_modes=ao[
                             "alignment_refocus_every_n_modes"
                         ],
                         pos_idx=pos_idx,
-                        save_dir_path=data_dict["AO"]["output_path"],
+                        save_dir_path=ao["output_path"],
                         verbose=DEBUGGING,
                     )
                     if completed is not True:
@@ -1280,24 +1271,11 @@ class OPMEngineV2(MDAEngine):
                             return ()
                         raise RuntimeError("AO optimization did not complete")
                     history.complete(self.AOMirror.current_coeffs, **context)
-                    if pos_idx is not None:
-                        try:
-                            self.AOMirror.update_positions_array(int(pos_idx))
-                            debug(
-                                "AO POSITIONS ARRAY SAVED",
-                                f"pos: {int(pos_idx)}",
-                                f"modal coefficients: {self.AOMirror.current_coeffs.copy()}",
-                            )
-                        except Exception as e:
-                            warning(
-                                "AO POSITIONS ARRAY",
-                                "Not setting AO positions array.",
-                                f"Exception: {e}",
-                            )
 
             elif action_name == ACTION_AO_GRID:
-                pos_idx = data_dict["AO"]["pos_idx"]
-                if data_dict["AO"]["apply_ao_map"]:
+                ao = data_dict["AO"]
+                pos_idx = ao["pos_idx"]
+                if ao["apply_ao_map"]:
                     applied = self.AOMirror.apply_positions_array(int(pos_idx))
                     if not applied:
                         raise RuntimeError(
@@ -1310,27 +1288,9 @@ class OPMEngineV2(MDAEngine):
                         f"positions: {self.AOMirror.current_coeffs.copy()}",
                     )
                 else:
-                    time_idx = int(data_dict["AO"].get("time_idx", 0))
-                    z_idx = int(data_dict["AO"].get("z_idx", 0))
-                    settings = {"ao_mode": "grid", **data_dict["AO"].get("ao_dict", {})}
-                    history = self._ao_history(settings)
-                    previous_result = None
-                    if (
-                        z_idx > 0
-                        and history.settings["sequential_correction"] == PREVIOUS_Z
-                    ):
-                        expected_key = (time_idx, z_idx - 1)
-                        if (
-                            self._previous_ao_grid_key != expected_key
-                            or self._previous_ao_grid_result is None
-                        ):
-                            raise RuntimeError(
-                                "Cannot initialize AO grid from previous Z level: "
-                                f"expected completed grid {expected_key}, received "
-                                f"{self._previous_ao_grid_key}"
-                            )
-                        previous_result = self._previous_ao_grid_result
-
+                    time_idx = int(ao.get("time_idx", 0))
+                    z_idx = int(ao.get("z_idx", 0))
+                    history = self._ao_history(ao["ao_dict"])
                     grid_result = run_ao_grid_mapping(
                         mmc=self.mmcore,
                         mirror=self.AOMirror,
@@ -1339,36 +1299,22 @@ class OPMEngineV2(MDAEngine):
                         correction_history=history,
                         time_idx=time_idx,
                         z_idx=z_idx,
-                        stage_positions=data_dict["AO"]["stage_positions"],
-                        position_indices=data_dict["AO"].get("position_indices"),
-                        grid_bounds_um=data_dict["AO"].get("grid_bounds_um"),
-                        tile_bounds_um=data_dict["AO"].get("tile_bounds_um"),
-                        angle_deg=data_dict["AO"].get("angle_deg"),
-                        camera_zstage_orientation=data_dict["AO"].get(
-                            "camera_zstage_orientation"
-                        ),
-                        spatial_geometry=data_dict["AO"].get("spatial_geometry"),
-                        ao_dict=data_dict["AO"]["ao_dict"],
-                        previous_grid_coefficients=(
-                            None
-                            if previous_result is None
-                            else previous_result.modal_coefficients
-                        ),
-                        previous_grid_reference_state=(
-                            None
-                            if previous_result is None
-                            else previous_result.reference_state
-                        ),
-                        num_tile_positions=data_dict["AO"]["num_tile_positions"],
-                        num_scan_positions=data_dict["AO"]["num_scan_positions"],
-                        save_dir_path=data_dict["AO"]["output_path"],
+                        stage_positions=ao["stage_positions"],
+                        position_indices=ao.get("position_indices"),
+                        grid_bounds_um=ao.get("grid_bounds_um"),
+                        tile_bounds_um=ao.get("tile_bounds_um"),
+                        angle_deg=ao.get("angle_deg"),
+                        camera_zstage_orientation=ao.get("camera_zstage_orientation"),
+                        spatial_geometry=ao.get("spatial_geometry"),
+                        ao_dict=ao["ao_dict"],
+                        num_tile_positions=ao["num_tile_positions"],
+                        num_scan_positions=ao["num_scan_positions"],
+                        save_dir_path=ao["output_path"],
                         verbose=DEBUGGING,
                     )
                     if grid_result is None and self._safe_stop_requested.is_set():
                         self.mmcore.mda.cancel()
                         return ()
-                    self._previous_ao_grid_result = grid_result
-                    self._previous_ao_grid_key = (time_idx, z_idx)
 
             elif action_name == ACTION_DAQ:
                 self.opmDAQ.start_waveform_playback()
@@ -1618,8 +1564,6 @@ class OPMEngineV2(MDAEngine):
         """
         debug("TEARDOWN", "Acquisition finished, tearing down.")
         self._ao_corrections = None
-        self._previous_ao_grid_result = None
-        self._previous_ao_grid_key = None
         sequence_metadata = getattr(sequence, "metadata", {})
         is_stage_explorer_preview = STAGE_MOVE_SPEED_METADATA_KEY in sequence_metadata
 

@@ -46,7 +46,14 @@ def ao_loop(monkeypatch, physical_daq):
     )
     for method in ("save_current_state", "save_positions_array"):
         monkeypatch.setattr(mirror, method, MagicMock())
-    saved = MagicMock()
+    saved_while_running = []
+
+    def save_results(**kwargs):
+        saved_while_running.append(
+            daq.running() or any(task.running for task in driver.tasks)
+        )
+
+    saved = MagicMock(side_effect=save_results)
     monkeypatch.setattr(sensorless_ao, "save_optimization_results", saved)
     for name in (
         "load_optimization_results",
@@ -63,7 +70,7 @@ def ao_loop(monkeypatch, physical_daq):
     acquire = MagicMock()
     monkeypatch.setattr(sensorless_ao, "acquire_metric_image", acquire)
 
-    return SimpleNamespace(
+    yield SimpleNamespace(
         mirror=mirror,
         seed=seed,
         daq=daq,
@@ -90,6 +97,7 @@ def ao_loop(monkeypatch, physical_daq):
             "verbose": False,
         },
     )
+    assert not any(saved_while_running)
 
 
 @pytest.mark.parametrize("restored_metric", [0.4, 1.5, float("nan")])
@@ -681,6 +689,29 @@ def test_failed_final_application_never_publishes_optimized_state(ao_loop, monke
     ao_loop.saved.assert_not_called()
 
 
+@pytest.mark.parametrize("pos_idx", [0, 1], ids=["valid-position", "invalid-position"])
+def test_position_correction_is_stored_before_publishing_success(ao_loop, pos_idx):
+    ao_loop.acquire.side_effect = [
+        (ao_loop.image, metric) for metric in [1.0, 0.7, 1.0, 0.9, 1.1]
+    ]
+    kwargs = {**ao_loop.kwargs, "pos_idx": pos_idx, "mode_acceptance": "optimal"}
+    if pos_idx == 0:
+        assert sensorless_ao.run_ao_optimization(**kwargs)
+        np.testing.assert_array_equal(
+            ao_loop.mirror.positions_modal_array[0], ao_loop.mirror.current_coeffs
+        )
+        np.testing.assert_array_equal(
+            ao_loop.mirror.positions_voltage_array[0], ao_loop.mirror.current_voltage
+        )
+        ao_loop.saved.assert_called_once()
+    else:
+        with pytest.raises(IndexError):
+            sensorless_ao.run_ao_optimization(**kwargs)
+        ao_loop.saved.assert_not_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
+
+
 @pytest.mark.parametrize("failure", ["mirror", "camera"])
 def test_unexpected_acquisition_failure_restores_accepted_state(
     ao_loop, monkeypatch, failure
@@ -709,6 +740,8 @@ def test_unexpected_acquisition_failure_restores_accepted_state(
         sensorless_ao.run_ao_optimization(**ao_loop.kwargs)
 
     np.testing.assert_array_equal(ao_loop.mirror.current_coeffs, ao_loop.seed)
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
     ao_loop.saved.assert_not_called()
 
 
@@ -723,3 +756,25 @@ def test_failed_starting_state_stops_before_imaging(ao_loop, monkeypatch):
     ao_loop.acquire.assert_not_called()
     assert not ao_loop.daq.running()
     assert not any(task.running for task in ao_loop.driver.tasks)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"modes_to_optimize": "unknown"}, "Invalid modes_to_optimize"),
+        ({"modes_to_optimize": [7]}, "must be a valid string"),
+        ({"starting_mirror_coefficients": [0.1]}, "do not match"),
+    ],
+)
+def test_invalid_initialization_does_not_start_acquisition(ao_loop, overrides, message):
+    task_count = len(ao_loop.driver.tasks)
+    coefficients = ao_loop.mirror.current_coeffs.copy()
+
+    with pytest.raises(ValueError, match=message):
+        sensorless_ao.run_ao_optimization(**{**ao_loop.kwargs, **overrides})
+
+    assert len(ao_loop.driver.tasks) == task_count
+    assert not ao_loop.daq.running()
+    np.testing.assert_array_equal(ao_loop.mirror.current_coeffs, coefficients)
+    ao_loop.acquire.assert_not_called()
+    ao_loop.saved.assert_not_called()
