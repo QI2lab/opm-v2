@@ -11,9 +11,22 @@ from pymmcore_plus.core import StageDevice
 from opm_v2.engine.opm_custom_events import create_o2o3_autofocus_event
 from opm_v2.utils.ao_cancel import AOCancelled
 from opm_v2.utils.autofocus_remote_unit import (
+    calculate_focus_metric,
     find_best_O3_focus_metric,
     manage_O3_focus,
 )
+
+
+def test_focus_metric_rejects_hot_pixels_without_changing_camera_data():
+    image = np.full((15, 15), 60, dtype=np.uint16)
+    image[7, 6:9] = 700
+    image[6:9, 7] = 700
+    image[2, 2] = 50000  # isolated hot pixel
+    image[11:14, 11:14] = 65535  # saturated spot
+    original = image.copy()
+    image.setflags(write=False)
+    assert calculate_focus_metric(image) == 700
+    np.testing.assert_array_equal(image, original)
 
 
 def _autofocus_core() -> MagicMock:

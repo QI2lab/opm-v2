@@ -50,7 +50,10 @@ def _snap_autofocus_image(mmc: CMMCorePlus) -> np.ndarray:
 
 
 def calculate_focus_metric(image: np.ndarray) -> float:
-    """Calculate a maximum-intensity focus metric.
+    """Score a spatially supported peak without modifying the camera frame.
+
+    Mask low-intensity and saturated 16-bit pixels, then require support from
+    the four neighboring pixels to suppress isolated hot pixels.
 
     Parameters
     ----------
@@ -62,14 +65,9 @@ def calculate_focus_metric(image: np.ndarray) -> float:
     float
         Maximum filtered intensity.
     """
-    # calculate focus metric
-    image[image > 2**16 - 10] = 0
-    image[image < 100] = 0
+    valid_image = np.where((image >= 100) & (image <= 2**16 - 10), image, 0)
     kernel = [[0, 1, 0], [1, 1, 1], [0, 1, 0]]
-    focus_metric = np.max(ndimage.minimum_filter(image, footprint=kernel))
-
-    # return focus metric
-    return focus_metric
+    return float(np.max(ndimage.minimum_filter(valid_image, footprint=kernel)))
 
 
 def find_best_O3_focus_metric(
