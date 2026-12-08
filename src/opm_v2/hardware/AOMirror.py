@@ -151,7 +151,6 @@ class AOMirror:
         self.simulate = simulate
         self._haso_config_file_path = haso_config_file_path
         self._wfc_config_file_path = wfc_config_file_path
-        self._interaction_matrix_file_path = interaction_matrix_file_path
         self._system_flat_file_path = system_flat_file_path
         self._output_path = output_path
         self._ignored_modes = (

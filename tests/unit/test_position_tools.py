@@ -14,7 +14,6 @@ from opm_v2.utils.position_tools import (
     apply_oblique_scan_correction,
     cam2lab,
     compose_stage_positions,
-    covering_tile_origins,
     expand_stage_positions_for_depth,
     lab2cam,
     nearest_ao_grid_indices,
@@ -495,15 +494,12 @@ def test_oblique_scan_correction_preserves_lab_xy_across_tilted_z() -> None:
         assert float(lab_scan) == pytest.approx(position["lab_scan_um"])
 
 
-def test_mirror_tiling_uses_scan_plane_footprint() -> None:
-    """Keep the deskewed camera extent out of mirror scan-plane tiling."""
+def test_oblique_camera_extents_in_lab_coordinates() -> None:
+    """Check the independent scan and axial camera contributions."""
     scan_extent_um, z_extent_um = oblique_camera_extents_um(386, 0.115, 30.0)
 
     assert scan_extent_um == pytest.approx(38.44286767)
     assert z_extent_um == pytest.approx(22.195)
-    assert covering_tile_origins(0.0, 500.0, 200.0, 0.15) == pytest.approx(
-        [0.0, 170.0, 340.0]
-    )
 
 
 @pytest.mark.parametrize(

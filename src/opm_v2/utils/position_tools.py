@@ -347,40 +347,6 @@ def expand_stage_positions_for_depth(
     return expanded
 
 
-def covering_tile_origins(
-    start_um: float,
-    stop_um: float,
-    footprint_um: float,
-    overlap_fraction: float,
-) -> FloatArray:
-    """Return regular tile origins that cover an interval.
-
-    The footprint is expressed in reconstructed laboratory coordinates, not as
-    the raw hardware scan length.
-
-    Returns
-    -------
-    numpy.ndarray
-        Tile origins in ascending order, expressed in micrometers.
-
-    Raises
-    ------
-    ValueError
-        If the footprint or overlap fraction is invalid.
-    """
-    if footprint_um <= 0:
-        raise ValueError("Tile footprint must be positive")
-    if not 0 <= overlap_fraction < 1:
-        raise ValueError("Tile overlap must be in the range [0, 1)")
-    lower, upper = sorted((float(start_um), float(stop_um)))
-    distance = upper - lower
-    if distance <= footprint_um or np.isclose(distance, footprint_um):
-        return np.asarray([lower], dtype=float)
-    stride_um = footprint_um * (1.0 - overlap_fraction)
-    tile_count = _ceil_ratio(distance - footprint_um, stride_um) + 1
-    return lower + np.arange(tile_count, dtype=float) * stride_um
-
-
 def split_stage_scan_bounds(
     start_um: float,
     stop_um: float,
