@@ -787,10 +787,16 @@ class OpmDataHandler:
             return labels
         if axis == "p":
             positions = [Position(name=str(index)) for index in range(count)]
+            # Stage scans advance x_pos on every plane; the OME tile origin
+            # must remain anchored to the first plane at that position.
+            seen = set()
             for event in self._events:
                 if "p" not in event.index:
                     continue
                 index = int(event.index["p"])
+                if index in seen:
+                    continue
+                seen.add(index)
                 stage = event.metadata.get("Stage", {})
                 positions[index] = Position(
                     name=str(index),

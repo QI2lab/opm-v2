@@ -42,14 +42,14 @@ def test_opm_data_handler_round_trips_pixels_and_all_extra_metadata(
     index_sizes = {"t": 1, "p": 2, "c": 2, "z": 2}
     semantic_events = [
         MDAEvent(
-            index={"p": position, "c": channel},
+            index={"p": position, "c": channel, "z": plane},
             metadata={
                 "DAQ": {
                     "current_channel": ("405nm", "561nm")[channel],
                     "image_mirror_step_um": 1.5,
                 },
                 "Stage": {
-                    "x_pos": position * 10.0,
+                    "x_pos": position * 10.0 + plane * 1.5,
                     "y_pos": position * 20.0,
                     "z_pos": 3.0,
                 },
@@ -57,6 +57,7 @@ def test_opm_data_handler_round_trips_pixels_and_all_extra_metadata(
         )
         for position in range(2)
         for channel in range(2)
+        for plane in range(2)
     ]
     handler = OpmDataHandler(
         path=output,
