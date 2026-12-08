@@ -83,12 +83,20 @@ class _BoundedLivePreviewTimer(QObject):
     """Drain a finite camera-buffer snapshot on each live-preview tick."""
 
     def __init__(self, preview: NDVPreview) -> None:
+        """Attach a bounded timer filter to the supplied live-preview widget."""
         parent = preview if isinstance(preview, QObject) else None
         super().__init__(parent)
         self._preview = preview
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Replace the upstream unbounded live-buffer drain loop.
+
+        Parameters
+        ----------
+        watched : QObject
+            Object receiving the event.
+        event : QEvent
+            Qt event, handled only for the preview timer.
 
         Returns
         -------
@@ -139,6 +147,7 @@ def _initialize_camera_action_safely(action: QCoreAction) -> None:
     mmc = action.mmc
 
     def _on_load() -> None:
+        """Enable the action only when a camera is configured."""
         action.setEnabled(bool(mmc.getCameraDevice()))
 
     mmc.events.systemConfigurationLoaded.connect(_on_load)
@@ -156,6 +165,7 @@ def _initialize_live_action_safely(action: QCoreAction) -> None:
     _initialize_camera_action_safely(action)
 
     def _on_change() -> None:
+        """Reflect the current camera sequence state in the Live action."""
         action.setChecked(mmc.isSequenceRunning())
 
     mmc.events.sequenceAcquisitionStarted.connect(_on_change)
@@ -222,6 +232,11 @@ def _stage_explorer_display_footprint_w_h(
     footprint.  During an active mirror acquisition, physical stage X is replaced
     with the configured symmetric mirror sweep; physical stage Y still comes from
     the acquisition camera ROI.
+
+    Parameters
+    ----------
+    stage_explorer : StageExplorer
+        Explorer attached to the active OPM window.
 
     Returns
     -------
@@ -383,7 +398,13 @@ def _restore_coverslip_live_mode(stage_explorer: StageExplorer) -> None:
 
 
 def _start_coverslip_calibration(stage_explorer: StageExplorer) -> None:
-    """Begin point collection in the non-projection Standard live mode."""
+    """Begin point collection in the non-projection Standard live mode.
+
+    Parameters
+    ----------
+    stage_explorer : StageExplorer
+        Explorer attached to the active OPM window.
+    """
     controller = _stage_explorer_controller(stage_explorer)
     if controller is None:
         return
@@ -649,6 +670,11 @@ def _stage_explorer_channel_preset(mmc: CMMCorePlus) -> tuple[str, str]:
     channel group.  Prefer the designation when present, then fall back to the
     explicitly defined ``Channel`` group used by the Config Groups widget.
 
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Core providing the current channel configuration.
+
     Returns
     -------
     tuple[str, str]
@@ -681,6 +707,11 @@ def _stage_explorer_channel_preset(mmc: CMMCorePlus) -> tuple[str, str]:
 
 def _stage_explorer_blending_session_key(stage_explorer: StageExplorer) -> tuple:
     """Return settings that must remain compatible within one preview mosaic.
+
+    Parameters
+    ----------
+    stage_explorer : StageExplorer
+        Explorer attached to the active OPM window.
 
     Returns
     -------
@@ -797,7 +828,13 @@ def _stage_explorer_scratch_output(controller: OPMAppController) -> AcquisitionS
 
 
 def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
-    """Scan the selected ROI with the active Micro-Manager channel preset."""
+    """Scan the selected ROI with the active Micro-Manager channel preset.
+
+    Parameters
+    ----------
+    stage_explorer : StageExplorer
+        Explorer attached to the active OPM window.
+    """
     controller = _stage_explorer_controller(stage_explorer)
     if controller is None:
         return
@@ -864,7 +901,15 @@ def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
 def _connect_stage_explorer_to_mda(
     stage_explorer: StageExplorer | None = None, mda_widget: MDAWidget | None = None
 ) -> None:
-    """Configure one GUI-owned Stage Explorer through its public widget API."""
+    """Configure one GUI-owned Stage Explorer through its public widget API.
+
+    Parameters
+    ----------
+    stage_explorer : StageExplorer or None
+        Explorer to configure, if present.
+    mda_widget : MDAWidget or None
+        Acquisition widget receiving exported positions, if present.
+    """
     if stage_explorer is None or mda_widget is None:
         return
     if getattr(stage_explorer, "_opm_integration_configured", False):
@@ -910,6 +955,7 @@ def _connect_stage_explorer_to_mda(
     _install_stage_explorer_coverslip_controls(stage_explorer)
 
     def _on_send_to_mda(positions: list, clear: bool) -> None:
+        """Import exported positions, replacing the previous plan when requested."""
         if clear:
             mda_widget.stage_positions.setValue(positions)
         else:
@@ -1005,13 +1051,7 @@ def enhance_main_window(main_window: MicroManagerGUI) -> OPMSettingsV2:
 
 
 class ConfigStore:
-    """Provide a reloadable wrapper around an OPM JSON configuration.
-
-    Parameters
-    ----------
-    path : Path
-        Path to the JSON configuration file.
-    """
+    """Provide a reloadable wrapper around an OPM JSON configuration."""
 
     def __init__(self, path: Path) -> None:
         """Create a config store and immediately load the JSON file.
@@ -1061,11 +1101,19 @@ class _WindowCloseFilter(QObject):
     """Run OPM teardown before Micro-Manager resets its hardware core."""
 
     def __init__(self, controller: OPMAppController, parent: MicroManagerGUI) -> None:
+        """Parent the close filter to the window managed by the controller."""
         super().__init__(parent)
         self._controller = controller
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Defer a close event until any active acquisition stops safely.
+
+        Parameters
+        ----------
+        watched : QObject
+            Object receiving the event.
+        event : QEvent
+            Qt event to filter before window shutdown.
 
         Returns
         -------
@@ -1080,13 +1128,7 @@ class _WindowCloseFilter(QObject):
 
 
 class OPMAppController:
-    """Manage MMGUI, OPM hardware, live-state updates, and MDA execution.
-
-    Parameters
-    ----------
-    config_path : Path
-        Path to the OPM JSON configuration file.
-    """
+    """Manage MMGUI, OPM hardware, live-state updates, and MDA execution."""
 
     debug = staticmethod(partial(debug, enabled=DEBUGGING))
     info = staticmethod(info)
@@ -1461,7 +1503,19 @@ class OPMAppController:
         top: bool | None = None,
         left: bool | None = None,
     ) -> None:
-        """Mark or visit one camera-oriented bound using swapped stage axes."""
+        """Mark or visit one camera-oriented bound using swapped stage axes.
+
+        Parameters
+        ----------
+        bounds_control : widget
+            Grid bounds editor with mark/visit mode and four coordinate controls.
+        _checked : bool
+            Unused clicked signal argument.
+        top : bool or None
+            True selects top (physical X), False bottom, None leaves X unchanged.
+        left : bool or None
+            True selects left (physical Y), False right, None leaves Y unchanged.
+        """
         xy_stage = self.mmc.getXYStageDevice()
         current_x = float(self.mmc.getXPosition(xy_stage))
         current_y = float(self.mmc.getYPosition(xy_stage))
@@ -1906,7 +1960,14 @@ class OPMAppController:
         self._suspended_live_preview = preview
 
     def restore_live_preview_after_mda(self, force: bool = False) -> None:
-        """Reconnect a suspended live preview after the OPM MDA thread exits."""
+        """Reconnect a suspended live preview after the OPM MDA thread exits.
+
+        Parameters
+        ----------
+        force : bool
+            Restore controls immediately after a failed dispatch, without waiting
+            for an acquisition thread to start.
+        """
         if not force and (
             self._opm_mda_thread is None or self._opm_mda_thread.is_alive()
         ):
@@ -2195,7 +2256,13 @@ class OPMAppController:
         self.debug("AO MIRROR STATE UPDATED", f"Mirror state: {ao_mirror_state}")
 
     def setup_preview_mode_callback(self, *, require_channel: bool = False) -> None:
-        """Program the OPM NIDAQ waveform before continuous preview starts."""
+        """Program the OPM NIDAQ waveform before continuous preview starts.
+
+        Parameters
+        ----------
+        require_channel : bool
+            Raise RuntimeError rather than returning if no laser is enabled.
+        """
         # A stopped sequence may leave frames in MMCore's circular buffer.  If
         # retained, the GUI preview drains that backlog synchronously on restart.
         self.mmc.clearCircularBuffer()
@@ -2488,7 +2555,7 @@ class OPMAppController:
             acquisition can be built.
         """
         if optimize_now:
-            return setup_optimizenow(mmc=self.mmc, config=self.config)
+            return setup_optimizenow(self.config)
 
         if not output:
             return None, None

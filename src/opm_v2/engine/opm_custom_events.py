@@ -100,7 +100,20 @@ def _ao_channel_settings(config: dict) -> tuple[list[bool], list[float]]:
 
 
 def _ao_payload(config: dict, output_dir_path: Path | None = None) -> dict:
-    """Build the shared AO optimization and grid settings."""
+    """Build the shared AO optimization and grid settings.
+
+    Parameters
+    ----------
+    config : dict
+        OPM acquisition settings.
+    output_dir_path : Path or None
+        Optional AO output directory.
+
+    Returns
+    -------
+    dict
+        Shared AO event settings.
+    """
     ao_config = config["acq_config"]["AO"]
     channel_states, channel_powers = _ao_channel_settings(config)
     return {

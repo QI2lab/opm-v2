@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
-    from typing import Any
 
     from numpy.typing import NDArray
 
@@ -132,23 +131,21 @@ def debug(header: str, *lines: object) -> None:
 
 
 def stage_positions_from_grid(
-    mda_grid_plan: Any,
-    mda_z_plan: Any,
+    mda_grid_plan: dict,
+    mda_z_plan: dict | None,
     opm_mode: str,
     camera_crop_x: int,
     camera_crop_y: int,
     scan_range_um: float,
-    scan_axis_overlap: float | None = 0.2,
-    tile_axis_overlap: float | None = 0.2,
-    z_axis_overlap: float | None = 0.2,
+    scan_axis_overlap: float = 0.2,
+    tile_axis_overlap: float = 0.2,
+    z_axis_overlap: float = 0.2,
     angle_deg: float = 30.0,
-    coverslip_slope_x: float | None = 0,
-    coverslip_slope_y: float | None = 0,
+    coverslip_slope_x: float = 0,
+    coverslip_slope_y: float = 0,
     mmc: CMMCorePlus | None = None,
 ) -> list[dict]:
     """Generate stage positions from the active grid and Z plans.
-
-    TODO: Break up scans based on coverslip slope in each direction.
 
     Parameters
     ----------
@@ -164,17 +161,17 @@ def stage_positions_from_grid(
         Camera ROI height in pixels.
     scan_range_um : float
         Scan-axis range in micrometers.
-    scan_axis_overlap : Optional[float], optional
+    scan_axis_overlap : float
         Fractional scan-axis overlap.
-    tile_axis_overlap : Optional[float], optional
+    tile_axis_overlap : float
         Fractional tile-axis overlap.
-    z_axis_overlap : Optional[float], optional
+    z_axis_overlap : float
         Fractional Z-axis overlap.
     angle_deg : float, optional
         OPM sheet angle in degrees.
-    coverslip_slope_x : Optional[float], optional
+    coverslip_slope_x : float
         Coverslip slope along X.
-    coverslip_slope_y : Optional[float], optional
+    coverslip_slope_y : float
         Coverslip slope along Y.
     mmc : CMMCorePlus or None, optional
         Core that owns the active pixel-size configuration. Falls back to the
@@ -427,6 +424,27 @@ def stage_positions_from_position_plan(
 ) -> list[dict[str, float]]:
     """Generate projection or mirror positions from exported points and ROI regions.
 
+    Parameters
+    ----------
+    spatial_items : Sequence[SpatialItem]
+        Parsed literal positions and Stage Explorer regions in table order.
+    mda_z_plan : dict or None
+        Top-level useq Z plan; incompatible with exported regions.
+    opm_mode : str
+        Projection or mirror-like acquisition mode.
+    camera_crop_x, camera_crop_y : int
+        Camera width and height in pixels.
+    scan_range_um : float
+        Physical image-mirror sweep length in micrometers.
+    scan_axis_overlap, tile_axis_overlap, z_axis_overlap : float
+        Requested fractional overlaps (0 to 1) in each planning direction.
+    angle_deg : float
+        Calibrated oblique sheet angle.
+    coverslip_slope_x, coverslip_slope_y : float
+        Fallback dimensionless focus-surface slopes when no ROI plane exists.
+    mmc : CMMCorePlus or None
+        Core supplying pixel calibration and stage readback.
+
     Returns
     -------
     list[dict[str, float]]
@@ -546,6 +564,26 @@ def resolve_ao_spatial_geometry(
     Stage scans begin at each position; mirror and projection sweeps are
     centered there. Camera support extends half its calibrated scan extent
     beyond both ends. Requested bounds remain distinct from that support.
+
+    Parameters
+    ----------
+    stage_positions : list[dict[str, float]]
+        Resolved physical tile origins, with lab scan coordinates when available.
+    spatial_items : Sequence[SpatialItem]
+        Parsed requested positions or regions, before tile expansion.
+    mda_grid_plan : dict or None
+        Native absolute-grid bounds, when selected instead of regions.
+    opm_mode : str
+        Scan mode determining whether trajectories start at or center on tiles.
+    scan_displacement_um : float
+        Raw scan length in lab X micrometers.
+    camera_scan_extent_um, tile_width_um : float
+        Projected camera support along lab X and stage Y, in micrometers.
+
+    Returns
+    -------
+    dict
+        Requested bounds, commanded support, AO grid bounds, and per-tile footprints.
     """
     footprint_origins = stage_positions
     if opm_mode != "stage":
@@ -617,7 +655,17 @@ def resolve_ao_spatial_geometry(
 
 
 def configure_ao_grid_geometry(event: MDAEvent, geometry: dict, config: dict) -> None:
-    """Attach the same resolved spatial geometry used by preflight metadata."""
+    """Attach the same resolved spatial geometry used by preflight metadata.
+
+    Parameters
+    ----------
+    event : MDAEvent
+        AO grid action updated in place.
+    geometry : dict
+        Resolved grid and tile bounds.
+    config : dict
+        OPM calibration containing the angle and Z orientation.
+    """
     event.action.data["AO"].update(
         {
             "grid_bounds_um": geometry["grid_bounds_um"],
@@ -644,6 +692,19 @@ def resolved_spatial_plan_summary(
     The summary is built from the same parsed useq positions and AO grid helper
     used by acquisition execution.  It is suitable for both console preflight
     diagnostics and OME-Zarr global metadata.
+
+    Parameters
+    ----------
+    spatial_items : Sequence[SpatialItem]
+        Parsed requested positions and ROI planes.
+    stage_positions : list[dict[str, float]]
+        Final physical tile origins across depth layers.
+    ao_mode : str
+        Effective optimization schedule, after timing normalization.
+    config : dict
+        Acquisition settings and fallback coverslip slopes.
+    ao_geometry : dict or None
+        Resolved support and bounds; required for a grid AO schedule.
 
     Returns
     -------
@@ -797,7 +858,24 @@ def resolved_spatial_plan_summary(
 
 
 def get_sequence_plans(sequence: MDASequence) -> dict:
-    """Extract the active plans and parse spatial positions once."""
+    """Extract the active plans and parse spatial positions once.
+
+    Parameters
+    ----------
+    sequence : MDASequence
+        Native useq sequence from the MDA widget.
+
+    Returns
+    -------
+    dict
+        Serialized grid, time, and Z plans plus parsed spatial items. A top-level
+        absolute grid excludes synthetic positions.
+
+    Raises
+    ------
+    ValueError
+        If a native MDA grid and a nested Stage Explorer ROI grid are combined.
+    """
     if sequence.grid_plan is not None and any(
         position.sequence is not None and position.sequence.grid_plan is not None
         for position in sequence.stage_positions
@@ -833,7 +911,28 @@ def _resolve_image_positions(
     *,
     current_position: dict[str, float] | None = None,
 ) -> tuple[list[dict[str, float]], NDArray[np.float64]]:
-    """Resolve stationary/mirror-like tiles and expand the sample-depth plan."""
+    """Resolve stationary/mirror-like tiles and expand the sample-depth plan.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Core supplying pixel and stage geometry.
+    config : dict
+        OPM acquisition snapshot.
+    plans : dict
+        Native plans and parsed spatial items from get_sequence_plans.
+    camera_crop_x, camera_crop_y : int
+        Camera dimensions in pixels.
+    pixel_size_um : float
+        Sample-plane pixel calibration used for depth expansion.
+    current_position : dict[str, float] or None
+        Explicit anchor for an implicit-position timelapse.
+
+    Returns
+    -------
+    tuple[list[dict[str, float]], NDArray]
+        Depth-major physical tile origins and sample-depth slab origins.
+    """
     acq = config["acq_config"]
     positions = acq["Positions"]
     mode = acq["opm_mode"]
@@ -881,7 +980,28 @@ def _resolve_image_spatial_plan(
     pixel_size_um: float,
     ao_mode: str,
 ) -> tuple[list[dict], NDArray, dict, dict]:
-    """Resolve projection/mirror tiles and their shared AO geometry."""
+    """Resolve projection/mirror tiles and their shared AO geometry.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Core supplying stage and camera calibration.
+    config : dict
+        Acquisition settings.
+    plans : dict
+        Parsed native spatial and temporal plans.
+    camera_crop_x, camera_crop_y : int
+        Camera dimensions in pixels.
+    pixel_size_um : float
+        Pixel calibration in micrometers.
+    ao_mode : str
+        Effective AO schedule used in the summary.
+
+    Returns
+    -------
+    tuple[list[dict], NDArray, dict, dict]
+        Tile origins, sample-depth levels, AO geometry, and spatial-plan metadata.
+    """
     stage_positions, depths = _resolve_image_positions(
         mmc, config, plans, camera_crop_x, camera_crop_y, pixel_size_um
     )
@@ -910,7 +1030,22 @@ def _resolve_image_spatial_plan(
 def _timepoint_plan(
     time_plan: dict | None, fluidics_mode: str, *, default_interval: float = 0
 ) -> tuple[int, float]:
-    """Fluidics rounds replace the native time plan when selected."""
+    """Fluidics rounds replace the native time plan when selected.
+
+    Parameters
+    ----------
+    time_plan : dict or None
+        Serialized native useq interval and loop count.
+    fluidics_mode : str
+        None-equivalent 'none' or number of fluidics rounds.
+    default_interval : float
+        Interval in seconds when the native Time tab is inactive.
+
+    Returns
+    -------
+    tuple[int, float]
+        Effective loop count and interval in seconds.
+    """
     if fluidics_mode != "none":
         return int(fluidics_mode), 0
     if time_plan is not None:
@@ -919,7 +1054,18 @@ def _timepoint_plan(
 
 
 def _continuous_optimization_modes(ao_mode: str, o2o3_mode: str) -> tuple[str, str]:
-    """Move per-timepoint setup before a zero-interval image series."""
+    """Move per-timepoint setup before a zero-interval image series.
+
+    Parameters
+    ----------
+    ao_mode, o2o3_mode : str
+        Requested optimization and autofocus schedules.
+
+    Returns
+    -------
+    tuple[str, str]
+        Effective schedules with per-timepoint work moved before a continuous series.
+    """
     if "timepoint" in ao_mode:
         ao_mode = "grid at start" if "grid" in ao_mode else "once at start"
         warning("AO MODE UPDATED", "Zero interval selected; running AO at start.")
@@ -944,6 +1090,19 @@ def apply_opm_sample_depth_plan(
     The OPM widget owns this depth plan.  Native MDA Z plans retain their
     existing behavior when the OPM depth controls are both zero, but combining
     the two plans is rejected because their reference frames are different.
+
+    Parameters
+    ----------
+    stage_positions : list[dict[str, float]]
+        Base physical positions, before coverslip-relative depth expansion.
+    config : dict
+        Depth bounds, fractional overlap, angle, orientation, and focus slopes.
+    camera_crop_y : int
+        Camera height in pixels determining axial support.
+    pixel_size_um : float
+        Sample-plane pixel size in micrometers.
+    mda_z_plan : dict or None
+        Native Z plan; mutually exclusive with nonzero OPM depth settings.
 
     Returns
     -------
@@ -1136,7 +1295,28 @@ def _imaging_daq_event(
     interleaved: bool,
     **mirror_geometry: float,
 ) -> MDAEvent:
-    """Build the DAQ event from the shared imaging settings and scan geometry."""
+    """Build the DAQ event from the shared imaging settings and scan geometry.
+
+    Parameters
+    ----------
+    mode : str
+        Physical DAQ waveform mode.
+    config : dict
+        Camera ROI, laser blanking, and detector settings.
+    channel_plan : dict
+        Resolved physical channel states, exposures, and powers.
+    camera_crop_y : int
+        Camera height for the selected scan mode, in pixels.
+    interleaved : bool
+        Whether channels are clocked within a camera scan cycle.
+    **mirror_geometry : float
+        Mirror sweep and step lengths in micrometers, when applicable.
+
+    Returns
+    -------
+    MDAEvent
+        DAQ action containing laser and camera settings.
+    """
     acq = config["acq_config"]
     roi = acq["camera_roi"]
     return create_daq_event(
@@ -1165,7 +1345,34 @@ def create_zarr_handler(
     max_time_chunk_size: int = 1,
     time_chunk_concurrency: int | None = None,
 ) -> OpmDataHandler:
-    """Create the Zarr writer and publish its acquisition manifest."""
+    """Create the Zarr writer and publish its acquisition manifest.
+
+    Parameters
+    ----------
+    output : Path
+        Destination ending in .zarr.
+    index_sizes : dict
+        Planned extents of the indexed acquisition axes.
+    events : list[MDAEvent]
+        Final ordered event plan including camera metadata.
+    config : dict
+        Acquisition configuration snapshot.
+    spatial_plan : dict
+        Resolved spatial-plan metadata saved with the data.
+    pixel_size_um : float
+        Physical camera pixel size in micrometers.
+    acquisition_order : tuple[str, ...] or None
+        Arrival order of indexed frames; defaults to index_sizes order.
+    max_time_chunk_size : int
+        Upper bound on adjacent timepoints per storage chunk.
+    time_chunk_concurrency : int or None
+        Concurrent time chunks used to calculate the writer's memory budget.
+
+    Returns
+    -------
+    OpmDataHandler
+        TensorStore-backed writer with its published live-processing manifest.
+    """
     output = Path(output)
     if not output.name.endswith(".zarr"):
         raise ValueError("Default handler selected, modify save path!")
@@ -1234,6 +1441,15 @@ class AOEventScheduler:
     """Schedule AO optimizations and saved corrections for spatial acquisitions."""
 
     def __init__(self, config: dict, output: Path) -> None:
+        """Initialize the AO schedule and its reusable event template.
+
+        Parameters
+        ----------
+        config : dict
+            Acquisition configuration, including AO mode and timepoint cadence.
+        output : Path
+            Acquisition data path; AO results use a sibling directory.
+        """
         self.ao_mode = config["acq_config"]["AO"]["ao_mode"]
         self._projection = config["acq_config"]["opm_mode"] == "projection"
         self._interval = 6 if self._projection else 1
@@ -1255,7 +1471,17 @@ class AOEventScheduler:
     def set_positions(
         self, stage_positions: list[dict], geometry: dict, config: dict
     ) -> None:
-        """Bind the AO template to the resolved physical tile geometry."""
+        """Bind the AO template to the resolved physical tile geometry.
+
+        Parameters
+        ----------
+        stage_positions : list[dict]
+            Final physical positions in acquisition order.
+        geometry : dict
+            Resolved AO grid and tile footprints.
+        config : dict
+            Calibrated OPM angle and orientation.
+        """
         self._stage_positions = stage_positions
         if self._event is None:
             return
@@ -1270,12 +1496,26 @@ class AOEventScheduler:
         AOMirror.instance().n_positions = len(stage_positions)
 
     def append_start(self, events: list[MDAEvent]) -> None:
-        """Append a single starting optimization unless mapping per Z level."""
+        """Append a single starting optimization unless mapping per Z level.
+
+        Parameters
+        ----------
+        events : list[MDAEvent]
+            Event list extended in place.
+        """
         if self.ao_mode in ("once at start", "grid at start") and not self._z_groups:
             events.append(self._event.model_copy(deep=True))
 
     def append_timepoint_event(self, events: list[MDAEvent], time_idx: int) -> None:
-        """Append an optimization at the configured timepoint cadence."""
+        """Append an optimization at the configured timepoint cadence.
+
+        Parameters
+        ----------
+        events : list[MDAEvent]
+            Event list extended in place.
+        time_idx : int
+            Zero-based timepoint used for cadence and result directory.
+        """
         if (
             self.ao_mode not in ("at timepoints", "grid at timepoints")
             or self._z_groups
@@ -1296,7 +1536,20 @@ class AOEventScheduler:
     def append_grid_for_position(
         self, events: list[MDAEvent], time_idx: int, pos_idx: int
     ) -> bool:
-        """Map the current Z level at its first position when due."""
+        """Map the current Z level at its first position when due.
+
+        Parameters
+        ----------
+        events : list[MDAEvent]
+            Event list extended in place.
+        time_idx, pos_idx : int
+            Zero-based timepoint and global physical position index.
+
+        Returns
+        -------
+        bool
+            Whether a new coarse-grid optimization was appended.
+        """
         if pos_idx not in self._z_groups:
             return False
         if self.ao_mode == "grid at start" and time_idx != 0:
@@ -1320,7 +1573,15 @@ class AOEventScheduler:
         return True
 
     def append_position_update(self, events: list[MDAEvent], pos_idx: int) -> None:
-        """Apply the stored correction for the current tile or a shared correction."""
+        """Apply the stored correction for the current tile or a shared correction.
+
+        Parameters
+        ----------
+        events : list[MDAEvent]
+            Event list extended in place.
+        pos_idx : int
+            Global physical position index; shared corrections use index zero.
+        """
         event = self._event.model_copy(deep=True)
         payload = event.action.data["AO"]
         if "grid" in self.ao_mode:
@@ -1339,7 +1600,17 @@ class AOEventScheduler:
         pos_idx: int,
         autofocus_event: MDAEvent | None,
     ) -> None:
-        """Schedule tile corrections and focus in the scan mode's command order."""
+        """Schedule tile corrections and focus in the scan mode's command order.
+
+        Parameters
+        ----------
+        events : list[MDAEvent]
+            Event list extended in physical command order.
+        time_idx, pos_idx : int
+            Zero-based timepoint and position index.
+        autofocus_event : MDAEvent or None
+            Optional focus action required at this tile.
+        """
         if not self._projection and (
             "start" in self.ao_mode
             or self.ao_mode in ("at timepoints", "grid at timepoints")
@@ -1376,7 +1647,25 @@ def _append_scan_timepoint_events(
     fluidics_mode: str,
     o2o3_mode: str,
 ) -> None:
-    """Schedule common mirror/stage setup in physical command order."""
+    """Schedule common mirror/stage setup in physical command order.
+
+    Parameters
+    ----------
+    events : list[MDAEvent]
+        Event list extended in place.
+    ao_scheduler : AOEventScheduler
+        Effective AO timing and retained-correction schedule.
+    first_position : dict
+        Physical XYZ origin of the first tile.
+    autofocus_event : MDAEvent or None
+        Prepared O2-O3 action when focus is enabled.
+    time_idx, n_time_steps : int
+        Current zero-based timepoint and total count.
+    time_interval : float
+        Native interval in seconds.
+    fluidics_mode, o2o3_mode : str
+        Effective fluidics and autofocus schedules.
+    """
     if fluidics_mode != "none" and time_idx != 0:
         events.append(create_fluidics_event(n_time_steps, time_idx))
     if time_idx == 0:
@@ -1404,6 +1693,11 @@ def stage_position_z_groups(
     logical Z level.  Coverslip correction may give tiles within one level
     different physical Z coordinates, so grouping on unique Z values would
     incorrectly split a sloped level.
+
+    Parameters
+    ----------
+    stage_positions : list[dict[str, float]]
+        Resolved depth-major physical positions, with lab-frame lateral IDs.
 
     Returns
     -------
@@ -1442,6 +1736,13 @@ def annotate_ao_positions(
 
     Use the planner's depth-major tile order, including lab-frame scan positions,
     so a physical X shift with depth does not change a tile's identity.
+
+    Parameters
+    ----------
+    events : list[MDAEvent]
+        Planned events; AO payloads are updated in place.
+    stage_positions : list[dict[str, float]]
+        Depth-major physical tile origins used to assign logical IDs.
     """
     locations = {
         pos_idx: (z_idx, lateral_idx)
@@ -1469,7 +1770,35 @@ def create_opm_image_events(
     mirror_step: float | None = None,
     is_excess_image: bool = False,
 ) -> Iterator[MDAEvent]:
-    """Describe every channel at one plane using its DAQ configuration."""
+    """Yield one camera event per active acquisition channel at a plane.
+
+    Parameters
+    ----------
+    index : dict[str, int]
+        Time, position, and optional scan-plane indices; channels are generated
+        in physical DAQ order.
+    config : dict
+        OPM geometry, scan settings, and camera calibration.
+    stage_position : dict
+        Physical XYZ command and optional lab-frame/depth references.
+    daq_event : MDAEvent
+        DAQ action that defines the active camera and laser settings.
+    channel_plan : dict
+        Active stored-channel labels and physical channel indices.
+    camera_conversion : tuple[float, float]
+        Camera offset and electron-to-ADU calibration.
+    mirror_voltage : float or None
+        Held image-galvo voltage for a timelapse plane.
+    mirror_step : float or None
+        Image-galvo scan step in micrometers.
+    is_excess_image : bool
+        Mark stage-scan frames outside the retained reconstruction interval.
+
+    Yields
+    ------
+    MDAEvent
+        Indexed camera event with independent metadata and resolved exposure.
+    """
     daq = daq_event.action.data["DAQ"]
     camera = daq_event.action.data["Camera"]
     daq_mode = daq["mode"]
@@ -1577,17 +1906,14 @@ def _configured_autofocus_event(config: dict) -> MDAEvent:
 
 
 def setup_optimizenow(
-    mmc: CMMCorePlus,
     config: dict,
 ) -> tuple[list[MDAEvent], None]:
     """Build immediate AO optimization or O2/O3 autofocus events.
 
     Parameters
     ----------
-    mmc : CMMCorePlus
-        Active Micro-Manager core.
     config : dict
-        OPM configuration loaded from disk.
+        OPM configuration snapshot, including the AO output directory.
 
     Returns
     -------
@@ -1621,7 +1947,30 @@ def setup_timelapse(
     sequence: MDASequence,
     output: Path,
 ) -> tuple[list[MDAEvent], OpmDataHandler]:
-    """Plan plane-major (p/z/t/c) timelapses; zero interval allows only initial setup."""
+    """Plan plane-major (p/z/t/c) timelapses; zero interval excludes per-timepoint AO and autofocus.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Shared core used for camera calibration and physical stage settings.
+    config : dict
+        OPM acquisition configuration snapshot.
+    sequence : MDASequence
+        Native useq spatial and time plans selected in the GUI.
+    output : Path
+        Destination OME-Zarr path.
+
+    Returns
+    -------
+    tuple[list[MDAEvent], OpmDataHandler]
+        Ordered custom and camera events, and the indexed acquisition writer.
+
+    Raises
+    ------
+    ValueError
+        If fluidics rounds are enabled, the time plan is missing, or spatial
+        planning yields no positions.
+    """
     debug("SETUP TIMELAPSE", "Setting up a timelapse acquisition.")
 
     OPMdaq_setup = OPMNIDAQ.instance()
@@ -1894,7 +2243,24 @@ def setup_projection(
     sequence: MDASequence,
     output: Path,
 ) -> tuple[list[MDAEvent], OpmDataHandler]:
-    """Plan t/p/c projection acquisitions from resolved spatial tiles."""
+    """Plan t/p/c projection acquisitions from resolved spatial tiles.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Shared core used for camera calibration and physical stage settings.
+    config : dict
+        OPM acquisition configuration snapshot.
+    sequence : MDASequence
+        Native useq spatial and time plans selected in the GUI.
+    output : Path
+        Destination OME-Zarr path.
+
+    Returns
+    -------
+    tuple[list[MDAEvent], OpmDataHandler]
+        Ordered custom and camera events, and the indexed acquisition writer.
+    """
     AOmirror_setup = AOMirror.instance()
 
     acq_config = config["acq_config"]
@@ -2067,7 +2433,24 @@ def setup_mirrorscan(
     sequence: MDASequence,
     output: Path,
 ) -> tuple[list[MDAEvent], OpmDataHandler]:
-    """Plan t/p/z/c mirror scans, using 2D DAQ mode for zero sweep."""
+    """Plan t/p/z/c mirror scans, using 2D DAQ mode for zero sweep.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Shared core used for camera calibration and physical stage settings.
+    config : dict
+        OPM acquisition configuration snapshot.
+    sequence : MDASequence
+        Native useq spatial and time plans selected in the GUI.
+    output : Path
+        Destination OME-Zarr path.
+
+    Returns
+    -------
+    tuple[list[MDAEvent], OpmDataHandler]
+        Ordered custom and camera events, and the indexed acquisition writer.
+    """
     OPMdaq_setup = OPMNIDAQ.instance()
 
     acq_config = config["acq_config"]
@@ -2257,7 +2640,30 @@ def setup_stagescan(
     sequence: MDASequence,
     output: Path,
 ) -> tuple[list[MDAEvent], OpmDataHandler]:
-    """Plan t/p/z/c ASI scans from physical-X trajectories and Y/Z tiles."""
+    """Plan t/p/z/c ASI scans from physical-X trajectories and Y/Z tiles.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Shared core used for camera calibration and physical stage settings.
+    config : dict
+        OPM acquisition configuration snapshot.
+    sequence : MDASequence
+        Native useq spatial and time plans selected in the GUI.
+    output : Path
+        Destination OME-Zarr path.
+
+    Returns
+    -------
+    tuple[list[MDAEvent], OpmDataHandler]
+        Ordered custom and camera events, and the indexed acquisition writer.
+
+    Raises
+    ------
+    ValueError
+        If the spatial plan does not define a nonzero scan span, specifies
+        multiple ROI regions, or combines an ROI with a native Z plan.
+    """
     acq_config = config["acq_config"]
     daq_config = acq_config["DAQ"]
     positions_config = acq_config["Positions"]
@@ -2806,17 +3212,7 @@ def setup_stagescan(
 
 
 class OPMEventBuilder:
-    """Build events with the mode-specific setup functions.
-
-    Parameters
-    ----------
-    mmc : CMMCorePlus
-        Active Micro-Manager core.
-    config : dict
-        OPM configuration.
-    sequence : MDASequence
-        Sequence from the MDA widget.
-    """
+    """Build events with the mode-specific setup functions."""
 
     def __init__(self, mmc: CMMCorePlus, config: dict, sequence: MDASequence) -> None:
         """Initialize an OPM event builder.
