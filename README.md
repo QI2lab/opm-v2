@@ -141,10 +141,10 @@ one region per acquisition and keeps full scan segments that intersect it.
 Stage Explorer's **Scan** action supports polygon previews. See
 [AO grid geometry](docs/ao_grid_geometry.md) for grid placement and tile assignment.
 
-Native Z bounds are supported only as absolute top/bottom bounds of a top-level
-grid. Use OPM sample-depth settings for positions, exported regions, or relative
-depths; do not combine the two depth plans. Projection uses the native bottom
-plane; use OPM depth settings for additional slabs.
+The native Z tab exposes absolute top/bottom bounds for a top-level grid. OPM
+sets slab spacing and order. Use OPM sample-depth settings for positions,
+exported regions, or relative depths; do not combine the two depth plans.
+Projection uses the native bottom plane; use OPM depth settings for additional slabs.
 
 ## Laser channels
 

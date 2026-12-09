@@ -1264,6 +1264,7 @@ class OPMAppController:
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
             header.setMinimumSectionSize(75)
         self.disable_native_mda_channels()
+        self.configure_absolute_mda_z_bounds()
         self.configure_transposed_mda_grid_bounds()
 
         if DEBUGGING:
@@ -1447,6 +1448,29 @@ class OPMAppController:
             channel_checkbox.setChecked(False)
             channel_checkbox.setEnabled(False)
             channel_checkbox.setToolTip(explanation)
+
+    def configure_absolute_mda_z_bounds(self) -> None:
+        """Expose only native absolute Z bounds; OPM owns the slab spacing."""
+        z_plan = self.mda_widget.z_plan
+        z_plan.setMode("top_bottom")
+        z_plan.setGoUp(True)
+        for button in (z_plan._btn_range, z_plan._button_above_below):
+            button.hide()
+            button.setEnabled(False)
+        explanation = (
+            "OPM determines slab spacing and order from the acquisition geometry."
+        )
+        for control in (
+            z_plan.step,
+            z_plan.steps,
+            z_plan._use_suggested_btn,
+            *z_plan._direction_group.buttons(),
+        ):
+            control.setEnabled(False)
+            control.setToolTip(explanation)
+        z_plan.setToolTip(
+            "Absolute top/bottom bounds of a top-level grid. " + explanation
+        )
 
     def configure_transposed_mda_grid_bounds(self) -> None:
         """Map camera-oriented grid controls onto the physical XY stage axes."""

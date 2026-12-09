@@ -14,7 +14,7 @@ from pymmcore_gui._qt.QtCore import QEvent, Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
 from tests._fixtures import hold_exposure, load_demo_live_controls, wait_for_acquisition
-from useq import GridFromPolygon, MDASequence
+from useq import GridFromEdges, GridFromPolygon, MDASequence, ZTopBottom
 
 from opm_v2._app import (
     LIVE_DISPLAY_INTERVAL_MS,
@@ -61,6 +61,46 @@ def test_camera_crop_virtual_device_declares_all_five_states() -> None:
     assert "Property,ImageCameraCrop,Number of positions,5" in config_lines
     assert len(position_lines) == 5
     assert position_lines[0] == "Label,ImageCameraCrop,0,128"
+
+
+def test_native_z_widget_exposes_only_supported_absolute_bounds(
+    mock_app, opm_config_factory, qtbot
+):
+    """Retain upstream absolute bounds without offering ignored Z controls."""
+    controller, _ = mock_app(opm_config_factory(mode="stage"))
+    widget = controller.mda_widget
+    z_plan = widget.z_plan
+    assert z_plan.mode() is z_plan.Mode.TOP_BOTTOM
+    widget.setValue(
+        MDASequence(
+            grid_plan=GridFromEdges(top=4, bottom=0, left=0, right=0),
+            z_plan=ZTopBottom(top=19, bottom=7, step=1),
+        )
+    )
+    widget.tab_wdg.setCurrentWidget(z_plan)
+    assert z_plan.top.isEnabled() and z_plan.bottom.isEnabled()
+    assert z_plan._btn_range.isHidden() and z_plan._button_above_below.isHidden()
+    assert (
+        not z_plan._btn_range.isEnabled() and not z_plan._button_above_below.isEnabled()
+    )
+    assert all(
+        not control.isEnabled()
+        for control in (
+            z_plan.step,
+            z_plan.steps,
+            z_plan._use_suggested_btn,
+            *z_plan._direction_group.buttons(),
+        )
+    )
+    controller.mmc.setZPosition(20)
+    controller.mmc.waitForSystem()
+    qtbot.mouseClick(z_plan.top_btn.mark, Qt.MouseButton.LeftButton)
+    value = widget.value().z_plan
+    assert isinstance(value, ZTopBottom)
+    assert (value.bottom, value.top) == (7, 20)
+    qtbot.mouseClick(z_plan.bottom_btn.visit, Qt.MouseButton.LeftButton)
+    controller.mmc.waitForSystem()
+    assert controller.mmc.getZPosition() == pytest.approx(7)
 
 
 @pytest.mark.parametrize("positions_selected", [False, True])
