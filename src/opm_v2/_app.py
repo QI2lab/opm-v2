@@ -1341,6 +1341,9 @@ class OPMAppController:
                     self.mmc.stopSequenceAcquisition,
                 )
                 self._cleanup("clear camera buffer", self.mmc.clearCircularBuffer)
+            viewer_cleanup = getattr(self.win, "_opm_acquisition_viewer_cleanup", None)
+            if viewer_cleanup is not None:
+                self._cleanup("release acquisition viewers", viewer_cleanup.dispose_all)
             if self.data_handler is not None:
                 if self._opm_mda_thread is not None:
                     self._cleanup(
@@ -1954,6 +1957,9 @@ class OPMAppController:
                 self.data_handler.finalize_pending()
             except Exception as exc:
                 self.warning("ACQUISITION FINALIZATION FAILED", str(exc))
+            # A short acquisition may finish before the writer's first frame.
+            if self.data_handler.get_preview_state()[0] > self._opm_preview_last_frame:
+                self.sync_opm_mda_preview(force=True)
 
         preview = self._suspended_live_preview
         if preview is not None:

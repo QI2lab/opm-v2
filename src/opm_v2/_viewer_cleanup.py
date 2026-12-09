@@ -40,7 +40,7 @@ class AcquisitionViewerCleanup(QObject):
         self._manager = window._viewers_manager
         self._viewers: dict[CDockWidget, _ViewerResources] = {}
         self._manager.mdaViewerCreated.connect(self._on_viewer_created)
-        window.destroyed.connect(self._dispose_all)
+        window.destroyed.connect(self.dispose_all)
         for uid, viewer in self._manager._seq_viewers.items():
             self._track_viewer(viewer, uid)
 
@@ -83,8 +83,8 @@ class AcquisitionViewerCleanup(QObject):
         if isinstance(dock := self.sender(), CDockWidget):
             self._dispose(dock)
 
-    def _dispose_all(self) -> None:
-        """Release open acquisition viewers when the window is destroyed."""
+    def dispose_all(self) -> None:
+        """Release open acquisition viewers before their Qt widgets are destroyed."""
         for dock in list(self._viewers):
             self._dispose(dock)
 

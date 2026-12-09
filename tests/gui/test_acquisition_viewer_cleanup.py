@@ -4,10 +4,40 @@ from __future__ import annotations
 
 import pytest
 from pymmcore_gui._qt.QtCore import QAbstractEventDispatcher
-from tests._fixtures import wait_for_worker_cleanup
-from useq import MDASequence
+from tests._fixtures import run_saved_acquisition, wait_for_worker_cleanup
+from useq import GridFromEdges, MDASequence
 
 from opm_v2._app import launch_opm_app
+
+
+def test_window_close_releases_open_acquisition_viewer(
+    mock_app, mock_microscope, opm_config_factory, workspace_tmp_path, qtbot
+):
+    """Release the acquisition viewer while its Qt objects are still alive."""
+    controller, _ = mock_app(
+        opm_config_factory(mode="stage", camera_shape=(32, 16), scan_range_um=4)
+    )
+    mock_microscope(controller)
+    run_saved_acquisition(
+        controller,
+        qtbot,
+        MDASequence(grid_plan=GridFromEdges(top=4, bottom=0, left=0, right=0)),
+        workspace_tmp_path / "open_viewer.ome.zarr",
+    )
+    window = controller.win
+    manager = window._viewers_manager
+    viewer = manager._active_mda_viewer
+    assert viewer.data_wrapper is not None
+
+    assert window.close()
+
+    assert controller._shutdown_complete
+    assert not window._opm_acquisition_viewer_cleanup._viewers
+    assert viewer.data_wrapper is None
+    assert not viewer._futures
+    assert len(manager) == 0
+    assert manager._active_mda_viewer is None
+    assert manager._view is None
 
 
 @pytest.mark.parametrize("close_during_acquisition", [False, True])
