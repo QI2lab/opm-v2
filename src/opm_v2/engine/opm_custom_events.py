@@ -54,7 +54,7 @@ def _custom_event(
     data: Mapping[str, Any],
     **event_fields: Any,
 ) -> MDAEvent:
-    """Wrap an OPM payload in a useq custom action."""
+    """Wrap named action data, forwarding event_fields to the useq MDAEvent."""
     return MDAEvent(
         action=CustomAction(name=name, data=dict(data)),
         **event_fields,
@@ -62,7 +62,27 @@ def _custom_event(
 
 
 def _ao_camera_payload(config: dict, ao: dict, pixel_size_um: float) -> dict:
-    """Resolve the AO camera ROI using the active microscope calibration."""
+    """Resolve the AO camera settings from the imaging center and AO scan mode.
+
+    Parameters
+    ----------
+    config : dict
+        Configuration containing the imaging ROI.
+    ao : dict
+        AO exposure and sweep settings.
+    pixel_size_um : float
+        Active sample-plane pixel size used for the projection crop.
+
+    Returns
+    -------
+    dict
+        Exposure in milliseconds and camera ROI as pixel (x, y, width, height).
+
+    Raises
+    ------
+    ValueError
+        If the AO scan mode is neither 2D nor projection.
+    """
     roi = config["acq_config"]["camera_roi"]
     daq_mode = ao["daq_mode"]
     if daq_mode == "2d":
@@ -82,7 +102,7 @@ def _ao_camera_payload(config: dict, ao: dict, pixel_size_um: float) -> dict:
 
 
 def _ao_channel_settings(config: dict) -> tuple[list[bool], list[float]]:
-    """Select the AO laser and its configured power."""
+    """Return enabled-line flags and powers in the configured physical laser order."""
     ao_config = config["acq_config"]["AO"]
     channel_ids = config["OPM"]["channel_ids"]
     active_channel_id = ao_config["active_channel_id"]
@@ -282,7 +302,7 @@ def create_ao_mirror_update_event(
 
 
 def create_o2o3_autofocus_event(
-    exposure_ms: int,
+    exposure_ms: float,
     camera_center: Sequence[int],
     camera_crop: Sequence[int],
     camera_id: str,
@@ -291,12 +311,12 @@ def create_o2o3_autofocus_event(
 
     Parameters
     ----------
-    exposure_ms : int
+    exposure_ms : float
         Autofocus exposure in milliseconds.
     camera_center : Sequence[int]
-        Camera ROI center.
+        Camera ROI center in X/Y pixels.
     camera_crop : Sequence[int]
-        Camera ROI width and height.
+        Camera ROI width and height in pixels.
     camera_id : str
         Active Micro-Manager camera device label.
 

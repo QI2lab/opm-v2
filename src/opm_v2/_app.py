@@ -298,13 +298,7 @@ def _refresh_stage_explorer_display_footprint(stage_explorer: StageExplorer) -> 
 def _position_with_coverslip_plane(
     position: useq.AbsolutePosition, plane: CoverslipPlane | None
 ) -> useq.AbsolutePosition:
-    """Attach a selected ROI's coverslip plane to its nested sequence.
-
-    Returns
-    -------
-    useq.AbsolutePosition
-        Position carrying the plane in nested sequence metadata.
-    """
+    """Copy the position with plane in nested sequence metadata, if supplied."""
     if plane is None:
         return position
     sequence = position.sequence or useq.MDASequence()
@@ -318,13 +312,7 @@ def _position_with_coverslip_plane(
 def _position_on_coverslip_plane(
     position: useq.AbsolutePosition, plane: CoverslipPlane | None
 ) -> useq.AbsolutePosition:
-    """Apply a plane directly to an exported literal XY position.
-
-    Returns
-    -------
-    useq.AbsolutePosition
-        Position with its predicted Z coordinate.
-    """
+    """Copy the position with Z evaluated on plane when both XY and plane exist."""
     if plane is None or position.x is None or position.y is None:
         return position
     return position.model_copy(update={"z": plane.z_at(position.x, position.y)})
@@ -333,13 +321,7 @@ def _position_on_coverslip_plane(
 def _stage_explorer_controller(
     stage_explorer: StageExplorer,
 ) -> OPMAppController | None:
-    """Return the OPM controller attached to a Stage Explorer instance.
-
-    Returns
-    -------
-    OPMAppController or None
-        Attached application controller when available.
-    """
+    """Return the Explorer's or its window's OPM controller, if attached."""
     return getattr(stage_explorer, "_opm_controller", None) or getattr(
         stage_explorer.window(), "opm_controller", None
     )
@@ -348,13 +330,7 @@ def _stage_explorer_controller(
 def _coverslip_planes_by_roi(
     stage_explorer: StageExplorer,
 ) -> WeakKeyDictionary[object, CoverslipPlane]:
-    """Return Explorer-owned calibration state keyed by upstream ROI identity.
-
-    Returns
-    -------
-    WeakKeyDictionary
-        Coverslip planes associated with live upstream ROI objects.
-    """
+    """Return the Explorer's calibration map, weakly keyed by ROI objects."""
     planes = getattr(stage_explorer, "_opm_coverslip_planes_by_roi", None)
     if planes is None:
         planes = WeakKeyDictionary()
@@ -365,13 +341,7 @@ def _coverslip_planes_by_roi(
 def _coverslip_plane_for_roi(
     stage_explorer: StageExplorer, roi: ROI
 ) -> CoverslipPlane | None:
-    """Return the plane calibrated for one Stage Explorer ROI.
-
-    Returns
-    -------
-    CoverslipPlane or None
-        Plane associated with the ROI, when it has been calibrated.
-    """
+    """Return the ROI's calibrated plane, or None before calibration."""
     return _coverslip_planes_by_roi(stage_explorer).get(roi)
 
 
@@ -569,12 +539,7 @@ def _configure_live_preview(preview_dock: CDockWidget | None) -> None:
 def _stage_explorer_region_position(
     stage_explorer: StageExplorer, roi: ROI
 ) -> useq.AbsolutePosition:
-    """Return one selected ROI as a physical Stage Explorer region.
-
-    Returns
-    -------
-    useq.AbsolutePosition
-        Position containing the selected ROI grid.
+    """Export roi as a nested physical grid at the current sample Z.
 
     Raises
     ------
@@ -600,12 +565,10 @@ def _stage_explorer_region_position(
 def _transform_stage_explorer_position(
     position: useq.AbsolutePosition, roi: ROI, *, stage_explorer: StageExplorer
 ) -> useq.AbsolutePosition:
-    """Apply an ROI's OPM coverslip model to a generic widget position.
+    """Apply the Explorer's calibrated plane for roi to an exported position.
 
-    Returns
-    -------
-    useq.AbsolutePosition
-        Position with the selected ROI's coverslip model applied.
+    Preserve the plane in nested grid metadata for ROI exports; evaluate Z
+    directly for literal positions. Return the original position without a plane.
     """
     plane = _coverslip_plane_for_roi(stage_explorer, roi)
     if position.sequence and position.sequence.grid_plan:

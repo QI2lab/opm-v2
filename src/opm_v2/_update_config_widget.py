@@ -840,7 +840,7 @@ class OPMSettingsV2(QWidget):
     def _sync_power_slider(
         spinbox: QDoubleSpinBox, slider: QSlider, *_: object
     ) -> None:
-        """Move an integer slider without rounding the stored laser power."""
+        """Copy rounded spinbox power to the slider without emitting slider signals."""
         with QSignalBlocker(slider):
             slider.setValue(round(spinbox.value()))
 

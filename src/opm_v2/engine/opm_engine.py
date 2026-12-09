@@ -506,7 +506,7 @@ class OPMEngineV2(MDAEngine):
 
     @contextmanager
     def _temporary_xy_stage_timeout(self, timeout_ms: int) -> Iterator[None]:
-        """Temporarily override only the XY-stage wait timeout."""
+        """Temporarily set the XY wait timeout in ms, then restore the prior setting."""
         xy_stage = self.mmcore.getXYStageDevice()
         if self.simulate_hardware or not xy_stage:
             yield
@@ -1175,8 +1175,7 @@ class OPMEngineV2(MDAEngine):
                 f"requested speed: {scanaxis_speed}",
             )
 
-        # Match the working main-branch order: program DAQ, ROI, and
-        # exposure first, then arm the camera for the ASI start pulse.
+        # Program DAQ, ROI and exposure before arming the ASI-triggered camera.
         self.configure_stage_camera_trigger()
         self._pending_stage_scan_progress = (
             dict(stage_scan_progress)

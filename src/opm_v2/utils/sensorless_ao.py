@@ -1,9 +1,4 @@
-"""
-Sensorless adaptive optics and tools.
-
-2024/12 DPS: initial work
-2025/09/05 SJS: updates to synchronize with opm_custom_events and opm_config
-"""
+"""Optimize and evaluate sensorless adaptive-optics corrections."""
 
 from __future__ import annotations
 
@@ -331,20 +326,7 @@ def acquire_metric_image(
 
 
 def round_to_sigfigs(x: float, signif_figs: int = DEFAULT_SIGN_FIGS) -> float:
-    """Round value to given significant figures.
-
-    Parameters
-    ----------
-    x : float
-        value to round
-    signif_figs : int, optional
-        number of significant figures, by default DEFAULT_SIGN_FIGS
-
-    Returns
-    -------
-    float
-        given value rounded to significant figures
-    """
+    """Round x to signif_figs significant figures, preserving zero."""
     if x == 0:
         return 0
     else:
@@ -438,7 +420,10 @@ def _measure_restored_correction(
 
 
 def _apply_ao_trial(mirror: AOMirror, coefficients: NDArray, retained: NDArray) -> bool:
-    """Apply a trial, restoring the accepted correction on a command error."""
+    """Apply trial coefficients; return whether the mirror accepted the command.
+
+    On an exception, restore the retained coefficients before propagating the error.
+    """
     try:
         return mirror.set_modal_coefficients(coefficients)
     except Exception:

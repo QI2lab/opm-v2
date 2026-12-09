@@ -118,7 +118,12 @@ def find_best_O3_focus_metric(
     def _measure(
         center_um: float, half_range_um: float, step_um: float, label: str
     ) -> float:
-        """Sweep around the center in micrometers and return the best valid focus."""
+        """Sweep from center_um - half_range_um to center_um + half_range_um (exclusive).
+
+        Sample every step_um. Return the position with the highest metric, or the center
+        if the metric stays below the acceptance threshold. Label identifies the
+        sweep in the diagnostic output.
+        """
         if verbose:
             print(f"Starting {label} alignment.")
         positions_um = np.round(

@@ -355,7 +355,7 @@ class MosaicCompositor:
     def _expand_bounds(
         self, chunk: _ChunkAccumulator, chunk_y: slice, chunk_x: slice
     ) -> None:
-        """Extend a chunk's occupied local pixel bounds to include new samples."""
+        """Union the occupied chunk bounds with the new chunk-local Y/X slices."""
         assert chunk_x.start is not None and chunk_x.stop is not None
         assert chunk_y.start is not None and chunk_y.stop is not None
         chunk.x0 = min(chunk.x0, chunk_x.start)
@@ -379,7 +379,7 @@ class MosaicCompositor:
         return updates
 
     def _weight_for_shape(self, height: int, width: int) -> np.ndarray:
-        """Cache separable spatial feather weights for an image shape."""
+        """Return cached separable feather weights of shape (height, width)."""
         cache_key = (height, width)
         cached = self._weight_cache.get(cache_key)
         if cached is not None:
@@ -394,7 +394,7 @@ class MosaicCompositor:
         return weights
 
     def _feather_pixels(self, height: int, width: int) -> tuple[int, int]:
-        """Map world overlap to local X/Y feather widths in pixels."""
+        """Map world-axis overlap percentages to local X/Y widths for a YX image."""
         overlap_x, overlap_y = self._overlap
         fallback = np.array(
             [width * overlap_x / 100, height * overlap_y / 100], dtype=float
@@ -429,7 +429,7 @@ def _normalize_overlap(overlap: Overlap) -> tuple[float, float]:
 
 
 def _axis_weights(length: int, feather: int) -> np.ndarray:
-    """Construct positive, symmetric edge ramps for one image axis."""
+    """Return length weights, ramped over feather pixels at both ends."""
     weights = np.ones(length, dtype=np.float32)
     if feather <= 0:
         return weights
