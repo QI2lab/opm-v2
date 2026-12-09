@@ -9,7 +9,7 @@ import pytest
 import zarr
 from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtWidgets import QMessageBox
-from pymmcore_plus.core._sequencing import SequencedEvent
+from pymmcore_plus.core import SequencedEvent
 from tests._fixtures import channel_widgets, run_saved_acquisition, wait_for_acquisition
 
 from opm_v2.engine.opm_custom_events import (

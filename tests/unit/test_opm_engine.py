@@ -8,7 +8,8 @@ from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
-from pymmcore_plus.core._sequencing import SequencedEvent
+from pymmcore_plus import CMMCorePlus
+from pymmcore_plus.core import SequencedEvent
 from pymmcore_plus.mda import MDAEngine, SkipEvent
 from tests._hardware_mocks import make_mock_engine
 from useq import CustomAction, MDAEvent, MDASequence
@@ -334,6 +335,8 @@ def test_camera_recovery_snap_clears_buffer_when_snap_fails() -> None:
     mmcore = engine.mmcore
     mmcore.isSequenceRunning.return_value = False
     mmcore.hasProperty.return_value = False
+    # Retain the real upstream snap convenience call around the mocked adapter.
+    mmcore.snap.side_effect = lambda: CMMCorePlus.snap(mmcore)
     mmcore.snapImage.side_effect = RuntimeError("camera snap failed")
     engine._config = {"Camera": {"camera_id": "Camera"}}
 
@@ -341,6 +344,7 @@ def test_camera_recovery_snap_clears_buffer_when_snap_fails() -> None:
         engine._snap_camera_for_retry()
 
     assert mmcore.clearCircularBuffer.call_count == 2
+    mmcore.snapImage.assert_called_once_with()
     mmcore.startContinuousSequenceAcquisition.assert_not_called()
 
 

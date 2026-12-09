@@ -33,6 +33,7 @@ from useq import (
     GridFromPolygon,
     MDAEvent,
     MDASequence,
+    OrderMode,
 )
 
 from opm_v2.engine.debug_printing import (
@@ -238,30 +239,24 @@ def stage_positions_from_grid(
         x_step_um = np.round(range_x_um / n_x_positions, 2)
         x_positions = min_x_pos + np.arange(n_x_positions) * x_step_um
 
-    # populate positions list
+    order = (
+        OrderMode.row_wise_snake
+        if "mirror" in opm_mode or "projection" in opm_mode
+        else OrderMode.row_wise
+    )
+    # Reuse useq traversal without changing OPM's physical tile spacing.
     for kk in range(n_z_positions):
-        for jj in range(n_y_positions):
-            # For mirror and projection modes, generate a snake-pattern grid
-            if "mirror" in opm_mode or "projection" in opm_mode:
-                # move stage left to right
-                if jj % 2 == 0:
-                    x_iterator = range(n_x_positions)
-                else:
-                    x_iterator = reversed(range(n_x_positions))
-            else:
-                x_iterator = range(n_x_positions)
-
-            for ii in x_iterator:
-                stage_positions.append(
-                    {
-                        "x": float(x_positions[ii]),
-                        "y": min_y_pos + jj * y_step_um,
-                        "z": min_z_pos
-                        + kk * z_step_um
-                        + (x_positions[ii] - min_x_pos) * coverslip_slope_x
-                        + jj * y_step_um * coverslip_slope_y,
-                    }
-                )
+        for jj, ii in order.generate_indices(n_y_positions, n_x_positions):
+            stage_positions.append(
+                {
+                    "x": float(x_positions[ii]),
+                    "y": min_y_pos + jj * y_step_um,
+                    "z": min_z_pos
+                    + kk * z_step_um
+                    + (x_positions[ii] - min_x_pos) * coverslip_slope_x
+                    + jj * y_step_um * coverslip_slope_y,
+                }
+            )
     if coverslip_slope_x or coverslip_slope_y:
         for position in stage_positions:
             position["focus_surface_slope_x"] = float(coverslip_slope_x)

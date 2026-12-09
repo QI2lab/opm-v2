@@ -50,7 +50,7 @@ def test_logical_z_groups_use_lab_xy_not_physical_z(xy, groups):
     assert stage_position_z_groups(positions) == groups
 
 
-@pytest.mark.parametrize("mode", ["mirror", "projection"])
+@pytest.mark.parametrize("mode", ["mirror", "projection", "stage"])
 @pytest.mark.parametrize("slope_x,slope_y", [(-0.015, 0.02), (0.015, -0.02)])
 @pytest.mark.parametrize("reverse_bounds", [False, True])
 def test_grid_focus_surface_keeps_the_sign_of_both_slopes(
@@ -73,8 +73,15 @@ def test_grid_focus_surface_keeps_the_sign_of_both_slopes(
         coverslip_slope_y=slope_y,
         mmc=SimpleNamespace(getPixelSizeUm=lambda: 0.5),
     )
-    assert len({p["x"] for p in positions}) > 1
-    assert len({p["y"] for p in positions}) > 1
+    # Verify the physical placement and visiting order independently of useq.
+    xs = [10.0, 15.0, 20.0, 25.0]
+    ys = [20.0 + row * 2.86 for row in range(7)]
+    expected_xy = [
+        (x, y)
+        for row, y in enumerate(ys)
+        for x in (xs[::-1] if mode != "stage" and row % 2 else xs)
+    ]
+    np.testing.assert_allclose([(p["x"], p["y"]) for p in positions], expected_xy)
     for p in positions:
         assert 10 <= p["x"] <= 30
         assert 20 <= p["y"] <= 40

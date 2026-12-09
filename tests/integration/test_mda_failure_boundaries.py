@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
-from pymmcore_plus.core._sequencing import SequencedEvent
+from pymmcore_plus.core import SequencedEvent
 from pymmcore_plus.mda import MDAEngine, MDARunner
 from pymmcore_plus.mda._runner import FinishReason
 from useq import CustomAction, MDAEvent

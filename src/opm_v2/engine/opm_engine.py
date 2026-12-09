@@ -14,8 +14,7 @@ from time import monotonic, sleep
 from typing import TYPE_CHECKING
 
 import numpy as np
-from pymmcore_plus.core import DeviceProperty
-from pymmcore_plus.core._sequencing import SequencedEvent
+from pymmcore_plus.core import DeviceProperty, SequencedEvent
 from pymmcore_plus.mda import MDAEngine, SkipEvent
 from useq import CustomAction, MDAEvent, MDASequence
 
@@ -1625,8 +1624,7 @@ class OPMEngineV2(MDAEngine):
         core = self.mmcore
         prepare_internal_snap(core, str(self._config["Camera"]["camera_id"]))
         try:
-            core.snapImage()
-            core.getImage()
+            core.snap()
         finally:
             core.clearCircularBuffer()
         info(
