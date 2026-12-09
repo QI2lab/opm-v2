@@ -1194,6 +1194,8 @@ class OPMAppController:
         self.win.installEventFilter(self._window_close_filter)
 
         self.mda_widget = self.win.get_widget(WidgetAction.MDA_WIDGET)
+        # The native widget plans acquisitions; OPM owns Run and safe STOP.
+        self.mda_widget.control_btns.hide()
         header = self.mda_widget.stage_positions._table.horizontalHeader()
         if header is not None:
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)

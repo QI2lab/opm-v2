@@ -384,6 +384,7 @@ def test_live_to_mda_and_back_preserves_device_ownership(
             qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
         assert not live.isEnabled() and not snap.isEnabled()
         assert not config_groups.isEnabled() and not settings.group_ao_main.isEnabled()
+        assert controller.mda_widget.control_btns.isHidden()
         if stop_early:
             qtbot.waitUntil(lambda: len(devices.frames) >= 2, timeout=5000)
             qtbot.mouseClick(settings.stop_button, Qt.MouseButton.LeftButton)
@@ -392,6 +393,7 @@ def test_live_to_mda_and_back_preserves_device_ownership(
         timeout=5000,
     )
     assert len(devices.live_starts) == live_starts
+    assert controller.mda_widget.control_btns.isHidden()
     assert core.mda.status.finish_reason.name == (
         "CANCELED" if stop_early else "COMPLETED"
     )

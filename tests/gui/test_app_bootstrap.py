@@ -247,7 +247,7 @@ def test_registered_extension_composes_gui_engine_and_hardware_instances(
             f"docked_{OPM_WIDGET_KEY}"
         )
         assert controller.opm_settings_widget is not None
-        assert controller.mda_widget.execute_mda != controller.custom_execute_mda
+        assert controller.mda_widget.control_btns.isHidden()
         assert controller.opm_ao_mirror is AOMirror.instance()
         assert controller.opm_nidaq is OPMNIDAQ.instance()
         assert (
