@@ -245,17 +245,17 @@ class OPMEngineV2(MDAEngine):
         ValueError
             If the exposure is not positive.
         """
+        exposure_ms = float(exposure_ms)
+        if exposure_ms <= 0:
+            raise ValueError(
+                f"Camera exposure must be greater than 0 ms; received {exposure_ms}"
+            )
         camera = str(self._config["Camera"]["camera_id"])
         if tuple(self.mmcore.getROI()) != tuple(roi):
             self.mmcore.clearROI()
             self.mmcore.waitForDevice(camera)
             self.mmcore.setROI(*roi)
 
-        exposure_ms = float(exposure_ms)
-        if exposure_ms <= 0:
-            raise ValueError(
-                f"Camera exposure must be greater than 0 ms; received {exposure_ms}"
-            )
         self.mmcore.setProperty(
             camera,
             "Exposure",

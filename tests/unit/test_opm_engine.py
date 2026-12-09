@@ -450,6 +450,30 @@ def test_stage_move_uses_standard_mda_position_fields() -> None:
     }
 
 
+@pytest.mark.parametrize("axis", ["x_pos", "y_pos", "z_pos"])
+def test_invalid_stage_event_does_not_start_motion(axis):
+    engine = make_mock_engine(config={"OPM": {"stage_move_speed": 0.5}})
+    event = create_stage_event({"x": 10, "y": 20, "z": 30}).model_copy(
+        update={axis: None}
+    )
+    with pytest.raises(ValueError, match="require standard MDAEvent XYZ"):
+        engine._setup_stage_move(event)
+    engine.mmcore.setXYPosition.assert_not_called()
+    engine.mmcore.setPosition.assert_not_called()
+    engine.mmcore.setProperty.assert_not_called()
+
+
+@pytest.mark.parametrize("exposure_ms", [0, -1])
+def test_invalid_camera_exposure_does_not_change_roi(exposure_ms):
+    engine = make_mock_engine(config={"Camera": {"camera_id": "camera"}})
+    engine.mmcore.getROI.return_value = (0, 0, 100, 100)
+    with pytest.raises(ValueError, match="Camera exposure must be greater than 0"):
+        engine.configure_camera((10, 10, 20, 20), exposure_ms)
+    engine.mmcore.clearROI.assert_not_called()
+    engine.mmcore.setROI.assert_not_called()
+    engine.mmcore.setProperty.assert_not_called()
+
+
 @pytest.mark.parametrize("accept", [True, False])
 def test_stage_trigger_readback_retries_are_bounded(accept):
     engine = make_mock_engine(config={"Camera": {"camera_id": "camera"}})
@@ -1302,6 +1326,33 @@ def test_ao_position_sidecars_are_mode_neutral_and_always_saved(
     )
     assert (destination / "ao_position_voltage.json").is_file()
     assert not mirror.output_path.exists()
+
+
+@pytest.mark.parametrize("representation", ["modal", "voltage"])
+@pytest.mark.parametrize("valid", [True, False])
+def test_mirror_update_event_applies_or_rejects_real_correction(representation, valid):
+    mirror = AOMirror(simulate=True, n_modes=4)
+    assert mirror.set_modal_coefficients(np.full(4, 0.2))
+    before = mirror.current_voltage.copy()
+    engine = make_mock_engine(mirror=mirror, simulate_hardware=False)
+    if representation == "modal":
+        values = np.full(4, 0.5 if valid else 1000)
+        event = create_ao_mirror_update_event(mirror_coeffs=values)
+    else:
+        values = np.full(mirror.n_actuators, 0.3 if valid else 1.1)
+        event = create_ao_mirror_update_event(mirror_positions=values)
+
+    if valid:
+        assert not tuple(engine.exec_event(event))
+        if representation == "modal":
+            np.testing.assert_array_equal(mirror.current_coeffs, values)
+            assert not np.array_equal(mirror.current_voltage, before)
+        else:
+            np.testing.assert_allclose(mirror.current_voltage, values)
+    else:
+        with pytest.raises(RuntimeError, match="Could not apply the acquisition AO"):
+            engine.exec_event(event)
+        np.testing.assert_array_equal(mirror.current_voltage, before)
 
 
 def test_daq_exposure_validation_uses_only_enabled_channels() -> None:
