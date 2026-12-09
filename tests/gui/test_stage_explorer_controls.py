@@ -6,11 +6,15 @@ from pymmcore_gui import WidgetAction
 from pymmcore_gui._qt.QtCore import Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox, QWidget
 from pymmcore_widgets.control._rois.roi_model import RectangleROI
+from pymmcore_widgets.control._stage_explorer._stage_explorer import (
+    StageExplorerToolbar,
+)
+from pymmcore_widgets.control._stage_explorer._stage_viewer import StageViewer
 from tests._fixtures import load_demo_live_controls
 from tests._specimen import FluorescentBeads, assert_landmarks
 
 from opm_v2.widgets._stage_explorer import StageExplorer
-from opm_v2.widgets._stage_viewer import StageViewer
+from opm_v2.widgets._stage_viewer import MosaicRenderer
 
 
 @pytest.mark.parametrize("blend", [False, True])
@@ -19,7 +23,7 @@ def test_stage_viewer_preserves_affine_with_either_renderer(qtbot, blend, conven
     viewer = StageViewer()
     qtbot.addWidget(viewer)
     try:
-        viewer.set_blending_enabled(blend)
+        renderer = MosaicRenderer(viewer) if blend else viewer
         image = np.arange(8, dtype=np.uint16).reshape(2, 4)
         matrix = np.eye(4)
         transform = None
@@ -27,7 +31,7 @@ def test_stage_viewer_preserves_affine_with_either_renderer(qtbot, blend, conven
             matrix[:2, :2] = ((0, -2), (3, 0))
             matrix[:2, 3] = (23, -35)
             transform = matrix.T if convention == "column" else matrix
-        viewer.add_image(image, transform)
+        renderer.add_image(image, transform)
         (visual,) = viewer._get_images()
         np.testing.assert_allclose(visual.transform.matrix, matrix.T)
         np.testing.assert_array_equal(visual._data, image)
@@ -46,6 +50,8 @@ def test_toolbar_scanning_blending_and_close_use_real_qt_signals(
     explorer.poll_stage_position = False
     try:
         assert explorer.mda_frame_updates_enabled
+        assert type(explorer._stage_viewer) is StageViewer
+        assert type(explorer.toolBar()) is StageExplorerToolbar
         roi = RectangleROI((0, 0), (40, 40), fov_size=explorer._fov_w_h())
         explorer.roi_manager.add_roi(roi)
         explorer.roi_manager.select_roi(roi)
@@ -53,8 +59,8 @@ def test_toolbar_scanning_blending_and_close_use_real_qt_signals(
         overlap.lineEdit().selectAll()
         qtbot.keyClicks(overlap.lineEdit(), "35")
         qtbot.keyClick(overlap.lineEdit(), Qt.Key.Key_Return)
-        assert explorer._stage_viewer._mosaic.overlap == (35, 35)
-        explorer._toolbar.blend_action.trigger()
+        assert explorer._mosaic_renderer._mosaic.overlap == (35, 35)
+        explorer._blend_action.trigger()
         assert explorer.blending_enabled
         demo_core.snapImage()
         qtbot.waitUntil(lambda: explorer.mosaic_tile_count == 1)
@@ -84,9 +90,57 @@ def test_toolbar_scanning_blending_and_close_use_real_qt_signals(
     assert not explorer._stage_poller.isRunning()
 
 
+def test_native_explorer_and_mosaic_share_affine_and_clear_lifecycle(
+    demo_core, offline_icons, qtbot
+):
+    """Preserve native calibration, contrast controls, and configuration refresh."""
+    demo_core.setROI(0, 0, 8, 4)
+    pixel_config = demo_core.getCurrentPixelSizeConfig()
+    demo_core.setPixelSizeAffine(pixel_config, (0.0, -2.0, 3.0, 1.5, 0.0, -7.0))
+    explorer = StageExplorer(mmcore=demo_core)
+    qtbot.addWidget(explorer)
+    explorer.poll_stage_position = False
+    explorer.show()
+    image = np.arange(32, dtype=np.uint16).reshape(4, 8)
+    try:
+        explorer.add_image(image, 21.0, 13.0)
+        (native,) = explorer._stage_viewer._get_images()
+        expected = native.transform.matrix.copy()
+        assert explorer._contrast_slider.isVisible()
+
+        explorer._blend_action.trigger()
+        assert explorer.blending_enabled
+        assert not list(explorer._stage_viewer._get_images())
+        explorer.add_image(image, 21.0, 13.0)
+        (blended,) = explorer._stage_viewer._get_images()
+        np.testing.assert_allclose(blended.transform.matrix, expected)
+        np.testing.assert_array_equal(blended._data, image)
+        assert explorer.mosaic_tile_count == 1
+        explorer._stage_viewer.set_clims((2, 27))
+        assert tuple(blended.clim) == (2, 27)
+
+        explorer._toolbar.clear_action.trigger()
+        assert not list(explorer._stage_viewer._get_images())
+        assert explorer.mosaic_tile_count == explorer.mosaic_chunk_count == 0
+        assert not explorer._contrast_slider.isVisible()
+        explorer.add_image(image, 21.0, 13.0)
+        assert explorer.mosaic_tile_count == 1
+
+        demo_core.events.systemConfigurationLoaded.emit()
+        assert explorer.mosaic_tile_count == explorer.mosaic_chunk_count == 0
+        assert not list(explorer._stage_viewer._get_images())
+        explorer._blend_action.trigger()
+        assert not explorer.blending_enabled
+        explorer.add_image(image, 21.0, 13.0)
+        (native_again,) = explorer._stage_viewer._get_images()
+        np.testing.assert_allclose(native_again.transform.matrix, expected)
+    finally:
+        explorer.close()
+
+
 def _rendered_mosaic(explorer, affine):
     """Read the real VisPy chunk pixels and place them by their world transforms."""
-    visuals = explorer._stage_viewer._mosaic_visuals.values()
+    visuals = explorer._mosaic_renderer._mosaic_visuals.values()
     chunks = []
     for visual in visuals:
         origin, column, row = visual.transform.map([(0, 0), (1, 0), (0, 1)])[:, :2]

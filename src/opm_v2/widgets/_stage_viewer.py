@@ -7,9 +7,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pymmcore_widgets.control._stage_explorer._stage_viewer import (
-    StageViewer as BaseStageViewer,
-)
 from vispy import scene
 from vispy.scene.visuals import Image
 
@@ -21,57 +18,30 @@ from opm_v2.widgets._mosaic_compositor import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable
-
     import numpy as np
-    from pymmcore_gui._qt.QtWidgets import QWidget
+    from pymmcore_widgets.control._stage_explorer._stage_viewer import StageViewer
 
 
-class StageViewer(BaseStageViewer):
-    """Keep feather blending and mosaic storage inside OPM."""
+class MosaicRenderer:
+    """Render feather-blended chunks in an existing upstream StageViewer."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
-        """Initialize the native viewer and an empty OPM mosaic session."""
-        super().__init__(parent)
-        self._blending_enabled = False
-        self._blend_session_key = None
+    def __init__(self, viewer: StageViewer) -> None:
+        """Attach an empty mosaic to the native viewer's scene."""
+        self._viewer = viewer
         self._mosaic = MosaicCompositor()
         self._mosaic_visuals = {}
 
     @property
-    def blending_enabled(self) -> bool:
-        """Whether incoming images are composed into a feathered mosaic."""
-        return self._blending_enabled
-
-    @property
-    def mosaic_tile_count(self) -> int:
+    def tile_count(self) -> int:
         """The number of unique spatial tiles in the blended mosaic."""
         return self._mosaic.tile_count
 
     @property
-    def mosaic_chunk_count(self) -> int:
+    def chunk_count(self) -> int:
         """The number of rendered chunks in the blended mosaic."""
         return self._mosaic.chunk_count
 
-    def set_blending_enabled(self, enabled: bool) -> None:
-        """Enable or disable normalized feather blending.
-
-        Changing renderer clears existing images so blended and independently drawn
-        visuals are never mixed in one view.
-
-        Parameters
-        ----------
-        enabled : bool
-            Whether to blend overlapping images.
-        """
-        enabled = bool(enabled)
-        if enabled == self._blending_enabled:
-            return
-        self.clear()
-        self._blend_session_key = None
-        self._blending_enabled = enabled
-
-    def set_blending_overlap(self, overlap: Overlap) -> None:
+    def set_overlap(self, overlap: Overlap) -> None:
         """Set world-X and world-Y overlap percentages for feather blending.
 
         Parameters
@@ -79,29 +49,10 @@ class StageViewer(BaseStageViewer):
         overlap : float or tuple of float
             Overlap in percent, either shared or specified as (world X, world Y).
         """
-        updates = self._mosaic.set_overlap(overlap)
-        if self._blending_enabled:
-            self._apply_mosaic_updates(updates)
-
-    def begin_blending_session(self, key: Hashable | None = None) -> None:
-        """Begin or continue a mosaic session identified by ``key``.
-
-        A changed key clears the display before the next frame. Applications can use
-        this to prevent images with incompatible channels or acquisition settings from
-        being blended together.
-
-        Parameters
-        ----------
-        key : hashable or None
-            Session identifier; a different key starts a new mosaic.
-        """
-        if key == self._blend_session_key:
-            return
-        self.clear()
-        self._blend_session_key = key
+        self._apply_mosaic_updates(self._mosaic.set_overlap(overlap))
 
     def add_image(self, img: np.ndarray, transform: np.ndarray | None = None) -> None:
-        """Add an image to the scene using the supplied pixel-to-world transform.
+        """Blend an image using the supplied pixel-to-world transform.
 
         Parameters
         ----------
@@ -111,26 +62,21 @@ class StageViewer(BaseStageViewer):
             4-by-4 affine, typically composed from stage position and camera
             calibration. None uses the identity transform.
         """
-        if self._blending_enabled:
-            try:
-                updates = self._mosaic.add_image(img, transform)
-            except IncompatibleMosaicError:
-                self._clear_image_visuals()
-                self._mosaic.clear()
-                updates = self._mosaic.add_image(img, transform)
-            self._apply_mosaic_updates(updates)
-            return
-
-        super().add_image(img, transform)
+        try:
+            updates = self._mosaic.add_image(img, transform)
+        except IncompatibleMosaicError:
+            self.clear()
+            updates = self._mosaic.add_image(img, transform)
+        self._apply_mosaic_updates(updates)
 
     def clear(self) -> None:
-        """Clear the scene."""
-        self._clear_image_visuals()
-        self._mosaic.clear()
+        """Clear native image visuals and the OPM mosaic."""
+        self._viewer.clear()
+        self.reset()
 
-    def _clear_image_visuals(self) -> None:
-        """Detach image visuals while retaining non-image scene decorations."""
-        super().clear()
+    def reset(self) -> None:
+        """Discard mosaic state when the native viewer clears its own visuals."""
+        self._mosaic.clear()
         self._mosaic_visuals.clear()
 
     def _apply_mosaic_updates(
@@ -143,9 +89,9 @@ class StageViewer(BaseStageViewer):
             if visual is None:
                 visual = Image(
                     chunk.data,
-                    cmap=self._cmap.to_vispy(),
-                    parent=self.view.scene,
-                    clim="auto" if self._clims is None else self._clims,
+                    cmap=self._viewer._cmap.to_vispy(),
+                    parent=self._viewer.view.scene,
+                    clim="auto" if self._viewer._clims is None else self._viewer._clims,
                     texture_format="auto",
                 )
                 self._mosaic_visuals[chunk_key] = visual

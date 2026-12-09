@@ -405,6 +405,23 @@ def test_window_close_waits_for_active_mda_thread(
     ids=("without-coverslip", "with-coverslip"),
 )
 @pytest.mark.parametrize("polygon", [False, True], ids=["rectangle", "polygon"])
+@pytest.mark.parametrize(
+    "live_mode,tiled",
+    [
+        (None, False),
+        ("0-Standard", False),
+        ("0-Standard", True),
+        ("1-Projection", False),
+        ("1-Projection", True),
+    ],
+    ids=[
+        "demo",
+        "standard-single",
+        "standard-tiled",
+        "projection-single",
+        "projection-tiled",
+    ],
+)
 def test_stage_explorer_export_activates_unambiguous_mda_positions(
     demo_core,
     workspace_tmp_path,
@@ -413,8 +430,13 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
     opm_config_factory,
     with_coverslip,
     polygon,
+    live_mode,
+    tiled,
 ) -> None:
     """Export a real Stage Explorer ROI with and without a fitted plane."""
+    if live_mode is not None:
+        load_demo_live_controls(demo_core, live_mode)
+        demo_core.setConfig("Camera-CropY", "16-px")
     config_path = opm_config_factory.write(
         opm_config_factory(mode="projection"),
         workspace_tmp_path / "opm_explorer.json",
@@ -455,10 +477,17 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
             )
         )
         assert explorer.roi_manager._fov_size == pytest.approx(explorer._fov_w_h())
+        if live_mode is not None:
+            assert demo_core.getImageHeight() == (
+                16 if live_mode == "0-Standard" else 32
+            )
 
+        fov_width, fov_height = explorer._fov_w_h()
+        width = 1.4 * fov_width if tiled else 10.0
+        height = 1.4 * fov_height if tiled else 5.0
         roi = RectangleROI(
             (100.0, 200.0),
-            (110.0, 205.0),
+            (100.0 + width, 200.0 + height),
             text="sample",
             fov_size=explorer._fov_w_h(),
         )
@@ -466,11 +495,11 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
             roi = ROI(
                 vertices=[
                     (100, 200),
-                    (110, 200),
-                    (110, 202),
-                    (104, 202),
-                    (104, 205),
-                    (100, 205),
+                    (100 + width, 200),
+                    (100 + width, 200 + 0.4 * height),
+                    (100 + 0.4 * width, 200 + 0.4 * height),
+                    (100 + 0.4 * width, 200 + height),
+                    (100, 200 + height),
                 ],
                 text="sample",
                 fov_size=explorer._fov_w_h(),
@@ -483,7 +512,8 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
                 demo_core.defineConfigGroup("OPM-live-mode")
                 demo_core.defineConfig("OPM-live-mode", "Standard")
                 demo_core.defineConfig("OPM-live-mode", "Projection")
-            demo_core.setConfig("OPM-live-mode", "Projection")
+            previous_preset = "Standard" if live_mode == "0-Standard" else "Projection"
+            demo_core.setConfig("OPM-live-mode", previous_preset)
             calibration_points = (
                 (101.0, 201.0, 6.99),
                 (109.0, 201.0, 7.07),
@@ -496,6 +526,7 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
                 demo_core.waitForSystem()
                 _add_coverslip_focus_point(explorer)
             _fit_coverslip_calibration(explorer)
+            assert demo_core.getCurrentConfig("OPM-live-mode") == previous_preset
             plane = _coverslip_planes_by_roi(explorer)[roi]
             assert plane.slope_x == pytest.approx(0.01, abs=2e-5)
             assert plane.slope_y == pytest.approx(-0.02, abs=2e-5)
@@ -557,14 +588,17 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
         assert exported[0].sequence is not None
         region = exported[0].sequence.grid_plan
         assert region is not None
+        assert (region.fov_width, region.fov_height) == pytest.approx(
+            explorer._fov_w_h()
+        )
         if polygon:
             assert isinstance(region, GridFromPolygon)
             assert region.vertices == [tuple(vertex) for vertex in roi.vertices]
         else:
             assert region.left == pytest.approx(100.0)
-            assert region.right == pytest.approx(110.0)
+            assert region.right == pytest.approx(100.0 + width)
             assert region.top == pytest.approx(200.0)
-            assert region.bottom == pytest.approx(205.0)
+            assert region.bottom == pytest.approx(200.0 + height)
         nested_metadata = dict(exported[0].sequence.metadata or {})
         if with_coverslip:
             assert (
@@ -609,16 +643,37 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
             handler.close()
 
         explorer._send_mode_group.actions()[1].setChecked(True)
+        expected_xy = [(pos.x, pos.y) for pos in region] if tiled else [(105.0, 202.5)]
+        assert (len(expected_xy) > 1) is tiled
         export_positions("Cancel")
         assert mda_widget.value().stage_positions[0].sequence is not None
         export_positions("Add")
-        assert len(mda_widget.value().stage_positions) == 2
-        export_positions("Replace")
+        assert len(mda_widget.value().stage_positions) == 1 + len(expected_xy)
+        with qtbot.waitSignal(explorer.sendToMDARequested) as exported_literals:
+            export_positions("Replace")
 
-        literal = mda_widget.value().stage_positions[0]
-        assert literal.sequence is None
-        assert literal.x == pytest.approx(105.0)
-        assert literal.y == pytest.approx(202.5)
+        raw_positions, replacing = exported_literals.args
+        assert replacing
+        assert all(position.sequence is None for position in raw_positions)
+        np.testing.assert_allclose(
+            [(position.x, position.y) for position in raw_positions], expected_xy
+        )
+        if with_coverslip:
+            assert [position.z for position in raw_positions] == pytest.approx(
+                [plane.z_at(x, y) for x, y in expected_xy]
+            )
+
+        # The upstream PositionTable displays and stores coordinates to 0.01 um.
+        literal_positions = mda_widget.value().stage_positions
+        assert all(position.sequence is None for position in literal_positions)
+        np.testing.assert_allclose(
+            [(position.x, position.y) for position in literal_positions],
+            np.round(expected_xy, 2),
+        )
+        np.testing.assert_allclose(
+            [position.z for position in literal_positions],
+            np.round([position.z for position in raw_positions], 2),
+        )
     finally:
         window.close()
 
@@ -747,6 +802,16 @@ def test_stage_explorer_uses_mirror_footprint_only_while_acquiring(
 
 @pytest.mark.parametrize("polygon", [False, True], ids=["rectangle", "polygon"])
 @pytest.mark.parametrize(
+    "live_mode,tiled",
+    [
+        ("0-Standard", False),
+        ("0-Standard", True),
+        ("1-Projection", False),
+        ("1-Projection", True),
+    ],
+    ids=["standard-single", "standard-tiled", "projection-single", "projection-tiled"],
+)
+@pytest.mark.parametrize(
     "preset,lines",
     [
         ("FITC", [1]),
@@ -764,6 +829,8 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
     polygon,
     preset,
     lines,
+    live_mode,
+    tiled,
     mock_app,
     mock_microscope,
     monkeypatch,
@@ -782,7 +849,8 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
             }
         },
     )
-    load_demo_live_controls(demo_core)
+    load_demo_live_controls(demo_core, live_mode)
+    demo_core.setConfig("Camera-CropY", "16-px")
     demo_core.setExposure(150)
     controller, _ = mock_app(preview_config, "opm_explorer_scan.json")
     window = controller.win
@@ -803,9 +871,13 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
         explorer = window.get_widget(WidgetAction.STAGE_EXPLORER)
         qtbot.waitUntil(lambda: explorer._scan_handler is not None)
         fov_width, fov_height = explorer._fov_w_h()
+        assert demo_core.getImageHeight() == (16 if live_mode == "0-Standard" else 32)
+        assert (fov_width, fov_height) == pytest.approx(explorer.camera_fov_size_um())
+        width = 1.4 * fov_width if tiled else 10.0
+        height = 1.4 * fov_height if tiled else 5.0
         roi = RectangleROI(
             (100.0, 200.0),
-            (110.0, 205.0),
+            (100.0 + width, 200.0 + height),
             text="direct_scan",
             fov_size=(fov_width, fov_height),
         )
@@ -813,11 +885,11 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
             roi = ROI(
                 vertices=[
                     (100, 200),
-                    (110, 200),
-                    (110, 202),
-                    (104, 202),
-                    (104, 205),
-                    (100, 205),
+                    (100 + width, 200),
+                    (100 + width, 200 + 0.4 * height),
+                    (100 + 0.4 * width, 200 + 0.4 * height),
+                    (100 + 0.4 * width, 200 + height),
+                    (100, 200 + height),
                 ],
                 text="direct_scan",
                 fov_size=(fov_width, fov_height),
@@ -838,7 +910,9 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
             wait_for_acquisition(controller, qtbot, timeout=10000),
             hold_exposure(devices, monkeypatch) as exposing,
         ):
-            with qtbot.waitSignal(demo_core.mda.events.sequenceStarted, timeout=5000):
+            with qtbot.waitSignal(
+                demo_core.mda.events.sequenceStarted, timeout=5000
+            ) as started:
                 explorer.toolBar().scan_action.trigger()
             # Observe Qt controls during a camera exposure, not after a
             # queued sequenceStarted signal for an already-finished scan.
@@ -859,10 +933,24 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
             list(np.flatnonzero(frame.clock.rising)) == lines
             for frame in devices.frames
         )
+        is_projection = live_mode == "1-Projection"
+        expected_galvo_samples = 1500 if is_projection else 1
+        assert all(frame.exposure_ms == 150 for frame in devices.frames)
         assert all(
-            frame.exposure_ms == 150 and len(frame.clock.galvos) == 1500
+            len(frame.clock.galvos) == expected_galvo_samples
             for frame in devices.frames
         )
+        if not is_projection:
+            for frame in devices.frames:
+                np.testing.assert_allclose(
+                    frame.clock.galvos, devices.galvo_neutral[None]
+                )
+        grid = started.args[0].stage_positions[0].sequence.grid_plan
+        expected_xy = [(position.x, position.y) for position in grid]
+        np.testing.assert_allclose(
+            [frame.xyz_um[:2] for frame in devices.frames], expected_xy, atol=0.1
+        )
+        assert (len(devices.frames) > 1) is tiled
         for frame in devices.frames:
             np.testing.assert_array_equal(frame.powers, [0, 25, 32, 35, 0])
         actions = [getattr(event.action, "name", None) for event in started_events]
@@ -1000,6 +1088,9 @@ def test_stage_explorer_speed_property_failure_does_not_disable_interaction() ->
     assert stage_explorer.blending_enabled is True
 
 
+@pytest.mark.parametrize(
+    "live_mode,scan_type", [("0-Standard", "2d"), ("1-Projection", "projection")]
+)
 def test_stage_explorer_canvas_double_click_moves_and_snaps_demo_hardware(
     demo_core,
     workspace_tmp_path,
@@ -1007,9 +1098,11 @@ def test_stage_explorer_canvas_double_click_moves_and_snaps_demo_hardware(
     opm_config_factory,
     mock_app,
     mock_microscope,
+    live_mode,
+    scan_type,
 ) -> None:
     """Exercise the real canvas signal through async stage motion and snap."""
-    load_demo_live_controls(demo_core)
+    load_demo_live_controls(demo_core, live_mode)
     demo_core.setExposure(150)
     controller, _ = mock_app(
         opm_config_factory(mode="projection"), "opm_double_click.json"
@@ -1038,24 +1131,24 @@ def test_stage_explorer_canvas_double_click_moves_and_snaps_demo_hardware(
                 controller,
                 "prepare_stage_explorer_preview",
                 wraps=controller.prepare_stage_explorer_preview,
-            ) as prepare_projection,
+            ) as prepare_preview,
             patch.object(
                 controller.opm_nidaq,
                 "start_waveform_playback",
                 wraps=controller.opm_nidaq.start_waveform_playback,
-            ) as start_projection,
+            ) as start_preview,
             qtbot.waitSignal(demo_core.events.imageSnapped, timeout=5000),
         ):
             explorer._stage_viewer.canvas.events.mouse_double_click(
                 pos=canvas_xy,
                 button=1,
             )
-            prepare_projection.assert_called_once_with()
+            prepare_preview.assert_called_once_with()
 
         qtbot.waitUntil(lambda: explorer.mosaic_tile_count == 1, timeout=2000)
-        start_projection.assert_called_once_with()
+        start_preview.assert_called_once_with()
         assert explorer.blending_enabled is True
-        assert controller.opm_nidaq.scan_type == "projection"
+        assert controller.opm_nidaq.scan_type == scan_type
         assert demo_core.getXYPosition() == pytest.approx(target_xy, abs=0.1)
         assert explorer._stage_controller.snap_on_finish is False
         assert not controller.opm_nidaq.running()
