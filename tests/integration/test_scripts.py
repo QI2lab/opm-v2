@@ -296,8 +296,10 @@ def test_data_scripts_read_real_opm_tensorstore_and_create_gif(
     assert frames[0].shape[:2] == (4, 5)
 
 
+@pytest.mark.parametrize("long_path", [False, True], ids=["ordinary-path", "long-path"])
 def test_current_ao_scripts_load_discover_and_plot_results(
     workspace_tmp_path: Path,
+    long_path: bool,
 ) -> None:
     """Create a current AO store and process it with every current AO script.
 
@@ -305,8 +307,12 @@ def test_current_ao_scripts_load_discover_and_plot_results(
     ----------
     workspace_tmp_path : Path
         Workspace-local directory for AO result artifacts.
+    long_path : bool
+        Include Zarr's temporary filenames beyond the Windows MAX_PATH limit.
     """
     result_directory = workspace_tmp_path / "ao_grid" / "position_0"
+    if long_path:
+        result_directory /= "p" * max(1, 195 - len(str(result_directory)) - 1)
     result_directory.mkdir(parents=True, exist_ok=True)
     mode_count = len(sensorless_ao.mode_names)
     sensorless_ao.save_optimization_results(

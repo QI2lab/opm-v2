@@ -28,7 +28,7 @@ from opm_v2.utils.position_tools import (
     rounded_geometry_metadata,
     stage_coordinate_metadata,
 )
-from opm_v2.utils.script_io import save_json
+from opm_v2.utils.script_io import local_storage_path, save_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -394,7 +394,9 @@ def _measure_restored_correction(
     )
     if save_dir_path is not None:
         save_dir_path.mkdir(parents=True, exist_ok=True)
-        root = zarr.open_group(str(save_dir_path / "ao_restore_checks.zarr"), mode="a")
+        root = zarr.open_group(
+            local_storage_path(save_dir_path / "ao_restore_checks.zarr"), mode="a"
+        )
         group = root.create_group(f"check_{record['step_index']:06d}")
         group.create_array("image", data=np.asarray(image))
         group.attrs.update(json_metadata(record))
@@ -615,7 +617,7 @@ def _refocus_ao_alignment(
     if save_dir_path is not None:
         save_dir_path.mkdir(parents=True, exist_ok=True)
         journal = zarr.open_group(
-            str(save_dir_path / "ao_alignment_focus.zarr"), mode="a"
+            local_storage_path(save_dir_path / "ao_alignment_focus.zarr"), mode="a"
         )
         journal.create_group(f"after_{completed_modes:06d}").attrs.update(
             json_metadata(record)
@@ -2379,7 +2381,7 @@ def save_optimization_results(
         {**metadata, "zernike_mode_names": mode_names[: starting_coeffs.size]}
     )
     root = zarr.open_group(
-        str(results_path),
+        local_storage_path(results_path),
         mode="w",
         attributes=attributes,
     )
@@ -2414,7 +2416,7 @@ def load_optimization_results(results_path: Path) -> dict:
         Image and metric histories, coefficients, acceptance flags, mode names,
         optional iteration baselines, and stored metadata.
     """
-    results = zarr.open_group(str(results_path), mode="r")
+    results = zarr.open_group(local_storage_path(results_path), mode="r")
 
     ao_results = {
         name: results[name][:]

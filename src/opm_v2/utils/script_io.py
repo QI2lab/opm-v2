@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from itertools import count
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import tensorstore as ts
 
-if TYPE_CHECKING:
-    from pathlib import Path
+
+def local_storage_path(path: Path) -> Path:
+    """Use Windows extended-length paths for nested storage filenames."""
+    if os.name != "nt":
+        return path
+    absolute = os.path.abspath(path)
+    if absolute.startswith("\\\\?\\"):
+        return Path(absolute)
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
 
 
 def discover_ao_results(root: Path) -> list[Path]:
