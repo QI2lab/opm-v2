@@ -45,7 +45,6 @@ if TYPE_CHECKING:
 
 
 # Metric global parameters
-MAXIMUM_MODE_DELTA = 0.5
 DEFAULT_PSF_RADIUS_PX = 3
 DEFAULT_SIGN_FIGS = 6
 _GAUSSIAN_2D = Gaussian2D()
@@ -347,13 +346,11 @@ def _restore_ao_correction(mirror: AOMirror, coefficients: NDArray) -> None:
 
 def _measure_restored_correction(
     mirror: AOMirror,
-    mmc: CMMCorePlus,
-    daq: OPMNIDAQ | None,
-    metric_to_use: str,
-    num_averaged_frames: int,
-    metric_options: dict[str, Any],
+    measure: Callable[[], tuple[NDArray, float]],
     record: dict[str, Any],
     save_dir_path: Path | None,
+    *,
+    stop_requested: Callable[[], bool] | None,
 ) -> None:
     """Measure the restored state without changing the accepted AO history.
 
@@ -364,35 +361,25 @@ def _measure_restored_correction(
     ----------
     mirror : AOMirror
         Mirror whose restored state is measured.
-    mmc : CMMCorePlus
-        Core controlling the camera.
-    daq : OPMNIDAQ or None
-        Active illumination controller, if used.
-    metric_to_use : str
-        Metric used for the original AO probes.
-    num_averaged_frames : int
-        Camera frames averaged for this measurement.
-    metric_options : dict
-        Shared metric arguments and cancellation predicate.
+    measure : callable
+        Acquire and score images with the same settings as the AO probes.
     record : dict
-        Restoration provenance, including the attempted mode and step index.
+        Restoration provenance, including the metric and attempted mode.
     save_dir_path : Path or None
         Directory for the restoration journal; None measures without saving.
+    stop_requested : callable or None
+        Cancellation predicate checked before measuring the restored correction.
     """
-    check_ao_stop(metric_options.get("stop_requested"))
+    check_ao_stop(stop_requested)
     time.sleep(0.1)  # Same additional settling delay as candidate measurements.
     mirror._update_current_state()
     record = {
         **record,
         "timestamp_unix_s": time.time(),
-        "num_averaged_frames": num_averaged_frames,
-        "metric_name": metric_to_use,
         "requested_voltage": mirror.last_requested_voltage.copy(),
         "reported_voltage_before": mirror.current_voltage.copy(),
     }
-    image, metric = acquire_metric_image(
-        mmc, metric_to_use, num_averaged_frames, opm_nidaq=daq, **metric_options
-    )
+    image, metric = measure()
     mirror._update_current_state()
     record.update(
         measured_metric=float(metric),
@@ -433,13 +420,10 @@ def _apply_ao_trial(mirror: AOMirror, coefficients: NDArray, retained: NDArray) 
 
 def _measure_ao_trial(
     mirror: AOMirror,
-    mmc: CMMCorePlus,
     daq: OPMNIDAQ,
     coefficients: NDArray,
     retained: NDArray,
-    metric_to_use: str,
-    num_averaged_frames: int,
-    metric_options: dict[str, Any],
+    measure: Callable[[], tuple[NDArray, float]],
     *,
     error_message: str,
     settle_s: float = 0.0,
@@ -452,16 +436,12 @@ def _measure_ao_trial(
 
     Parameters
     ----------
-    mirror, mmc, daq : AOMirror, CMMCorePlus, OPMNIDAQ
-        Active mirror, camera core, and camera-clocked waveform controller.
+    mirror, daq : AOMirror, OPMNIDAQ
+        Active mirror and camera-clocked waveform controller.
     coefficients, retained : NDArray
         Trial and last accepted modal coefficients in the active reference.
-    metric_to_use : str
-        Configured scoring method.
-    num_averaged_frames : int
-        Frames to measure per trial.
-    metric_options : dict
-        Gaussian prior and cancellation options for acquire_metric_image.
+    measure : callable
+        Acquire and score an image at the applied correction.
     error_message : str
         Context used when an image acquisition fails.
     settle_s : float
@@ -480,13 +460,7 @@ def _measure_ao_trial(
         _restore_ao_correction(mirror, retained)
         raise ConnectionError("DAQ is not running, check for errors")
     try:
-        return acquire_metric_image(
-            mmc,
-            metric_to_use,
-            num_averaged_frames,
-            opm_nidaq=daq,
-            **metric_options,
-        )
+        return measure()
     except AOCancelled:
         _restore_ao_correction(mirror, retained)
         raise
@@ -496,11 +470,8 @@ def _measure_ao_trial(
 
 
 def _measure_ao_baseline(
-    mmc: CMMCorePlus,
     daq: OPMNIDAQ,
-    metric_to_use: str,
-    num_averaged_frames: int,
-    metric_options: dict[str, Any],
+    measure: Callable[[], tuple[NDArray, float]],
     precision: int,
     *,
     iteration: int = 1,
@@ -512,14 +483,10 @@ def _measure_ao_baseline(
 
     Parameters
     ----------
-    mmc, daq : CMMCorePlus, OPMNIDAQ
-        Active camera and DAQ controller.
-    metric_to_use : str
-        Configured metric name.
-    num_averaged_frames : int
-        Frames to score at the retained state.
-    metric_options : dict
-        Gaussian prior and cancellation options.
+    daq : OPMNIDAQ
+        Active DAQ controller.
+    measure : callable
+        Acquire and score an image at the retained state.
     precision : int
         Significant figures retained in the acceptance metric.
     iteration : int
@@ -540,13 +507,7 @@ def _measure_ao_baseline(
     try:
         if not daq.running():
             raise ConnectionError("DAQ is not running at iteration start")
-        image, metric = acquire_metric_image(
-            mmc,
-            metric_to_use,
-            num_averaged_frames,
-            opm_nidaq=daq,
-            **metric_options,
-        )
+        image, metric = measure()
         if not np.isfinite(metric):
             raise ValueError("Starting AO metric must be finite")
         return image.copy(), round_to_sigfigs(metric, precision)
@@ -981,19 +942,19 @@ def run_ao_optimization(
             print("\n++++++++    STARTING SENSORLESS AO LOOP    ++++++++\n")
 
         # A new prior for each AO position/run, held fixed across all its probes.
-        metric_options = (
-            {"gaussian_prior": GaussianSpotPrior()}
-            if metric_to_use == "gauss_2d"
-            else {}
-        )
-        metric_options["stop_requested"] = stop_requested
-        # Acquire starting image and metric
-        starting_image, starting_metric = _measure_ao_baseline(
+        measure = partial(
+            acquire_metric_image,
             mmc,
-            daq,
             metric_to_use,
             num_averaged_frames,
-            metric_options,
+            opm_nidaq=daq,
+            stop_requested=stop_requested,
+            gaussian_prior=GaussianSpotPrior() if metric_to_use == "gauss_2d" else None,
+        )
+        # Acquire starting image and metric
+        starting_image, starting_metric = _measure_ao_baseline(
+            daq,
+            measure,
             metric_precision,
         )
         all_images.append(starting_image)
@@ -1043,11 +1004,8 @@ def run_ao_optimization(
                     if k > 0:
                         _restore_ao_correction(mirror, current_coeffs)
                         current_opt_image, current_opt_metric = _measure_ao_baseline(
-                            mmc,
                             daq,
-                            metric_to_use,
-                            num_averaged_frames,
-                            metric_options,
+                            measure,
                             metric_precision,
                             iteration=k + 1,
                         )
@@ -1078,13 +1036,10 @@ def run_ao_optimization(
                     sample = (
                         _measure_ao_trial(
                             mirror,
-                            mmc,
                             daq,
                             modal_coeff,
                             current_coeffs,
-                            metric_to_use,
-                            num_averaged_frames,
-                            metric_options,
+                            measure,
                             error_message="Exception in acquiring image",
                         )
                         if mode_success
@@ -1154,13 +1109,10 @@ def run_ao_optimization(
                     active_coeffs[mode] += optimal_delta
                     sample = _measure_ao_trial(
                         mirror,
-                        mmc,
                         daq,
                         active_coeffs,
                         current_coeffs,
-                        metric_to_use,
-                        num_averaged_frames,
-                        metric_options,
+                        measure,
                         settle_s=0.1,
                         error_message="Exception in acquiring optimal image",
                     )
@@ -1225,11 +1177,7 @@ def run_ao_optimization(
                     try:
                         _measure_restored_correction(
                             mirror,
-                            mmc,
-                            daq,
-                            metric_to_use,
-                            num_averaged_frames,
-                            metric_options,
+                            measure,
                             {
                                 "step_index": len(optimal_metrics),
                                 "iteration": k + 1,
@@ -1238,8 +1186,11 @@ def run_ao_optimization(
                                 "modal_coefficients": current_coeffs.copy(),
                                 "historical_best_metric": float(current_opt_metric),
                                 "zero_probe_metric": float(metrics[zero_metric_index]),
+                                "num_averaged_frames": num_averaged_frames,
+                                "metric_name": metric_to_use,
                             },
                             save_dir_path,
+                            stop_requested=stop_requested,
                         )
                     except AOCancelled:
                         raise

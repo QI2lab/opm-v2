@@ -254,13 +254,16 @@ def test_restoration_journal_preserves_distinct_command_and_readbacks(
     ao_loop.acquire.return_value = (ao_loop.image, 0.5)
     ao_loop.real_verify(
         mirror,
-        ao_loop.mmc,
-        ao_loop.daq,
-        "gauss_2d",
-        3,
-        {},
-        {"step_index": 0, "historical_best_metric": 1.0, "zero_probe_metric": 0.7},
+        ao_loop.acquire,
+        {
+            "step_index": 0,
+            "historical_best_metric": 1.0,
+            "zero_probe_metric": 0.7,
+            "num_averaged_frames": 3,
+            "metric_name": "gauss_2d",
+        },
         ao_loop.kwargs["save_dir_path"],
+        stop_requested=None,
     )
     attrs = zarr.open_group(
         str(ao_loop.kwargs["save_dir_path"] / "ao_restore_checks.zarr"), mode="r"
@@ -359,7 +362,7 @@ def test_rejection_in_later_iteration_retains_fresh_baseline_image(ao_loop):
         saved["optimal_coeffs"][1], saved["optimal_coeffs"][0]
     )
     np.testing.assert_array_equal(saved["update_status"], [True, False])
-    assert ao_loop.verify.call_args.args[6]["historical_best_metric"] == 0.5
+    assert ao_loop.verify.call_args.args[2]["historical_best_metric"] == 0.5
 
 
 @pytest.mark.parametrize(
@@ -413,7 +416,7 @@ def test_optimal_keeps_best_measured_probe_with_matching_coefficients(
         return apply(coefficients)
 
     monkeypatch.setattr(ao_loop.mirror, "set_modal_coefficients", command)
-    kwargs = {**ao_loop.kwargs, "num_mode_samples": 5}
+    kwargs = {**ao_loop.kwargs, "num_mode_samples": 5, "verbose": reapply_success}
     sensorless_ao.run_ao_optimization(**kwargs, mode_acceptance="optimal")
     saved = ao_loop.saved.call_args.kwargs
     expected = ao_loop.seed.copy()
@@ -486,7 +489,8 @@ def test_gaussian_prior_covers_probes_candidates_and_resets_each_run(
 
 @pytest.mark.parametrize("acceptance", ["accept all", "optimal", "zero"])
 @pytest.mark.parametrize(
-    "failure", ["probe", "candidate", "probe_metric", "candidate_metric", "fit"]
+    "failure",
+    ["probe", "candidate", "probe_metric", "candidate_metric", "fit", "fit_delta"],
 )
 def test_invalid_ao_updates_restore_the_accepted_correction(
     ao_loop, monkeypatch, acceptance, failure
@@ -517,10 +521,15 @@ def test_invalid_ao_updates_restore_the_accepted_correction(
         monkeypatch.setattr(
             sensorless_ao, "quadratic_fit", lambda *_: (np.nan, np.nan, np.nan)
         )
+    elif failure == "fit_delta":
+        monkeypatch.setattr(
+            sensorless_ao, "quadratic_fit", lambda *_: (-1e-308, 1e308, 1.0)
+        )
     ao_loop.acquire.side_effect = [(ao_loop.image, metric) for metric in metrics]
 
     assert sensorless_ao.run_ao_optimization(
-        **ao_loop.kwargs, mode_acceptance=acceptance
+        **{**ao_loop.kwargs, "verbose": failure == "fit_delta"},
+        mode_acceptance=acceptance,
     )
 
     expected_snaps = {
@@ -528,6 +537,7 @@ def test_invalid_ao_updates_restore_the_accepted_correction(
         "probe_metric": 3,
         "candidate": 4,
         "fit": 4,
+        "fit_delta": 4,
         "candidate_metric": 5,
     }
     assert ao_loop.acquire.call_count == expected_snaps[failure]
@@ -745,15 +755,57 @@ def test_unexpected_acquisition_failure_restores_accepted_state(
     ao_loop.saved.assert_not_called()
 
 
-def test_failed_starting_state_stops_before_imaging(ao_loop, monkeypatch):
+@pytest.mark.parametrize("inherited", [False, True])
+def test_failed_starting_state_stops_before_imaging(ao_loop, inherited):
     """Do not silently optimize from another state if the chosen state fails."""
-    monkeypatch.setattr(ao_loop.mirror, "apply_optimized_voltage", lambda: False)
-    ao_loop.kwargs["starting_mirror_coefficients"] = None
+    invalid = np.full_like(ao_loop.seed, 1000)
+    if inherited:
+        ao_loop.kwargs["starting_mirror_coefficients"] = invalid
+    else:
+        ao_loop.kwargs["starting_mirror_coefficients"] = None
+        ao_loop.mirror.optimized_modal_coeffs = invalid
 
-    with pytest.raises(RuntimeError, match="starting AO mirror correction"):
+    with pytest.raises(
+        RuntimeError,
+        match="inherited AO mirror coefficients"
+        if inherited
+        else "starting AO mirror correction",
+    ):
         sensorless_ao.run_ao_optimization(**ao_loop.kwargs)
 
     ao_loop.acquire.assert_not_called()
+    assert not ao_loop.daq.running()
+    assert not any(task.running for task in ao_loop.driver.tasks)
+
+
+@pytest.mark.parametrize("stop_after_command", [1, 2])
+def test_ao_daq_stop_before_measurement_restores_accepted_state(
+    ao_loop, monkeypatch, stop_after_command
+):
+    """A stopped DAQ must prevent the next baseline or trial exposure."""
+    mirror = ao_loop.mirror
+    apply = mirror.set_modal_coefficients
+    commands = 0
+
+    def command(coefficients):
+        nonlocal commands
+        success = apply(coefficients)
+        commands += 1
+        if commands == stop_after_command:
+            ao_loop.daq.stop_waveform_playback()
+        return success
+
+    monkeypatch.setattr(mirror, "set_modal_coefficients", command)
+    ao_loop.acquire.return_value = (ao_loop.image, 1.0)
+    if stop_after_command == 1:
+        with pytest.raises(RuntimeError, match="DAQ is not running at iteration start"):
+            sensorless_ao.run_ao_optimization(**ao_loop.kwargs)
+    else:
+        with pytest.raises(ConnectionError, match="DAQ is not running"):
+            sensorless_ao.run_ao_optimization(**ao_loop.kwargs)
+    np.testing.assert_array_equal(mirror.current_coeffs, ao_loop.seed)
+    assert ao_loop.acquire.call_count == stop_after_command - 1
+    ao_loop.saved.assert_not_called()
     assert not ao_loop.daq.running()
     assert not any(task.running for task in ao_loop.driver.tasks)
 
@@ -785,6 +837,10 @@ def test_optimization_without_output_directory_retains_correction(ao_loop):
         ({"modes_to_optimize": "unknown"}, "Invalid modes_to_optimize"),
         ({"modes_to_optimize": [7]}, "must be a valid string"),
         ({"starting_mirror_coefficients": [0.1]}, "do not match"),
+        ({"alignment_refocus_every_n_modes": True}, "nonnegative integer"),
+        ({"alignment_refocus_every_n_modes": -1}, "nonnegative integer"),
+        ({"alignment_refocus_every_n_modes": 1.5}, "nonnegative integer"),
+        ({"alignment_refocus_every_n_modes": 1}, "requires 2D AO"),
     ],
 )
 def test_invalid_initialization_does_not_start_acquisition(ao_loop, overrides, message):

@@ -54,6 +54,16 @@ def spot(center=(25.3, 30.2), widths=(2.0, 3.0), amplitude=5000.0):
     )
 
 
+def test_metric_dispatch_without_fixed_spot_prior(capsys):
+    """The standalone Gaussian metric finds its own spot; unknown metrics are invalid."""
+    image = spot()
+    score = ao.get_metric(image, "gauss_2d")
+    assert np.isfinite(score)
+    assert score == pytest.approx(ao.metric_gauss2d(image))
+    assert np.isnan(ao.get_metric(image, "unknown"))
+    assert "unknown not supported" in capsys.readouterr().out
+
+
 def test_dim_broad_probe_uses_initial_spot_prior():
     """A dim aberrated probe scores below the initial spot, without recentering."""
     prior = ao.GaussianSpotPrior()
