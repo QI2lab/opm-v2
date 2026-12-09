@@ -23,15 +23,13 @@ from scipy.ndimage import center_of_mass, laplace
 from scipy.optimize import curve_fit
 
 from opm_v2.engine.debug_printing import info, warning
+from opm_v2.engine.opm_custom_events import create_stage_event
 from opm_v2.hardware.AOMirror import ZERNIKE_MODE_NAMES
 from opm_v2.hardware.camera import prepare_internal_snap, snap_with_recovery
 from opm_v2.utils.ao_cancel import AOCancelled, check_ao_stop
 from opm_v2.utils.ao_policy import PREVIOUS_Z, initial_correction
 from opm_v2.utils.metadata_serialization import json_metadata
 from opm_v2.utils.position_tools import (
-    ao_grid_cells,
-    ao_grid_positions,
-    nearest_ao_grid_indices,
     rounded_geometry_metadata,
     stage_coordinate_metadata,
 )
@@ -44,6 +42,7 @@ if TYPE_CHECKING:
     from matplotlib.axes import Axes
     from numpy.typing import NDArray
     from pymmcore_plus import CMMCorePlus
+    from useq import MDAEvent
 
     from opm_v2.hardware.AOMirror import AOMirror
     from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
@@ -2111,12 +2110,9 @@ def metric_localize_gauss2d(image: NDArray) -> float:
 
 def run_ao_grid_mapping(
     ao_dict: dict,
-    stage_positions: list,
-    position_indices: list[int] | None = None,
+    grid_plan: dict,
     previous_grid_coefficients: NDArray | None = None,
     previous_grid_reference_state: str | None = None,
-    num_tile_positions: int = 1,
-    num_scan_positions: int = 1,
     verbose: bool = True,
     correction_history: AOCorrectionHistory | None = None,
     time_idx: int = 0,
@@ -2127,32 +2123,22 @@ def run_ao_grid_mapping(
     mmc: CMMCorePlus,
     mirror: AOMirror,
     daq: OPMNIDAQ,
-    grid_bounds_um: dict,
-    tile_bounds_um: NDArray,
-    angle_deg: float,
-    camera_zstage_orientation: str,
-    spatial_geometry: dict | None = None,
+    move_stage: Callable[[MDAEvent], dict[str, float]],
 ) -> AOGridResult | None:
     """Measure equal spatial cells and assign one correction to each whole tile.
 
     Parameters
     ----------
-    stage_positions : list
-        Experimental stage positions. Optimized for stage scan acquisitions
-    position_indices : list[int] or None
-        Global AO position-array indices represented by ``stage_positions``.
-        ``None`` maps the positions contiguously from index zero.
+    ao_dict : dict
+        AO optimization settings.
+    grid_plan : dict
+        Final AO targets and whole-tile assignments derived from the resolved
+        imaging ROI by the acquisition planner.
     previous_grid_coefficients : numpy.ndarray or None
         Coarse AO-grid coefficients from the preceding logical Z level, in the
         same grid-point order. ``None`` starts every AO point from the GUI state.
     previous_grid_reference_state : str or None
         Mirror reference associated with ``previous_grid_coefficients``.
-    ao_dict : dict
-        A dictionary containing AO optimization parameters
-    num_tile_positions : int
-        Number of lateral tile positions represented in the grid.
-    num_scan_positions : int
-        Number of scan-axis positions represented in the grid.
     save_dir_path : Path
         Explicit destination for grid geometry and optimization results.
     verbose : bool, optional
@@ -2166,23 +2152,16 @@ def run_ao_grid_mapping(
         Logical acquisition depth layer.
 
     stop_requested : callable or None
-        Cooperative cancellation predicate checked between grid positions.
+        Cooperative cancellation predicate checked before and after grid moves
+        and during optimization.
     mmc : CMMCorePlus
         Camera and stages owned by the acquisition engine.
     mirror : AOMirror
         Adaptive optics mirror.
     daq : OPMNIDAQ
         Camera-clocked laser and galvo controller.
-    grid_bounds_um : dict
-        Explicit overall acquisition bounds in laboratory scan X/stage Y, um.
-    tile_bounds_um : numpy.ndarray
-        Camera-extended tile footprints in that same frame, as xmin/xmax/ymin/ymax.
-    angle_deg : float
-        Calibrated OPM angle for the laboratory-to-stage transform.
-    camera_zstage_orientation : str
-        Configured sign of physical Z for increasing sample depth.
-    spatial_geometry : dict or None
-        Planner's explicit requested-bound provenance and commanded support.
+    move_stage : callable
+        Standard XYZ stage-move setup returning the settled physical readback.
 
     Returns
     -------
@@ -2192,42 +2171,26 @@ def run_ao_grid_mapping(
     Raises
     ------
     RuntimeError
-        If a grid-point optimization fails to complete.
+        If a stage move or grid-point optimization fails to complete.
     KeyError
         If the AO configuration omits a required optimization setting.
     ValueError
-        If global position indices do not match the supplied stage positions.
+        If inherited grid coefficients do not match the planned AO cells.
     """
+    stage_positions = grid_plan["stage_positions"]
+    position_indices = grid_plan["position_indices"]
+    ao_stage_positions = grid_plan["ao_stage_positions"]
+    ao_grid_indices = np.asarray(grid_plan["tile_ao_indices"], dtype=int)
+    num_scan_positions = grid_plan["num_scan_positions"]
+    num_tile_positions = grid_plan["num_tile_positions"]
+    angle_deg = grid_plan["angle_deg"]
+    camera_zstage_orientation = grid_plan["camera_zstage_orientation"]
     if verbose:
         print(
             "\n++++++++++++++++ RUNNING SENSORLESS GRID AO ++++++++++++++++\n",
             f"\nAO save directory: {save_dir_path}",
             f"\nNumber of experiment stage positions: {len(stage_positions)}\n",
         )
-    if position_indices is None:
-        position_indices = list(range(len(stage_positions)))
-    if len(position_indices) != len(stage_positions):
-        raise ValueError(
-            "AO grid position indices must match the number of stage positions"
-        )
-
-    ao_stage_positions = ao_grid_positions(
-        stage_positions,
-        num_scan_positions=num_scan_positions,
-        num_tile_positions=num_tile_positions,
-        bounds_um=grid_bounds_um,
-        angle_deg=angle_deg,
-        camera_zstage_orientation=camera_zstage_orientation,
-    )
-    cells = ao_grid_cells(grid_bounds_um, num_scan_positions, num_tile_positions)
-    # Validate the complete mapping before moving or optimizing any grid point.
-    ao_grid_indices = nearest_ao_grid_indices(
-        stage_positions,
-        ao_stage_positions,
-        cell_bounds_um=cells,
-        tile_bounds_um=tile_bounds_um,
-    )
-
     # Save AO optimization results here
     num_ao_pos = len(ao_stage_positions)
     ao_grid_wfc_coeffs = np.zeros(
@@ -2326,16 +2289,16 @@ def run_ao_grid_mapping(
         "coordinate_frame": "depth_normalized_laboratory_scan_x_stage_y",
         "grid_bounds_um": {
             axis: np.round(values, 3).tolist()
-            for axis, values in grid_bounds_um.items()
+            for axis, values in grid_plan["grid_bounds_um"].items()
         },
-        "cell_bounds_um": np.round(cells, 3).tolist(),
-        "tile_bounds_um": np.round(tile_bounds_um, 3).tolist(),
+        "cell_bounds_um": np.round(grid_plan["cell_bounds_um"], 3).tolist(),
+        "tile_bounds_um": np.round(grid_plan["tile_bounds_um"], 3).tolist(),
         "position_indices": list(position_indices),
         "tile_ao_indices": ao_grid_indices.tolist(),
         "assignment": "largest_xy_overlap_area",
         "tie_break": "lowest_grid_index_y_major_x_minor",
         "correction_scope": "entire_tile",
-        "spatial_geometry": rounded_geometry_metadata(spatial_geometry),
+        "spatial_geometry": rounded_geometry_metadata(grid_plan["spatial_geometry"]),
         "ao_positions": [
             stage_coordinate_metadata(
                 position,
@@ -2358,29 +2321,15 @@ def run_ao_grid_mapping(
                 f"+++ \nMoving stage to position {ao_pos_idx + 1}/{num_ao_pos}: \n{ao_stage_positions[ao_pos_idx]}+++"
             )
 
-        target_x = ao_stage_positions[ao_pos_idx]["x"]
-        target_y = ao_stage_positions[ao_pos_idx]["y"]
-        target_z = ao_stage_positions[ao_pos_idx]["z"]
-
-        mmc.setPosition(np.round(target_z, 3))
-        mmc.waitForDevice(mmc.getFocusDevice())
-        mmc.setXYPosition(np.round(float(target_x), 3), np.round(float(target_y), 3))
-        current_x, current_y = mmc.getXYPosition()
-
-        while not (np.isclose(current_x, target_x, 0.0, 1.0)) or not (
-            np.isclose(current_y, target_y, 0.0, 1.0)
-        ):
-            current_x, current_y = mmc.getXYPosition()
-            time.sleep(0.5)
-
-        geometry_metadata["ao_positions"][ao_pos_idx]["stage_readback_um"] = {
-            "x": float(np.round(current_x, 3)),
-            "y": float(np.round(current_y, 3)),
-            "z": float(np.round(mmc.getZPosition(), 3)),
-        }
+        readback = move_stage(create_stage_event(ao_stage_positions[ao_pos_idx]))
+        geometry_metadata["ao_positions"][ao_pos_idx]["stage_readback_um"] = (
+            rounded_geometry_metadata(readback)
+        )
         save_json(geometry_metadata, geometry_path)
+        if stop_requested is not None and stop_requested():
+            return None
 
-        current_save_dir = save_dir_path / Path(f"grid_pos_{int(ao_pos_idx)}")
+        current_save_dir = save_dir_path / f"grid_pos_{ao_pos_idx}"
         current_save_dir.mkdir(exist_ok=True)
 
         if layer_initializers is not None:

@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from threading import Event
 
 import numpy as np
 import pytest
@@ -217,6 +218,74 @@ def test_stop_during_a_real_ao_probe_restores_the_retained_mirror(
     np.testing.assert_allclose(devices.drivers.mirror.voltage, retained, atol=1e-8)
     assert devices.measurements and not devices.frames and not devices.sequence_attempts
     assert not list(workspace_tmp_path.rglob("ao_results.zarr"))
+    assert not devices.daq.running() and not devices.drivers.daq.digital.any()
+    assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["position-error", "stop"])
+def test_ao_grid_does_not_measure_after_failed_or_stopped_stage_move(
+    stop,
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    monkeypatch,
+    thread_errors,
+):
+    """Stop before optical measurement when the shared motion setup cannot finish."""
+    controller, _ = mock_app(
+        opm_config_factory(
+            mode="stage",
+            camera_shape=(32, 16),
+            updates={"acq_config": {"AO": {"ao_mode": "grid at start"}}},
+        )
+    )
+    devices = mock_microscope(controller)
+    core = controller.mmc
+    retained = devices.drivers.mirror.voltage.copy()
+    move = core.setXYPosition
+    entered, release = Event(), Event()
+
+    def move_to_target(*args):
+        # The cell center is not a scan origin. Inject only device behavior
+        # there; keep the normal event setup, waits and position checks.
+        if args == (2.0, 6.0):
+            if not stop:
+                entered.set()
+                return move(4.0, 6.0)
+            move(*args)
+            entered.set()
+            assert release.wait(10), "Grid stage move was not released"
+            return None
+        return move(*args)
+
+    monkeypatch.setattr(core, "setXYPosition", move_to_target)
+    controller.mda_widget.setValue(
+        MDASequence(grid_plan=GridFromEdges(top=4, bottom=0, left=0, right=12))
+    )
+    controller.mda_widget.save_info.setValue(workspace_tmp_path / "grid.ome.zarr")
+    settings = controller.opm_settings_widget
+    with wait_for_acquisition(controller, qtbot):
+        try:
+            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+            if stop:
+                qtbot.waitUntil(entered.is_set, timeout=5000)
+                qtbot.mouseClick(settings.stop_button, Qt.MouseButton.LeftButton)
+        finally:
+            release.set()
+    assert entered.is_set()
+    assert core.mda.status.finish_reason.name == ("CANCELED" if stop else "ERRORED")
+    if stop:
+        assert not thread_errors
+    else:
+        assert len(thread_errors) == 1
+        assert "Stage stopped outside the target tolerance" in str(thread_errors[0])
+    assert not devices.measurements and not devices.sequence_attempts
+    assert not controller.data_handler.is_finalized
+    np.testing.assert_allclose(devices.drivers.mirror.voltage, retained, atol=1e-8)
+    assert not list(workspace_tmp_path.rglob("ao_results.zarr"))
+    assert devices.properties[(devices.xy, "ScanState")] == "Idle"
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()
     assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
 

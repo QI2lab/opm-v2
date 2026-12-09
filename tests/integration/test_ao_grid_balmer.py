@@ -8,11 +8,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import numpy as np
+from tests._hardware_mocks import make_mock_engine
 
 from opm_v2.utils import sensorless_ao
+from opm_v2.utils.position_tools import plan_ao_grid
 
 
-def test_balmer_full_grid_mapping_at_four_depths_without_controller(
+def test_balmer_full_grid_mapping_at_four_depths_through_shared_stage_setup(
     monkeypatch, workspace_tmp_path
 ):
     """Visit all cells and update only each depth's global whole-tile states."""
@@ -102,7 +104,12 @@ def test_balmer_full_grid_mapping_at_four_depths_without_controller(
     command = {"x": 0.0, "y": 0.0, "z": 0.0}
     stage = MagicMock()
     stage.getFocusDevice.return_value = "fake_focus"
-    stage.setPosition.side_effect = lambda z: command.update(z=float(z))
+    stage.getXYStageDevice.return_value = "fake_xy"
+    stage.hasProperty.return_value = False
+    stage.getDeviceTimeoutMs.return_value = 5000
+    stage.hasDeviceTimeout.return_value = False
+    stage._last_xy_position = {}
+    stage.setZPosition.side_effect = lambda z: command.update(z=float(z))
     stage.setXYPosition.side_effect = lambda x, y: command.update(
         x=float(x), y=float(y)
     )
@@ -110,6 +117,11 @@ def test_balmer_full_grid_mapping_at_four_depths_without_controller(
     # production settling tolerance. They must remain separate in the artifact.
     stage.getXYPosition.side_effect = lambda: (command["x"] + 0.1, command["y"] + 0.1)
     stage.getZPosition.side_effect = lambda: command["z"] + 0.1
+    engine = make_mock_engine(
+        core=stage,
+        config={"OPM": {"stage_move_speed": 0.05}},
+        simulate_hardware=False,
+    )
     optimization_starts = []
 
     def optimize(**kwargs):
@@ -138,15 +150,24 @@ def test_balmer_full_grid_mapping_at_four_depths_without_controller(
         output.mkdir()
         modal_before = mirror.positions_modal_array.copy()
         voltage_before = mirror.positions_voltage_array.copy()
+        grid_plan = plan_ao_grid(
+            [positions[i] for i in indices],
+            position_indices=indices,
+            num_scan_positions=3,
+            num_tile_positions=3,
+            grid_bounds_um=bounds,
+            tile_bounds_um=footprints,
+            angle_deg=calibration["angle_deg"],
+            camera_zstage_orientation=calibration["camera_Zstage_orientation"],
+            spatial_geometry=spatial_geometry,
+        )
         result = sensorless_ao.run_ao_grid_mapping(
             mmc=stage,
             mirror=mirror,
             daq=MagicMock(),
             ao_dict=ao_dict,
-            stage_positions=[positions[i] for i in indices],
-            position_indices=indices,
-            num_scan_positions=3,
-            num_tile_positions=3,
+            grid_plan=grid_plan,
+            move_stage=engine._setup_stage_move,
             save_dir_path=output,
             verbose=False,
             time_idx=0,
@@ -157,11 +178,6 @@ def test_balmer_full_grid_mapping_at_four_depths_without_controller(
             previous_grid_reference_state=None
             if previous is None
             else previous.reference_state,
-            grid_bounds_um=bounds,
-            tile_bounds_um=footprints,
-            angle_deg=calibration["angle_deg"],
-            camera_zstage_orientation=calibration["camera_Zstage_orientation"],
-            spatial_geometry=spatial_geometry,
         )
         assert result is not None
         assert result.modal_coefficients.shape == (9, 2)
@@ -245,5 +261,8 @@ def test_balmer_full_grid_mapping_at_four_depths_without_controller(
     assert stage.setXYPosition.call_args_list == [
         call(x, y) for x, y in expected_all_xy
     ]
-    assert stage.setPosition.call_args_list == [call(z) for z in expected_all_z]
-    assert stage.waitForDevice.call_args_list == [call("fake_focus")] * 36
+    assert stage.setZPosition.call_args_list == [call(z) for z in expected_all_z]
+    assert stage.waitForDevice.call_args_list == [call("fake_xy")] * 36
+    assert stage.waitForSystem.call_count == engine._stage_move_count == 36
+    # Only the shared Stage-Move setup reads the stage before and after motion.
+    assert stage.getXYPosition.call_count == stage.getZPosition.call_count == 2 * 36

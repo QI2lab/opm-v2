@@ -897,7 +897,7 @@ class OPMEngineV2(MDAEngine):
             # The standard pymmcore-plus engine owns XYZ positioning and
             # waitForSystem. OPM only prepares ASI scan state, speed, and
             # the XY-specific timeout around that standard setup.
-            self._setup_stage_move(event, data_dict)
+            self._setup_stage_move(event)
 
         elif action_name == ACTION_ASI_SETUP_SCAN:
             self._setup_stage_scan(data_dict)
@@ -908,22 +908,10 @@ class OPMEngineV2(MDAEngine):
                 self._configure_ao_imaging(data_dict["Camera"], data_dict["AO"])
 
         elif action_name == ACTION_AO_GRID:
-            # apply optimized position
-            if data_dict["AO"]["apply_ao_map"]:
-                debug("AO GRID", "Applying existing mirror position.")
-
-            # run adaptive optics over a grid of positions.
-            else:
+            if not data_dict["AO"]["apply_ao_map"]:
                 self._configure_ao_imaging(
                     data_dict["Camera"], data_dict["AO"]["ao_dict"]
                 )
-
-                # Set ASI stage speed for moves
-                stage_move_speed = self._config["OPM"]["stage_move_speed"]
-                xy_stage = self.mmcore.getXYStageDevice()
-                for prop in XY_SPEED_PROPERTIES.values():
-                    if self.mmcore.hasProperty(xy_stage, prop):
-                        self.mmcore.setProperty(xy_stage, prop, stage_move_speed)
 
         elif action_name == ACTION_DAQ:
             # Update daq waveform values and setup daq for playback
@@ -965,17 +953,20 @@ class OPMEngineV2(MDAEngine):
             mirror.positions_voltage_array[:] = mirror.current_voltage
         self._acquisition_output_directory = Path(state["output_directory"])
 
-    def _setup_stage_move(self, event: MDAEvent, data_dict: dict) -> None:
+    def _setup_stage_move(self, event: MDAEvent) -> dict[str, float]:
         """Move through the upstream engine with ASI speed, timeout, and readback handling.
 
         Parameters
         ----------
         event : MDAEvent
             Event specifying absolute XYZ positions in micrometers.
-        data_dict : dict
-            OPM action data containing stage motion settings.
+
+        Returns
+        -------
+        dict[str, float]
+            Settled physical XYZ readback in micrometers.
         """
-        stage_data = data_dict["Stage"]
+        stage_data = event.action.data["Stage"]
         stage_move_speed = float(self._config["OPM"]["stage_move_speed"])
         normal_stage_move_speed_x = float(
             stage_data.get("move_speed_x_mm_s", stage_move_speed)
@@ -1067,6 +1058,11 @@ class OPMEngineV2(MDAEngine):
                 f"target=({target_x:.2f}, {target_y:.2f}) um"
             )
         self._stage_move_count += 1
+        return {
+            "x": float(current_x),
+            "y": float(current_y),
+            "z": float(self.mmcore.getZPosition()),
+        }
 
     def _setup_stage_scan(self, data_dict: dict) -> None:
         """Program ASI scan timing and arm the camera for its start pulse.
@@ -1380,16 +1376,9 @@ class OPMEngineV2(MDAEngine):
                         correction_history=history,
                         time_idx=time_idx,
                         z_idx=z_idx,
-                        stage_positions=ao["stage_positions"],
-                        position_indices=ao.get("position_indices"),
-                        grid_bounds_um=ao.get("grid_bounds_um"),
-                        tile_bounds_um=ao.get("tile_bounds_um"),
-                        angle_deg=ao.get("angle_deg"),
-                        camera_zstage_orientation=ao.get("camera_zstage_orientation"),
-                        spatial_geometry=ao.get("spatial_geometry"),
+                        grid_plan=ao,
+                        move_stage=self._setup_stage_move,
                         ao_dict=ao["ao_dict"],
-                        num_tile_positions=ao["num_tile_positions"],
-                        num_scan_positions=ao["num_scan_positions"],
                         save_dir_path=ao["output_path"],
                         verbose=DEBUGGING,
                     )

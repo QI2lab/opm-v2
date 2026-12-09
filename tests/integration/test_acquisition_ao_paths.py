@@ -14,6 +14,7 @@ from opm_v2.engine.opm_custom_events import (
     ACTION_AO_MIRROR_UPDATE,
     ACTION_AO_OPTIMIZE,
     ACTION_O2O3_AUTOFOCUS,
+    ACTION_STAGE_MOVE,
 )
 from opm_v2.engine.setup_events import setup_timelapse
 
@@ -117,6 +118,17 @@ def test_ao_schedule_applies_the_saved_optical_correction(
     )
     controller, _ = mock_app(config)
     devices = mock_microscope(controller)
+    grid = schedule.startswith("grid")
+    stage_moves = []
+    if grid:
+        move = controller.opm_engine._setup_stage_move
+
+        def record_move(event):
+            readback = move(event)
+            stage_moves.append((event.x_pos, event.y_pos, event.z_pos))
+            return readback
+
+        monkeypatch.setattr(controller.opm_engine, "_setup_stage_move", record_move)
     position_updates = []
     update_position = devices.mirror.update_positions_array
 
@@ -144,7 +156,6 @@ def test_ao_schedule_applies_the_saved_optical_correction(
     actions = [
         event.action for event in started if isinstance(event.action, CustomAction)
     ]
-    grid = schedule.startswith("grid")
     per_position = schedule == "at xyz position"
     optimizations = [
         action.data["AO"]
@@ -161,6 +172,21 @@ def test_ao_schedule_applies_the_saved_optical_correction(
     positions = 2 * layers
     assert controller.data_handler.index_sizes["p"] == positions
     if grid:
+        for action in actions:
+            if action.name == ACTION_AO_GRID and action.data["AO"]["apply_ao_map"]:
+                assert action.data["AO"]["ao_dict"] == optimizations[0]["ao_dict"]
+                assert "ao_stage_positions" not in action.data["AO"]
+        expected_moves = []
+        for event in started:
+            name = getattr(event.action, "name", None)
+            if name == ACTION_STAGE_MOVE:
+                expected_moves.append((event.x_pos, event.y_pos, event.z_pos))
+            elif name == ACTION_AO_GRID and not event.action.data["AO"]["apply_ao_map"]:
+                expected_moves.extend(
+                    tuple(p[axis] for axis in "xyz")
+                    for p in event.action.data["AO"]["ao_stage_positions"]
+                )
+        assert stage_moves == expected_moves
         assert [
             (payload["time_idx"], payload.get("z_idx", 0)) for payload in optimizations
         ] == [(t, z) for t in due for z in range(layers)]
@@ -181,6 +207,20 @@ def test_ao_schedule_applies_the_saved_optical_correction(
             geometry = json.loads((output / "ao_grid_geometry.json").read_text())
             assert geometry["position_indices"] == [2 * z_idx, 2 * z_idx + 1]
             assert geometry["tile_ao_indices"] == [0, 1]
+            assert geometry["tile_ao_indices"] == payload["tile_ao_indices"]
+            assert (
+                geometry["cell_bounds_um"]
+                == np.round(payload["cell_bounds_um"], 3).tolist()
+            )
+            for recorded, target in zip(
+                geometry["ao_positions"], payload["ao_stage_positions"], strict=True
+            ):
+                assert recorded["physical_stage_command_um"] == {
+                    axis: target[axis] for axis in "xyz"
+                }
+                assert recorded["stage_readback_um"] == pytest.approx(
+                    recorded["physical_stage_command_um"], abs=0.1
+                )
             measurements = [
                 (2 * z_idx + i, output / f"grid_pos_{i}" / "ao_results.zarr")
                 for i in range(2)

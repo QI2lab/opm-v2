@@ -71,12 +71,11 @@ from opm_v2.utils.laser_modes import (
     validate_simultaneous_exposures,
 )
 from opm_v2.utils.position_tools import (
-    ao_grid_cells,
-    ao_grid_positions,
     apply_oblique_scan_correction,
     compose_stage_positions,
     expand_stage_positions_for_depth,
     oblique_camera_extents_um,
+    plan_ao_grid,
     rounded_geometry_metadata,
     sample_depth_levels_um,
     split_stage_scan_bounds,
@@ -530,7 +529,7 @@ def _coordinate_range(
     )
 
 
-def resolve_ao_spatial_geometry(
+def resolve_imaging_spatial_geometry(
     *,
     stage_positions: list[dict[str, float]],
     spatial_items: Sequence[SpatialItem],
@@ -635,44 +634,17 @@ def resolve_ao_spatial_geometry(
     }
 
 
-def configure_ao_grid_geometry(event: MDAEvent, geometry: dict, config: dict) -> None:
-    """Attach the same resolved spatial geometry used by preflight metadata.
-
-    Parameters
-    ----------
-    event : MDAEvent
-        AO grid action updated in place.
-    geometry : dict
-        Resolved grid and tile bounds.
-    config : dict
-        OPM calibration containing the angle and Z orientation.
-    """
-    event.action.data["AO"].update(
-        {
-            "grid_bounds_um": geometry["grid_bounds_um"],
-            "tile_bounds_um": geometry["tile_bounds_um"],
-            "spatial_geometry": geometry,
-            "angle_deg": float(config["OPM"]["angle_deg"]),
-            "camera_zstage_orientation": str(
-                config["OPM"]["camera_Zstage_orientation"]
-            ),
-        }
-    )
-
-
 def resolved_spatial_plan_summary(
     *,
     spatial_items: Sequence[SpatialItem],
     stage_positions: list[dict[str, float]],
-    ao_mode: str,
     config: dict,
-    ao_geometry: dict | None = None,
+    ao_grid_plans: Sequence[dict] = (),
 ) -> dict:
     """Describe the persisted input plane and the resolved acquisition positions.
 
-    The summary is built from the same parsed useq positions and AO grid helper
-    used by acquisition execution.  It is suitable for both console preflight
-    diagnostics and OME-Zarr global metadata.
+    Use the completed imaging and AO plans for preflight diagnostics and
+    OME-Zarr global metadata.
 
     Parameters
     ----------
@@ -680,12 +652,10 @@ def resolved_spatial_plan_summary(
         Parsed requested positions and ROI planes.
     stage_positions : list[dict[str, float]]
         Final physical tile origins across depth layers.
-    ao_mode : str
-        Effective optimization schedule, after timing normalization.
     config : dict
         Acquisition settings and fallback coverslip slopes.
-    ao_geometry : dict or None
-        Resolved support and bounds; required for a grid AO schedule.
+    ao_grid_plans : sequence of dict
+        Resolved AO layers, empty when grid optimization is not scheduled.
 
     Returns
     -------
@@ -765,26 +735,12 @@ def resolved_spatial_plan_summary(
     }
 
     ao_summary = None
-    if "grid" in ao_mode and stage_positions:
-        if ao_geometry is None:
-            raise ValueError("AO grid summary requires explicit acquisition geometry")
-        ao_config = config["acq_config"]["AO"]
-        n_scan = int(ao_config["num_scan_positions"])
-        n_tile = int(ao_config["num_tile_positions"])
-        ao_targets: list[dict[str, float]] = []
-        for indices in stage_position_z_groups(stage_positions):
-            ao_targets.extend(
-                ao_grid_positions(
-                    [stage_positions[index] for index in indices],
-                    num_scan_positions=n_scan,
-                    num_tile_positions=n_tile,
-                    bounds_um=ao_geometry["grid_bounds_um"],
-                    angle_deg=float(config["OPM"]["angle_deg"]),
-                    camera_zstage_orientation=str(
-                        config["OPM"]["camera_Zstage_orientation"]
-                    ),
-                )
-            )
+    if ao_grid_plans:
+        ao_targets = [
+            position
+            for plan in ao_grid_plans
+            for position in plan["ao_stage_positions"]
+        ]
         ao_summary = {
             "count": len(ao_targets),
             "x_range_um": _coordinate_range(ao_targets, "x"),
@@ -794,10 +750,8 @@ def resolved_spatial_plan_summary(
         summary["resolved_ao_grid_positions"] = ao_summary
         summary["ao_spatial_geometry"] = rounded_geometry_metadata(
             {
-                **ao_geometry,
-                "cell_bounds_um": ao_grid_cells(
-                    ao_geometry["grid_bounds_um"], n_scan, n_tile
-                ).tolist(),
+                **ao_grid_plans[0]["spatial_geometry"],
+                "cell_bounds_um": ao_grid_plans[0]["cell_bounds_um"],
             }
         )
 
@@ -959,9 +913,8 @@ def _resolve_image_spatial_plan(
     camera_crop_x: int,
     camera_crop_y: int,
     pixel_size_um: float,
-    ao_mode: str,
-) -> tuple[list[dict], NDArray, dict, dict]:
-    """Resolve projection/mirror tiles and their shared AO geometry.
+) -> tuple[list[dict], NDArray, dict]:
+    """Resolve projection/mirror imaging tiles and their ROI geometry.
 
     Parameters
     ----------
@@ -975,19 +928,17 @@ def _resolve_image_spatial_plan(
         Camera dimensions in pixels.
     pixel_size_um : float
         Pixel calibration in micrometers.
-    ao_mode : str
-        Effective AO schedule used in the summary.
 
     Returns
     -------
-    tuple[list[dict], NDArray, dict, dict]
-        Tile origins, sample-depth levels, AO geometry, and spatial-plan metadata.
+    tuple[list[dict], NDArray, dict]
+        Tile origins, sample-depth levels, and resolved imaging ROI geometry.
     """
     stage_positions, depths = _resolve_image_positions(
         mmc, config, plans, camera_crop_x, camera_crop_y, pixel_size_um
     )
     acq = config["acq_config"]
-    geometry = resolve_ao_spatial_geometry(
+    geometry = resolve_imaging_spatial_geometry(
         stage_positions=stage_positions,
         spatial_items=plans["positions"],
         mda_grid_plan=plans["grid"],
@@ -998,14 +949,7 @@ def _resolve_image_spatial_plan(
         )[0],
         tile_width_um=camera_crop_x * pixel_size_um,
     )
-    summary = resolved_spatial_plan_summary(
-        spatial_items=plans["positions"],
-        stage_positions=stage_positions,
-        ao_mode=ao_mode,
-        config=config,
-        ao_geometry=geometry,
-    )
-    return stage_positions, depths, geometry, summary
+    return stage_positions, depths, geometry
 
 
 def _timepoint_plan(
@@ -1477,7 +1421,8 @@ class AOEventScheduler:
             )
         self.output_dir = output.parent
         self._event: MDAEvent | None = None
-        self._z_groups: dict[int, tuple[int, list[int]]] = {}
+        self._single_grid_plan: dict = {}
+        self._z_groups: dict[int, tuple[int, dict]] = {}
         if self.ao_mode == "none":
             return
         grid = "grid" in self.ao_mode
@@ -1492,29 +1437,74 @@ class AOEventScheduler:
 
     def set_positions(
         self, stage_positions: list[dict], geometry: dict, config: dict
-    ) -> None:
-        """Bind the AO template to the resolved physical tile geometry.
+    ) -> list[dict]:
+        """Plan AO layers only after the physical imaging tiles are resolved.
 
         Parameters
         ----------
         stage_positions : list[dict]
             Final physical positions in acquisition order.
         geometry : dict
-            Resolved AO grid and tile footprints.
+            Completed imaging ROI and tile footprints.
         config : dict
             Calibrated OPM angle and orientation.
+
+        Returns
+        -------
+        list[dict]
+            Prepared AO grid layers shared by event scheduling and metadata.
         """
         self._stage_positions = stage_positions
-        if self._event is None:
-            return
-        if "grid" in self.ao_mode:
-            self._event.action.data["AO"]["stage_positions"] = stage_positions
-            configure_ao_grid_geometry(self._event, geometry, config)
-            groups = stage_position_z_groups(stage_positions)
-            if len(groups) > 1:
-                self._z_groups = {
-                    group[0]: (index, group) for index, group in enumerate(groups)
-                }
+        if "grid" not in self.ao_mode:
+            return []
+        ao = self._event.action.data["AO"]
+        grid_settings = {
+            "num_scan_positions": ao["num_scan_positions"],
+            "num_tile_positions": ao["num_tile_positions"],
+            "grid_bounds_um": geometry["grid_bounds_um"],
+            "angle_deg": float(config["OPM"]["angle_deg"]),
+            "camera_zstage_orientation": str(
+                config["OPM"]["camera_Zstage_orientation"]
+            ),
+            "spatial_geometry": geometry,
+        }
+        ao["grid_bounds_um"] = geometry["grid_bounds_um"]
+        plans = [
+            plan_ao_grid(
+                [stage_positions[i] for i in indices],
+                position_indices=indices,
+                tile_bounds_um=[geometry["tile_bounds_um"][i] for i in indices],
+                **grid_settings,
+            )
+            for indices in stage_position_z_groups(stage_positions)
+        ]
+        if len(plans) == 1:
+            self._single_grid_plan = plans[0]
+        else:
+            self._z_groups = {
+                plan["position_indices"][0]: (index, plan)
+                for index, plan in enumerate(plans)
+            }
+        return plans
+
+    def _measurement_event(self, grid_plan: dict, **updates: object) -> MDAEvent:
+        """Copy the AO template, attaching geometry only to measurement events.
+
+        Parameters
+        ----------
+        grid_plan : dict
+            Resolved AO layer, empty for a single-position optimization.
+        **updates : object
+            Measurement's output path and schedule indices.
+
+        Returns
+        -------
+        MDAEvent
+            AO measurement with the selected plan and schedule.
+        """
+        event = self._event.model_copy(deep=True)
+        event.action.data["AO"].update(deepcopy(grid_plan), **updates)
+        return event
 
     def append_timepoint_setup(
         self,
@@ -1576,7 +1566,7 @@ class AOEventScheduler:
             Event list extended in place.
         """
         if self.ao_mode in ("once at start", "grid at start") and not self._z_groups:
-            events.append(self._event.model_copy(deep=True))
+            events.append(self._measurement_event(self._single_grid_plan))
 
     def append_timepoint_event(self, events: list[MDAEvent], time_idx: int) -> None:
         """Append an optimization at the configured timepoint cadence.
@@ -1601,9 +1591,11 @@ class AOEventScheduler:
             suffix = "grid" if grid else "optimize"
         directory = self.output_dir / f"time_{time_idx}_ao_{suffix}"
         directory.mkdir(exist_ok=True)
-        event = self._event.model_copy(deep=True)
-        event.action.data["AO"].update(output_path=directory, time_idx=time_idx)
-        events.append(event)
+        events.append(
+            self._measurement_event(
+                self._single_grid_plan, output_path=directory, time_idx=time_idx
+            )
+        )
 
     def append_grid_for_position(
         self, events: list[MDAEvent], time_idx: int, pos_idx: int
@@ -1628,20 +1620,14 @@ class AOEventScheduler:
             return False
         if self.ao_mode == "grid at timepoints" and time_idx % self._interval:
             return False
-        z_idx, indices = self._z_groups[pos_idx]
+        z_idx, plan = self._z_groups[pos_idx]
         directory = self.output_dir / f"time_{time_idx}_z_{z_idx}_ao_grid_results"
         directory.mkdir(parents=True, exist_ok=True)
-        event = self._event.model_copy(deep=True)
-        payload = event.action.data["AO"]
-        payload.update(
-            stage_positions=[self._stage_positions[i] for i in indices],
-            position_indices=indices,
-            tile_bounds_um=[payload["tile_bounds_um"][i] for i in indices],
-            output_path=directory,
-            time_idx=time_idx,
-            z_idx=z_idx,
+        events.append(
+            self._measurement_event(
+                plan, output_path=directory, time_idx=time_idx, z_idx=z_idx
+            )
         )
-        events.append(event)
         return True
 
     def append_position_update(self, events: list[MDAEvent], pos_idx: int) -> None:
@@ -1701,9 +1687,9 @@ class AOEventScheduler:
                 dirname = f"time_{time_idx}_{dirname}"
             directory = self.output_dir / dirname
             directory.mkdir(exist_ok=True)
-            event = self._event.model_copy(deep=True)
-            event.action.data["AO"].update(output_path=directory, pos_idx=pos_idx)
-            events.append(event)
+            events.append(
+                self._measurement_event({}, output_path=directory, pos_idx=pos_idx)
+            )
         self.append_position_update(events, pos_idx)
 
 
@@ -2112,7 +2098,6 @@ def setup_timelapse(
     spatial_plan = resolved_spatial_plan_summary(
         spatial_items=spatial_items,
         stage_positions=stage_positions,
-        ao_mode=ao_mode,
         config=config,
     )
 
@@ -2376,21 +2361,26 @@ def _setup_image_scan(
     if not projection and time_interval == 0:
         ao_mode, o2o3_mode = _continuous_optimization_modes(ao_mode, o2o3_mode)
 
-    stage_positions, sample_depths_um, ao_geometry, spatial_plan = (
-        _resolve_image_spatial_plan(
-            mmc,
-            config,
-            sequence_plans,
-            camera_crop_x,
-            camera_crop_y,
-            pixel_size_um,
-            ao_mode,
-        )
+    stage_positions, sample_depths_um, spatial_geometry = _resolve_image_spatial_plan(
+        mmc,
+        config,
+        sequence_plans,
+        camera_crop_x,
+        camera_crop_y,
+        pixel_size_um,
     )
     n_stage_positions = len(stage_positions)
     ao_scheduler = AOEventScheduler(config, output)
     ao_scheduler.ao_mode = ao_mode
-    ao_scheduler.set_positions(stage_positions, ao_geometry, config)
+    ao_grid_plans = ao_scheduler.set_positions(
+        stage_positions, spatial_geometry, config
+    )
+    spatial_plan = resolved_spatial_plan_summary(
+        spatial_items=sequence_plans["positions"],
+        stage_positions=stage_positions,
+        config=config,
+        ao_grid_plans=ao_grid_plans,
+    )
 
     debug(
         f"{scan_mode.upper()} ACQUISITION SETTINGS",
@@ -2567,12 +2557,6 @@ def setup_stagescan(
         camera_crop_y,
         interleaved=True,
     )
-
-    # Create the AO event data
-    ao_scheduler = AOEventScheduler(config, output)
-
-    # Create the o2o3 AF event data
-    o2o3_event = _configured_autofocus_event(config) if o2o3_mode != "none" else None
 
     # Define the time indexing
     n_time_steps, time_interval = _timepoint_plan(mda_time_plan, fluidics_mode)
@@ -2851,7 +2835,7 @@ def setup_stagescan(
         mda_z_plan=sequence_plans["z"],
     )
     n_stage_positions = len(stage_positions)
-    ao_geometry = resolve_ao_spatial_geometry(
+    spatial_geometry = resolve_imaging_spatial_geometry(
         stage_positions=stage_positions,
         spatial_items=spatial_items,
         mda_grid_plan=mda_grid_plan,
@@ -2875,7 +2859,7 @@ def setup_stagescan(
             camera_scan_extent_um=camera_scan_overlap_um,
             tile_width_um=camera_crop_x * pixel_size_um,
         )
-        ao_geometry["planned_retained_sampled_support_bounds_um"] = {
+        spatial_geometry["planned_retained_sampled_support_bounds_um"] = {
             "x": [
                 float(np.min(retained_support[:, 0])),
                 float(np.max(retained_support[:, 1])),
@@ -2885,18 +2869,22 @@ def setup_stagescan(
                 float(np.max(retained_support[:, 3])),
             ],
         }
-        ao_geometry["retained_sampled_support_source"] = (
+        spatial_geometry["retained_sampled_support_source"] = (
             "planned retained frame centers with camera support; not measured readbacks"
         )
+    # The stage trajectories and their complete camera footprint are resolved.
+    # Derive AO measurements and assignments from that same ROI before scheduling.
+    ao_scheduler = AOEventScheduler(config, output)
+    ao_grid_plans = ao_scheduler.set_positions(
+        stage_positions, spatial_geometry, config
+    )
+    o2o3_event = _configured_autofocus_event(config) if o2o3_mode != "none" else None
     spatial_plan = resolved_spatial_plan_summary(
         spatial_items=spatial_items,
         stage_positions=stage_positions,
-        ao_mode=ao_mode,
         config=config,
-        ao_geometry=ao_geometry,
+        ao_grid_plans=ao_grid_plans,
     )
-
-    ao_scheduler.set_positions(stage_positions, ao_geometry, config)
 
     opm_events: list[MDAEvent] = []
 

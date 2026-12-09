@@ -17,7 +17,11 @@ from opm_v2.engine.opm_custom_events import (
 )
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.utils import sensorless_ao
-from opm_v2.utils.position_tools import ao_grid_positions, tile_footprints_um
+from opm_v2.utils.position_tools import (
+    ao_grid_positions,
+    plan_ao_grid,
+    tile_footprints_um,
+)
 
 if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
@@ -271,17 +275,11 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
     )
 
     output = workspace_tmp_path / "ao" / "grid"
-    completed = sensorless_ao.run_ao_grid_mapping(
-        mmc=demo_core,
-        mirror=mirror,
-        daq=MagicMock(),
-        ao_dict=ao_dict,
-        stage_positions=stage_positions,
+    grid_plan = plan_ao_grid(
+        stage_positions,
         position_indices=position_indices,
         num_tile_positions=3,
         num_scan_positions=3,
-        save_dir_path=output,
-        verbose=False,
         grid_bounds_um={"x": [-0.5, 2.5], "y": [-0.5, 2.5]},
         tile_bounds_um=tile_footprints_um(
             stage_positions,
@@ -291,6 +289,17 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
         ),
         angle_deg=30,
         camera_zstage_orientation="positive",
+    )
+    engine = make_mock_engine(core=demo_core, config=config, simulate_hardware=False)
+    completed = sensorless_ao.run_ao_grid_mapping(
+        mmc=demo_core,
+        mirror=mirror,
+        daq=MagicMock(),
+        ao_dict=ao_dict,
+        grid_plan=grid_plan,
+        move_stage=engine._setup_stage_move,
+        save_dir_path=output,
+        verbose=False,
     )
 
     ao_positions = ao_grid_positions(
@@ -409,49 +418,51 @@ def test_ao_grid_inherits_matching_coarse_grid_point_from_previous_z(
     z0_dir.mkdir()
     z1_dir.mkdir()
 
-    z0_result = sensorless_ao.run_ao_grid_mapping(
-        mmc=demo_core,
-        mirror=mirror,
-        daq=MagicMock(),
-        ao_dict=ao_dict,
-        stage_positions=stage_positions,
-        position_indices=list(range(acquisition_grid_size)),
-        num_tile_positions=2,
-        num_scan_positions=2,
-        save_dir_path=z0_dir,
-        verbose=False,
-        grid_bounds_um={"x": [-5, 45], "y": [-5, 35]},
-        tile_bounds_um=tile_footprints_um(
+    engine = make_mock_engine(core=demo_core, config=config, simulate_hardware=False)
+    grid_settings = {
+        "num_tile_positions": 2,
+        "num_scan_positions": 2,
+        "grid_bounds_um": {"x": [-5, 45], "y": [-5, 35]},
+        "tile_bounds_um": tile_footprints_um(
             stage_positions,
             scan_displacements_um=0,
             camera_scan_extent_um=10,
             tile_width_um=10,
         ),
-        angle_deg=30,
-        camera_zstage_orientation="positive",
+        "angle_deg": 30,
+        "camera_zstage_orientation": "positive",
+    }
+    z0_plan = plan_ao_grid(
+        stage_positions,
+        position_indices=list(range(acquisition_grid_size)),
+        **grid_settings,
+    )
+    z1_plan = plan_ao_grid(
+        [{**position, "z": 50.0} for position in stage_positions],
+        position_indices=list(range(acquisition_grid_size, 2 * acquisition_grid_size)),
+        **grid_settings,
+    )
+    z0_result = sensorless_ao.run_ao_grid_mapping(
+        mmc=demo_core,
+        mirror=mirror,
+        daq=MagicMock(),
+        ao_dict=ao_dict,
+        grid_plan=z0_plan,
+        move_stage=engine._setup_stage_move,
+        save_dir_path=z0_dir,
+        verbose=False,
     )
     z1_result = sensorless_ao.run_ao_grid_mapping(
         mmc=demo_core,
         mirror=mirror,
         daq=MagicMock(),
         ao_dict=ao_dict,
-        stage_positions=[{**position, "z": 50.0} for position in stage_positions],
-        position_indices=list(range(acquisition_grid_size, 2 * acquisition_grid_size)),
+        grid_plan=z1_plan,
+        move_stage=engine._setup_stage_move,
         previous_grid_coefficients=z0_result.modal_coefficients,
         previous_grid_reference_state=z0_result.reference_state,
-        num_tile_positions=2,
-        num_scan_positions=2,
         save_dir_path=z1_dir,
         verbose=False,
-        grid_bounds_um={"x": [-5, 45], "y": [-5, 35]},
-        tile_bounds_um=tile_footprints_um(
-            stage_positions,
-            scan_displacements_um=0,
-            camera_scan_extent_um=10,
-            tile_width_um=10,
-        ),
-        angle_deg=30,
-        camera_zstage_orientation="positive",
     )
 
     coarse_grid_size = len(z0_result.modal_coefficients)
@@ -547,8 +558,25 @@ def test_grid_uses_acquisition_correction_policy(
         return True
 
     monkeypatch.setattr(sensorless_ao, "run_ao_optimization", optimize)
+    engine = make_mock_engine(core=demo_core, config=config, simulate_hardware=False)
+    grid_plans = [
+        plan_ao_grid(
+            [{"x": x + z_idx, "y": 0, "z": z_idx * 10} for x in (0, 10)],
+            position_indices=[z_idx * 2, z_idx * 2 + 1],
+            num_scan_positions=2,
+            num_tile_positions=1,
+            grid_bounds_um={"x": [z_idx - 5, z_idx + 15], "y": [-5, 5]},
+            tile_bounds_um=[
+                [z_idx - 5, z_idx + 5, -5, 5],
+                [z_idx + 5, z_idx + 15, -5, 5],
+            ],
+            angle_deg=30,
+            camera_zstage_orientation="positive",
+        )
+        for z_idx in range(2)
+    ]
     for time_idx in range(2):
-        for z_idx in range(2):
+        for z_idx, grid_plan in enumerate(grid_plans):
             output = workspace_tmp_path / f"t{time_idx}_z{z_idx}"
             output.mkdir()
             sensorless_ao.run_ao_grid_mapping(
@@ -556,26 +584,13 @@ def test_grid_uses_acquisition_correction_policy(
                 mirror=mirror,
                 daq=MagicMock(),
                 ao_dict=ao_dict,
-                stage_positions=[
-                    {"x": x + z_idx, "y": 0, "z": z_idx * 10} for x in (0, 10)
-                ],
-                position_indices=[z_idx * 2, z_idx * 2 + 1],
-                num_scan_positions=2,
-                num_tile_positions=1,
+                grid_plan=grid_plan,
+                move_stage=engine._setup_stage_move,
                 save_dir_path=output,
                 correction_history=history,
                 time_idx=time_idx,
                 z_idx=z_idx,
                 verbose=False,
-                grid_bounds_um={"x": [z_idx - 5, z_idx + 15], "y": [-5, 5]},
-                tile_bounds_um=np.asarray(
-                    [
-                        [z_idx - 5, z_idx + 5, -5, 5],
-                        [z_idx + 5, z_idx + 15, -5, 5],
-                    ]
-                ),
-                angle_deg=30,
-                camera_zstage_orientation="positive",
             )
     expected = (
         list(range(8))

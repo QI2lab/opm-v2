@@ -18,6 +18,7 @@ from opm_v2.utils.position_tools import (
     lab2cam,
     nearest_ao_grid_indices,
     oblique_camera_extents_um,
+    plan_ao_grid,
     sample_depth_levels_um,
     split_stage_scan_bounds,
     stage_coordinate_metadata,
@@ -58,6 +59,33 @@ def test_single_long_trajectory_supports_complete_three_by_three_grid() -> None:
     assert [p["x"] for p in targets[:3]] == [1350.0, 1650.0, 1950.0]
     assert [p["y"] for p in targets[::3]] == [300.0, 400.0, 500.0]
     assert [p["z"] for p in targets] == [80.0] * 9
+
+
+@pytest.mark.parametrize("indices", [None, [4, 7], [4]])
+def test_plan_ao_grid_keeps_global_tile_indices(indices):
+    """Bind AO targets and footprint assignments to physical imaging slots."""
+    kwargs = {
+        "stage_positions": [{"x": 0, "y": 5, "z": 7}, {"x": 10, "y": 5, "z": 7}],
+        "position_indices": indices,
+        "num_scan_positions": 2,
+        "num_tile_positions": 1,
+        "grid_bounds_um": {"x": [0, 20], "y": [0, 10]},
+        "tile_bounds_um": [[-1, 11, 0, 10], [9, 21, 0, 10]],
+        "angle_deg": 30.0,
+        "camera_zstage_orientation": "positive",
+    }
+    if indices == [4]:
+        with pytest.raises(ValueError, match="position indices"):
+            plan_ao_grid(**kwargs)
+        return
+    plan = plan_ao_grid(**kwargs)
+    assert plan["position_indices"] == ([0, 1] if indices is None else indices)
+    assert plan["tile_ao_indices"] == [0, 1]
+    assert plan["ao_stage_positions"] == [
+        {"x": 5, "y": 5, "z": 7},
+        {"x": 15, "y": 5, "z": 7},
+    ]
+    assert json.loads(json.dumps(plan)) == plan
 
 
 @pytest.mark.parametrize("orientation,stage_sign", [("positive", 1), ("negative", -1)])

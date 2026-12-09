@@ -34,6 +34,7 @@ from opm_v2.engine.opm_engine import (
     OPMEngineV2,
 )
 from opm_v2.hardware.AOMirror import AOMirror
+from opm_v2.utils.position_tools import plan_ao_grid
 
 
 def test_engine_reloads_configuration_without_replacing_device_state(tmp_path):
@@ -630,18 +631,20 @@ def _grid_event(z_idx: int, output: Path | None = None) -> MDAEvent:
                     "pos_idx": 0,
                     "time_idx": 0,
                     "z_idx": z_idx,
-                    "stage_positions": [{"x": 0.0, "y": 0.0, "z": z_idx}],
-                    "position_indices": [z_idx],
-                    "grid_bounds_um": {"x": [0.0, 100.0], "y": [-10.0, 10.0]},
-                    "tile_bounds_um": [[0.0, 100.0, -10.0, 10.0]],
-                    "angle_deg": 30.0,
-                    "camera_zstage_orientation": "positive",
+                    **plan_ao_grid(
+                        [{"x": 0.0, "y": 0.0, "z": z_idx}],
+                        position_indices=[z_idx],
+                        grid_bounds_um={"x": [0.0, 100.0], "y": [-10.0, 10.0]},
+                        tile_bounds_um=[[0.0, 100.0, -10.0, 10.0]],
+                        angle_deg=30.0,
+                        camera_zstage_orientation="positive",
+                        num_tile_positions=1,
+                        num_scan_positions=2,
+                    ),
                     "ao_dict": {
                         "starting_correction": "system flat",
                         "sequential_correction": "corresponding position in previous Z layer",
                     },
-                    "num_tile_positions": 1,
-                    "num_scan_positions": 2,
                     "output_path": output,
                 }
             },
@@ -661,13 +664,19 @@ def test_ao_grid_engine_shares_acquisition_history_across_layers() -> None:
     assert first["correction_history"] is second["correction_history"]
     assert (first["time_idx"], first["z_idx"]) == (0, 0)
     assert (second["time_idx"], second["z_idx"]) == (0, 1)
-    assert first["grid_bounds_um"] == {
+    assert first["move_stage"] == second["move_stage"] == engine._setup_stage_move
+    plan = first["grid_plan"]
+    assert plan["grid_bounds_um"] == {
         "x": [0.0, 100.0],
         "y": [-10.0, 10.0],
     }
-    assert first["tile_bounds_um"] == [[0.0, 100.0, -10.0, 10.0]]
-    assert first["angle_deg"] == 30.0
-    assert first["camera_zstage_orientation"] == "positive"
+    assert plan["tile_bounds_um"] == [[0.0, 100.0, -10.0, 10.0]]
+    assert plan["angle_deg"] == 30.0
+    assert plan["camera_zstage_orientation"] == "positive"
+    assert plan["ao_stage_positions"] == [
+        {"x": 25.0, "y": 0.0, "z": 0.0},
+        {"x": 75.0, "y": 0.0, "z": 0.0},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -686,6 +695,7 @@ def test_ao_grid_engine_rejects_missing_previous_z_result(tmp_path, partial) -> 
         engine.exec_event(event)
 
     engine.mmcore.setPosition.assert_not_called()
+    engine.mmcore.setZPosition.assert_not_called()
     engine.mmcore.setXYPosition.assert_not_called()
     assert not (tmp_path / "ao_grid_geometry.json").exists()
 

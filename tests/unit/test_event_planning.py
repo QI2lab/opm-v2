@@ -13,7 +13,7 @@ from opm_v2.engine.setup_events import (
     apply_timepoint_timing,
     get_sequence_plans,
     parse_mda_position_plan,
-    resolve_ao_spatial_geometry,
+    resolve_imaging_spatial_geometry,
     stage_positions_from_grid,
 )
 
@@ -53,7 +53,7 @@ def test_grid_focus_surface_keeps_the_sign_of_both_slopes(
 
 def test_ao_geometry_uses_requested_bounds_separately_from_camera_support() -> None:
     positions = [{"x": 100.0, "y": 200.0, "z": 0.0}]
-    geometry = resolve_ao_spatial_geometry(
+    geometry = resolve_imaging_spatial_geometry(
         stage_positions=positions,
         spatial_items=[],
         mda_grid_plan={"bottom": 100.0, "top": 1000.0, "left": 180.0, "right": 220.0},
@@ -76,7 +76,7 @@ def test_ao_geometry_uses_requested_bounds_separately_from_camera_support() -> N
 
 
 def test_ao_geometry_declares_degenerate_requested_axis_expansion() -> None:
-    geometry = resolve_ao_spatial_geometry(
+    geometry = resolve_imaging_spatial_geometry(
         stage_positions=[{"x": 100.0, "y": 200.0, "z": 0.0}],
         spatial_items=[],
         mda_grid_plan={"bottom": 100.0, "top": 1000.0, "left": 200.0, "right": 200.0},
@@ -92,7 +92,7 @@ def test_ao_geometry_declares_degenerate_requested_axis_expansion() -> None:
 
 
 def test_literal_position_ao_geometry_uses_declared_full_footprint_fallback() -> None:
-    geometry = resolve_ao_spatial_geometry(
+    geometry = resolve_imaging_spatial_geometry(
         stage_positions=[{"x": 100.0, "lab_scan_um": 50.0, "y": 200.0, "z": 30.0}],
         spatial_items=[],
         mda_grid_plan=None,

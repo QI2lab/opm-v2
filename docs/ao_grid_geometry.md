@@ -3,6 +3,11 @@
 AO grids divide the requested acquisition region into equal cells in
 depth-normalized laboratory scan X and stage Y, in micrometers. Targets lie at
 cell centers, independently of the number or length of acquisition trajectories.
+The scan setup resolves the imaging ROI, trajectories, and tile footprints first.
+AO targets and tile assignments are calculated once from that completed plan and
+reused by preflight, execution, and metadata. AO measurements precede imaging;
+each target uses the ordinary stage-move setup, including ASI idle, movement
+speed, settling, timeout, and readback handling.
 
 ## Tile assignment
 

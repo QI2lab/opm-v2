@@ -863,6 +863,80 @@ def nearest_ao_grid_indices(
     return np.argmax(ties, axis=1).astype(int, copy=False)
 
 
+def plan_ao_grid(
+    stage_positions: list[dict[str, float]],
+    *,
+    position_indices: Sequence[int] | None = None,
+    num_scan_positions: int,
+    num_tile_positions: int,
+    grid_bounds_um: dict[str, Sequence[float]],
+    tile_bounds_um: ArrayLike,
+    angle_deg: float,
+    camera_zstage_orientation: str,
+    spatial_geometry: dict | None = None,
+) -> dict:
+    """Resolve one AO layer from the completed imaging ROI and tile footprints.
+
+    Parameters
+    ----------
+    stage_positions : list[dict[str, float]]
+        Final physical imaging positions for this depth layer.
+    position_indices : sequence of int or None
+        Global imaging-position indices, defaulting to contiguous indices.
+    num_scan_positions, num_tile_positions : int
+        Number of AO cells along laboratory X and stage Y.
+    grid_bounds_um : dict
+        Resolved imaging ROI bounds in laboratory X/stage Y.
+    tile_bounds_um : array_like
+        Full imaging tile footprints in the same frame.
+    angle_deg : float
+        Calibrated sheet angle.
+    camera_zstage_orientation : str
+        Configured physical-Z depth orientation.
+    spatial_geometry : dict or None
+        Imaging ROI provenance and commanded support.
+
+    Returns
+    -------
+    dict
+        Serializable targets, cells, global tile assignments, and their geometry.
+    """
+    if position_indices is None:
+        position_indices = range(len(stage_positions))
+    if len(position_indices) != len(stage_positions):
+        raise ValueError(
+            "AO grid position indices must match the number of stage positions"
+        )
+    targets = ao_grid_positions(
+        stage_positions,
+        num_scan_positions=num_scan_positions,
+        num_tile_positions=num_tile_positions,
+        bounds_um=grid_bounds_um,
+        angle_deg=angle_deg,
+        camera_zstage_orientation=camera_zstage_orientation,
+    )
+    cells = ao_grid_cells(grid_bounds_um, num_scan_positions, num_tile_positions)
+    assignments = nearest_ao_grid_indices(
+        stage_positions, targets, cell_bounds_um=cells, tile_bounds_um=tile_bounds_um
+    )
+    return {
+        "stage_positions": stage_positions,
+        "position_indices": list(position_indices),
+        "ao_stage_positions": targets,
+        "cell_bounds_um": cells.tolist(),
+        "tile_ao_indices": assignments.tolist(),
+        "num_scan_positions": int(num_scan_positions),
+        "num_tile_positions": int(num_tile_positions),
+        "grid_bounds_um": {
+            axis: list(values) for axis, values in grid_bounds_um.items()
+        },
+        "tile_bounds_um": np.asarray(tile_bounds_um, dtype=float).tolist(),
+        "angle_deg": angle_deg,
+        "camera_zstage_orientation": camera_zstage_orientation,
+        "spatial_geometry": spatial_geometry,
+    }
+
+
 def select_ao_positions(
     stage_positions: Sequence[dict[str, float]],
     num_scan_positions: int,

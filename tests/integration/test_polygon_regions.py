@@ -1,12 +1,20 @@
 """Exercise polygon exports through OPM spatial planning and event generation."""
 
+import itertools
 import json
 from copy import deepcopy
 
+import numpy as np
 import pytest
+from shapely import box
 from useq import AbsolutePosition, GridFromEdges, GridFromPolygon, MDASequence
 
-from opm_v2.engine.opm_custom_events import ACTION_ASI_SETUP_SCAN
+from opm_v2.engine.opm_custom_events import (
+    ACTION_AO_GRID,
+    ACTION_ASI_SETUP_SCAN,
+    ACTION_DAQ,
+    ACTION_STAGE_MOVE,
+)
 from opm_v2.engine.setup_events import (
     parse_mda_position_plan,
     setup_mirrorscan,
@@ -15,6 +23,15 @@ from opm_v2.engine.setup_events import (
     setup_timelapse,
 )
 from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
+
+CONCAVE_VERTICES = [
+    (100, 200),
+    (180, 200),
+    (180, 216),
+    (116, 216),
+    (116, 280),
+    (100, 280),
+]
 
 
 @pytest.mark.parametrize(
@@ -54,14 +71,7 @@ def test_concave_polygon_skips_empty_tiles_and_keeps_dense_position_indices(
         },
     )
     polygon = GridFromPolygon(
-        vertices=[
-            (100, 200),
-            (180, 200),
-            (180, 216),
-            (116, 216),
-            (116, 280),
-            (100, 280),
-        ],
+        vertices=CONCAVE_VERTICES,
         fov_width=50,
         fov_height=50,
     )
@@ -146,6 +156,157 @@ def test_concave_polygon_skips_empty_tiles_and_keeps_dense_position_indices(
     finally:
         handler.close()
         rectangle_handler.close()
+
+
+@pytest.mark.parametrize("polygon", [False, True], ids=["native", "polygon"])
+@pytest.mark.parametrize("ao_mode", ["grid at start", "grid at timepoints"])
+def test_stage_scan_roi_is_resolved_before_ao_grid(
+    polygon,
+    ao_mode,
+    demo_core,
+    workspace_tmp_path,
+    opm_config_factory,
+    simulated_acquisition_hardware,
+    split_events,
+    request,
+):
+    """Derive AO measurements from the unchanged, fully planned imaging ROI."""
+    config = opm_config_factory(
+        mode="stage",
+        camera_shape=(8, 16),
+        updates={
+            "acq_config": {
+                "AO": {"num_scan_positions": 3, "num_tile_positions": 2},
+                "Positions": {"sample_depth_end_um": 17},
+                "stage_scan": {
+                    "max_stage_scan_range_um": 30,
+                    "excess_start_frames": 2,
+                    "excess_end_frames": 1,
+                },
+            }
+        },
+    )
+    time_plan = {"interval": 1, "loops": 2}
+    if polygon:
+        plane = CoverslipPlane(100, 200, 7, 0.01, -0.02)
+        region = AbsolutePosition(
+            z=7,
+            sequence=MDASequence(
+                grid_plan=GridFromPolygon(vertices=CONCAVE_VERTICES),
+                metadata={COVERSLIP_METADATA_KEY: plane.to_metadata()},
+            ),
+        )
+        sequence = MDASequence(stage_positions=[region], time_plan=time_plan)
+    else:
+        sequence = MDASequence(
+            grid_plan=GridFromEdges(top=180, bottom=100, left=200, right=280),
+            time_plan=time_plan,
+        )
+    plain_events, plain_handler = setup_stagescan(
+        demo_core, config, sequence, workspace_tmp_path / "plain.ome.zarr"
+    )
+    request.addfinalizer(plain_handler.close)
+    config["acq_config"]["AO"]["ao_mode"] = ao_mode
+    events, handler = setup_stagescan(
+        demo_core, config, sequence, workspace_tmp_path / "grid.ome.zarr"
+    )
+    request.addfinalizer(handler.close)
+    images, _ = split_events(events)
+    plain_images, _ = split_events(plain_events)
+    assert images == plain_images
+    assert handler.index_sizes == plain_handler.index_sizes
+    # Timepoint timing may move to an AO event; imaging commands must not change.
+    imaging_commands = {ACTION_STAGE_MOVE, ACTION_ASI_SETUP_SCAN, ACTION_DAQ}
+    assert [
+        e.action for e in events if getattr(e.action, "name", None) in imaging_commands
+    ] == [
+        e.action
+        for e in plain_events
+        if getattr(e.action, "name", None) in imaging_commands
+    ]
+    first_images = {
+        e.index["p"]: e.metadata["Stage"]
+        for e in images
+        if e.index["t"] == e.index["z"] == e.index["c"] == 0
+    }
+    scans = {
+        e.action.data["StageScan"]["position_index"]: e.action.data["ASI"]
+        for e in events
+        if getattr(e.action, "name", None) == ACTION_ASI_SETUP_SCAN
+        and e.action.data["StageScan"]["time_index"] == 0
+    }
+    grids = [
+        e.action.data["AO"]
+        for e in events
+        if getattr(e.action, "name", None) == ACTION_AO_GRID
+        and not e.action.data["AO"]["apply_ao_map"]
+    ]
+    layers = {p["z_idx"]: p for p in grids if p["time_idx"] == 0}
+    assert len(scans) > 1 and len(layers) > 1
+    assert sorted(
+        p for layer in layers.values() for p in layer["position_indices"]
+    ) == list(first_images)
+    assert len(grids) == len(layers) * (2 if ao_mode == "grid at timepoints" else 1)
+
+    cells = np.array(
+        [
+            [x0, x1, y0, y0 + 40]
+            for y0 in (200, 240)
+            for x0, x1 in itertools.pairwise(np.linspace(100, 180, 4))
+        ]
+    )
+    centers = np.column_stack((cells[:, :2].mean(axis=1), cells[:, 2:].mean(axis=1)))
+    boxes = [box(a, c, b, d) for a, b, c, d in cells]
+    pixel = demo_core.getPixelSizeUm()
+    half_x = 8 * pixel * np.cos(np.deg2rad(config["OPM"]["angle_deg"]))
+    half_y = 4 * pixel
+    for grid in grids:
+        assert grid["grid_bounds_um"] == {"x": [100, 180], "y": [200, 280]}
+        np.testing.assert_allclose(grid["cell_bounds_um"], cells)
+        np.testing.assert_allclose(
+            [(p["lab_scan_um"], p["y"]) for p in grid["ao_stage_positions"]],
+            centers,
+            atol=0.001,
+        )
+        assert grid["spatial_geometry"]["planned_retained_sampled_support_bounds_um"]
+        for key in (
+            "ao_stage_positions",
+            "tile_ao_indices",
+            "position_indices",
+            "tile_bounds_um",
+        ):
+            assert grid[key] == layers[grid["z_idx"]][key]
+        for index, position, footprint, assignment in zip(
+            grid["position_indices"],
+            grid["stage_positions"],
+            grid["tile_bounds_um"],
+            grid["tile_ao_indices"],
+            strict=True,
+        ):
+            stage, scan = first_images[index], scans[index]
+            assert {a: position[a] for a in "xyz"} == pytest.approx(
+                stage["physical_stage_command_um"], abs=0.001
+            )
+            start = stage["laboratory_scan_um"]["x"]
+            end = start + 1000 * (scan["scan_axis_end_mm"] - scan["scan_axis_start_mm"])
+            y = stage["y_pos"]
+            assert footprint == pytest.approx(
+                [start - half_x, end + half_x, y - half_y, y + half_y], abs=0.001
+            )
+            x0, x1, y0, y1 = footprint
+            tile = box(x0, y0, x1, y1)
+            areas = [tile.intersection(cell).area for cell in boxes]
+            assert (
+                assignment
+                == np.flatnonzero(np.isclose(areas, max(areas), rtol=1e-12, atol=1e-9))[
+                    0
+                ]
+            )
+    summary = handler.acquisition_metadata["resolved_spatial_plan"]
+    assert summary["resolved_ao_grid_positions"]["count"] == 6 * len(layers)
+    assert (
+        summary["ao_spatial_geometry"]["cell_bounds_um"] == np.round(cells, 3).tolist()
+    )
 
 
 def test_polygon_parser_retains_processed_shape_and_coverslip_metadata():

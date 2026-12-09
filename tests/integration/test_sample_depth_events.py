@@ -261,6 +261,20 @@ def test_grid_ao_runs_before_tiles_at_each_sample_depth(
             for event in events[first_frame : last_frame + 1]
         )
         payload = apply_event.action.data["AO"]
+        measurement = grid_events[0][1].action.data["AO"]
+        # Apply-only actions retain GUI policies and the resolved ROI, but
+        # must not duplicate every grid point or tile footprint in every tile.
+        assert payload["ao_dict"] == measurement["ao_dict"]
+        assert (
+            not {
+                "ao_stage_positions",
+                "tile_ao_indices",
+                "cell_bounds_um",
+                "tile_bounds_um",
+                "spatial_geometry",
+            }
+            & payload.keys()
+        )
         assert (
             payload["grid_bounds_um"]
             == grid_events[0][1].action.data["AO"]["grid_bounds_um"]

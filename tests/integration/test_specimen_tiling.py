@@ -107,10 +107,19 @@ def _assemble_laboratory_volume(tiles, manifest, *, time, channel, xyz):
     return total / np.maximum(coverage, 1), coverage
 
 
-@pytest.mark.parametrize("mode", ["mirror", "stage", "timelapse"])
+@pytest.mark.parametrize(
+    "mode,ao_grid",
+    [
+        pytest.param("mirror", False, id="mirror"),
+        pytest.param("stage", False, id="stage"),
+        pytest.param("timelapse", False, id="timelapse"),
+        pytest.param("stage", True, id="stage-grid-ao"),
+    ],
+)
 @pytest.mark.parametrize("polygon", [False, True], ids=["rectangle", "polygon"])
 def test_multicolor_depth_tiles_recover_fixed_specimen(
     mode,
+    ao_grid,
     polygon,
     demo_core,
     mock_app,
@@ -155,10 +164,31 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
             },
         },
     )
+    if ao_grid:
+        config["acq_config"]["AO"].update(
+            ao_mode="grid at start",
+            daq_mode="2d",
+            active_channel_id="488nm",
+            active_channel_power=25,
+            exposure_ms=10,
+            metric="brightness",
+            metric_acceptance="optimal",
+            modes_to_optimize="focusing only",
+            mode_delta=0.2,
+            num_iterations=1,
+            num_mode_samples=3,
+            num_averaged_frames=1,
+            num_scan_positions=2,
+            num_tile_positions=2,
+        )
     controller, _ = mock_app(config)
     devices = mock_microscope(controller, sample=sample)
     demo_core.setPosition(devices.o3, devices.focus_um)
-    devices.mirror.set_mirror_voltage(devices.target_voltage)
+    if ao_grid:
+        devices.target_voltage = devices.drivers.mirror.system_flat.copy()
+        devices.target_voltage[2] += 0.002
+    else:
+        devices.mirror.set_mirror_voltage(devices.target_voltage)
     grid = (
         GridFromPolygon(
             vertices=[(0, 0), (16, 0), (16, 14), (8, 14), (8, 12), (0, 12)],
@@ -182,6 +212,8 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
         timeout=60000,
     )
     output = controller.data_handler.path
+    if ao_grid:
+        assert any(abs(frame.coefficients[2]) > 0.05 for frame in devices.frames)
     manifest = json.loads((output.parent / "specimen.manifest.json").read_text())
     tiles = list(_read_tiles(output, read_tensorstore_array))
     assert len(tiles) == manifest["index_sizes"]["p"] > 4
