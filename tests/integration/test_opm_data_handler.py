@@ -361,6 +361,10 @@ def test_tile_retry_rewrites_every_pixel_and_metadata_entry(
             retry_event,
             {"runner_time_ms": float(value), "exposure_ms": 5.0},
         )
+        assert handler.get_preview_state() == (
+            max(2, plane + 1),
+            dict(events[plane].index),
+        )
 
     handler.sequenceFinished(sequence)
 

@@ -123,13 +123,7 @@ class OpmDataHandler:
 
     @property
     def indice_sizes(self) -> dict[str, int]:
-        """Indexed shape used by event-review tooling.
-
-        Returns
-        -------
-        dict[str, int]
-            Copy of the acquisition axis sizes.
-        """
+        """Copy of acquisition axis sizes for event-review tooling."""
         return dict(self.index_sizes)
 
     @property
@@ -139,24 +133,12 @@ class OpmDataHandler:
 
     @property
     def is_finalized(self) -> bool:
-        """Whether sequence finalization completed successfully.
-
-        Returns
-        -------
-        bool
-            ``True`` after the active ome-writers stream has been finalized.
-        """
+        """Whether the active ome-writers stream completed finalization."""
         return self._is_finalized
 
     @property
     def was_canceled(self) -> bool:
-        """Whether the most recent sequence ended by cancellation.
-
-        Returns
-        -------
-        bool
-            ``True`` after cancellation has been finalized.
-        """
+        """Whether the most recent sequence ended by cancellation."""
         return self._was_canceled
 
     @property
@@ -224,7 +206,6 @@ class OpmDataHandler:
             Acquisition event associated with the frame.
         meta : FrameMetaV1
             Per-frame metadata emitted by pymmcore-plus.
-
         """
         try:
             self._write_frame(frame, event, meta)
@@ -286,17 +267,11 @@ class OpmDataHandler:
                 self._frame_metadata(event, meta),
                 target_frame,
             )
-            self._latest_event_index = {
-                ("p" if str(axis) == "g" else str(axis)): int(index)
-                for axis, index in event.index.items()
-            }
-            self._finish_tile_retry_if_last(target_frame)
-            return
-        if target_frame > self._next_frame:
-            self._stream.skip(frames=target_frame - self._next_frame)
-
-        self._stream.append(image, frame_metadata=self._frame_metadata(event, meta))
-        self._next_frame = target_frame + 1
+        else:
+            if target_frame > self._next_frame:
+                self._stream.skip(frames=target_frame - self._next_frame)
+            self._stream.append(image, frame_metadata=self._frame_metadata(event, meta))
+            self._next_frame = target_frame + 1
         self._latest_event_index = {
             ("p" if str(axis) == "g" else str(axis)): int(index)
             for axis, index in event.index.items()
