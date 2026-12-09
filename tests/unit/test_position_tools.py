@@ -17,10 +17,12 @@ from opm_v2.utils.position_tools import (
     cam2lab,
     compose_stage_positions,
     expand_stage_positions_for_depth,
+    generate_stage_positions,
     lab2cam,
     nearest_ao_grid_indices,
     oblique_camera_extents_um,
     plan_ao_grid,
+    polygon_tile_mask,
     sample_depth_levels_um,
     split_stage_scan_bounds,
     stage_coordinate_metadata,
@@ -434,6 +436,78 @@ def test_tile_footprints_include_camera_support_for_forward_and_reverse_scans() 
         [[90.0, 410.0, 20.0, 80.0], [90.0, 410.0, 20.0, 80.0]],
         rtol=0,
         atol=1e-12,
+    )
+
+
+def test_centered_sweeps_share_the_footprint_geometry():
+    positions = [
+        {"x": 50.0, "lab_scan_um": 100.0, "y": 20.0, "z": 7.0},
+        {"x": 50.0, "lab_scan_um": 100.0, "y": 20.0, "z": 8.0},
+    ]
+    footprints = tile_footprints_um(
+        positions,
+        scan_displacements_um=[30.0, -30.0],
+        camera_scan_extent_um=10.0,
+        tile_width_um=12.0,
+        centered=True,
+    )
+    np.testing.assert_allclose(footprints, [[80, 120, 14, 26]] * 2)
+
+
+def test_polygon_tile_mask_requires_area_not_boundary_contact():
+    roi = Polygon([(0, 0), (20, 0), (20, 5), (5, 5), (5, 20), (0, 20)])
+    np.testing.assert_array_equal(
+        polygon_tile_mask(
+            [[-2, 0, 0, 20], [4.999, 10, 10, 15], [5, 10, 10, 15], [0, 5, 0, 5]],
+            roi,
+        ),
+        [False, True, False, True],
+    )
+
+
+@pytest.mark.parametrize(
+    "x_bounds,starts,stops",
+    [
+        ((100.0004, 110.0006), [100], [110.001]),
+        (
+            (100.0006, 132.0006),
+            [100.001, 107.876, 115.752],
+            [116.250, 124.125, 132.001],
+        ),
+    ],
+)
+def test_stage_generator_uses_quantized_asi_axes_and_independent_overlaps(
+    x_bounds, starts, stops
+):
+    positions, geometry = generate_stage_positions(
+        x_bounds_um=x_bounds,
+        y_bounds_um=(200.0004, 224.0004),
+        z_bounds_um=(5.0004, 1.0004),
+        camera_shape=(128, 64),
+        pixel_size_um=0.115,
+        angle_deg=30,
+        tile_overlap=0.15,
+        z_overlap=0.5,
+        max_stage_scan_range_um=18,
+        scan_axis_overlap_um=2,
+        coverslip_slope_x=0.01,
+        coverslip_slope_y=-0.02,
+    )
+    assert geometry["scan_start_positions_um"] == pytest.approx(starts)
+    assert geometry["scan_end_positions_um"] == pytest.approx(stops)
+    assert geometry["num_tile_positions"] == 3
+    assert geometry["num_z_positions"] == 4
+    assert geometry["tile_positions_um"] == [200, 212, 224]
+    assert geometry["z_positions_um"] == [5.0, 3.667, 2.334, 1.0]
+    assert len(positions) == len(starts) * 3 * 4
+    expected = [
+        (x, y, round(z + (x - starts[0]) * 0.01 - (y - 200) * 0.02, 3))
+        for z in (5.0, 3.667, 2.334, 1.0)
+        for x in starts
+        for y in (200, 212, 224)
+    ]
+    np.testing.assert_allclose(
+        [(p["x"], p["y"], p["z"]) for p in positions], expected, atol=1e-9
     )
 
 

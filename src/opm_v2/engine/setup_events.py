@@ -73,13 +73,13 @@ from opm_v2.utils.laser_modes import (
 )
 from opm_v2.utils.position_tools import (
     apply_oblique_scan_correction,
-    compose_stage_positions,
     expand_stage_positions_for_depth,
+    generate_stage_positions,
     oblique_camera_extents_um,
     plan_ao_grid,
+    polygon_tile_mask,
     rounded_geometry_metadata,
     sample_depth_levels_um,
-    split_stage_scan_bounds,
     stage_coordinate_metadata,
     tile_footprints_um,
 )
@@ -113,6 +113,22 @@ class StageExplorerRegion:
 
 
 type SpatialItem = LiteralStagePosition | StageExplorerRegion
+
+
+def _apply_region_focus_plane(
+    positions: list[dict[str, float]], region: StageExplorerRegion
+) -> None:
+    """Apply the ROI's calibrated Z surface and common scan reference in place."""
+    if (plane := region.coverslip_plane) is None:
+        return
+    reference_z = plane.z_at(region.x_min, region.y_min)
+    for position in positions:
+        position.update(
+            z=float(np.round(plane.z_at(position["x"], position["y"]), 3)),
+            scan_reference_z_um=float(reference_z),
+            focus_surface_slope_x=float(plane.slope_x),
+            focus_surface_slope_y=float(plane.slope_y),
+        )
 
 
 def debug(header: str, *lines: object) -> None:
@@ -448,36 +464,27 @@ def stage_positions_from_position_plan(
             coverslip_slope_y=coverslip_slope_y,
             mmc=mmc,
         )
-        if item.polygon is not None:
+        if item.polygon is not None and region_positions:
             # Mirror sweeps and camera tiles are centered on the stage position.
             # Keep edge tiles in full, but omit tiles with no polygon coverage.
-            geometry = item.polygon.poly
-            half_scan = scan_range_um / 2.0
-            half_tile = (
-                camera_crop_x * (mmc or CMMCorePlus.instance()).getPixelSizeUm() / 2.0
+            footprints = tile_footprints_um(
+                region_positions,
+                scan_displacements_um=scan_range_um,
+                camera_scan_extent_um=0.0,
+                tile_width_um=camera_crop_x
+                * (mmc or CMMCorePlus.instance()).getPixelSizeUm(),
+                centered=True,
             )
             region_positions = [
                 position
-                for position in region_positions
-                if geometry.intersection(
-                    box(
-                        position["x"] - half_scan,
-                        position["y"] - half_tile,
-                        position["x"] + half_scan,
-                        position["y"] + half_tile,
-                    )
-                ).area
-                > 0
-            ]
-        if item.coverslip_plane is not None:
-            scan_reference_z_um = item.coverslip_plane.z_at(item.x_min, item.y_min)
-            for position in region_positions:
-                position["z"] = float(
-                    np.round(item.coverslip_plane.z_at(position["x"], position["y"]), 3)
+                for position, keep in zip(
+                    region_positions,
+                    polygon_tile_mask(footprints, item.polygon.poly),
+                    strict=True,
                 )
-                position["scan_reference_z_um"] = float(scan_reference_z_um)
-                position["focus_surface_slope_x"] = float(item.coverslip_plane.slope_x)
-                position["focus_surface_slope_y"] = float(item.coverslip_plane.slope_y)
+                if keep
+            ]
+        _apply_region_focus_plane(region_positions, item)
         stage_positions.extend(region_positions)
     return stage_positions
 
@@ -534,21 +541,12 @@ def resolve_imaging_spatial_geometry(
     dict
         Requested bounds and polygon geometry, AO grid bounds, and tile footprints.
     """
-    footprint_origins = stage_positions
-    if opm_mode != "stage":
-        footprint_origins = [
-            {
-                **position,
-                "lab_scan_um": float(position.get("lab_scan_um", position["x"]))
-                - float(scan_displacement_um) / 2.0,
-            }
-            for position in stage_positions
-        ]
     footprints = tile_footprints_um(
-        footprint_origins,
+        stage_positions,
         scan_displacements_um=scan_displacement_um,
         camera_scan_extent_um=camera_scan_extent_um,
         tile_width_um=tile_width_um,
+        centered=opm_mode != "stage",
     )
     support = {
         "x": [float(np.min(footprints[:, 0])), float(np.max(footprints[:, 1]))],
@@ -2610,12 +2608,9 @@ def setup_stagescan(
     camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
 
-    # Get pixel size and the oblique camera contribution in laboratory axes.
+    # Calibrated camera geometry.
     pixel_size_um = float(mmc.getPixelSizeUm())
     angle_deg = float(config["OPM"]["angle_deg"])
-    _camera_scan_extent_um, camera_z_extent_um = oblique_camera_extents_um(
-        camera_crop_y, pixel_size_um, angle_deg
-    )
 
     # Get the stage scan range, coverslip slope, and maximum CS dz change
     coverslip_slope = float(positions_config["coverslip_slope_x"])
@@ -2700,7 +2695,6 @@ def setup_stagescan(
     grid_left = float(mda_grid_plan["left"])
     grid_right = float(mda_grid_plan["right"])
     range_x_um = abs(grid_top - grid_bottom)
-    range_y_um = abs(grid_right - grid_left)
     min_x_pos = min(grid_bottom, grid_top)
     max_x_pos = max(grid_bottom, grid_top)
     min_y_pos = min(grid_left, grid_right)
@@ -2726,18 +2720,9 @@ def setup_stagescan(
             "top and bottom grid bounds to define the physical X scan span."
         )
 
-    # Set the remaining grid-axis range
-    range_z_um = abs(max_z_pos - min_z_pos)
-
     # Define coverslip bounds, to offset Z positions
     cs_min_pos = min_z_pos
     cs_max_pos = cs_min_pos + range_x_um * coverslip_slope
-
-    # Calculate tile steps / range
-    z_axis_step_max = camera_z_extent_um * (
-        1 - float(positions_config["z_axis_overlap"])
-    )
-    tile_axis_step_max = camera_crop_x * pixel_size_um * (1 - tile_axis_overlap)
 
     # Check if the coverslip slope determines the max scan range
     if coverslip_slope != 0:
@@ -2745,9 +2730,6 @@ def setup_stagescan(
         if coverslip_max_scan_range < scan_axis_max_range:
             scan_axis_max_range = coverslip_max_scan_range
 
-    # Correct directions for stage moves
-    if min_z_pos > max_z_pos:
-        z_axis_step_max *= -1
     debug(
         "XYZ STAGE SCAN POSITIONS",
         f"native grid bounds (T/B/L/R): "
@@ -2764,40 +2746,43 @@ def setup_stagescan(
         f"max scan range (CS used? {coverslip_slope != 0}): {scan_axis_max_range}",
     )
 
-    # Calculate scan axis tile locations, units: mm and s
-
-    # Deskewing spreads every camera plane along laboratory X.  Preserve the
-    # requested fully sampled overlap by adding that scan-direction camera
-    # footprint to the raw trajectory overlap.
-    (
-        scan_axis_start_pos_um,
-        scan_axis_end_pos_um,
-        scan_tile_overlap_um,
-        camera_scan_overlap_um,
-    ) = split_stage_scan_bounds(
-        min_x_pos,
-        max_x_pos,
-        scan_axis_max_range,
-        configured_scan_overlap_um,
-        camera_crop_y,
-        pixel_size_um,
-        angle_deg,
+    stage_positions, scan_geometry = generate_stage_positions(
+        x_bounds_um=(min_x_pos, max_x_pos),
+        y_bounds_um=(min_y_pos, max_y_pos),
+        z_bounds_um=(min_z_pos, max_z_pos),
+        camera_shape=(camera_crop_x, camera_crop_y),
+        pixel_size_um=pixel_size_um,
+        angle_deg=angle_deg,
+        tile_overlap=tile_axis_overlap,
+        z_overlap=float(positions_config["z_axis_overlap"]),
+        max_stage_scan_range_um=scan_axis_max_range,
+        scan_axis_overlap_um=configured_scan_overlap_um,
+        coverslip_slope_x=coverslip_slope,
+        coverslip_slope_y=coverslip_slope_y,
     )
-    n_scan_positions = len(scan_axis_start_pos_um)
-    scan_tile_length_um = float(scan_axis_end_pos_um[0] - scan_axis_start_pos_um[0])
-    # ASI positions are expressed in millimetres, but the grid and scan step are
-    # specified in micrometres. Retain full precision until command conversion.
-    scan_axis_start_pos_mm = np.round(scan_axis_start_pos_um / 1000.0, 6)
-    requested_stop_mm = round(max_x_pos / 1000.0, 6)
-    if n_scan_positions == 1:
-        raw_scan_length_mm = round(requested_stop_mm - scan_axis_start_pos_mm[0], 6)
-    else:
-        # Quantize the shared length once, rather than independently rounding
-        # each endpoint. Keep every tile the same length at ASI precision and
-        # anchor the last trajectory to the requested outer bound.
-        raw_scan_length_mm = round(scan_tile_length_um / 1000.0, 6)
-        scan_axis_start_pos_mm[-1] = round(requested_stop_mm - raw_scan_length_mm, 6)
-    scan_axis_end_pos_mm = np.round(scan_axis_start_pos_mm + raw_scan_length_mm, 6)
+    raw_scan_length_mm = scan_geometry["scan_length_mm"]
+    scan_tile_length_um = scan_geometry["nominal_scan_length_um"]
+    camera_scan_overlap_um = scan_geometry["camera_scan_extent_um"]
+    positions_per_z = (
+        scan_geometry["num_scan_positions"] * scan_geometry["num_tile_positions"]
+    )
+    if region is not None and region.polygon is not None:
+        # Filter the quantized trajectories used by the ASI commands and AO,
+        # retaining whole scans and the same lateral mask at every depth.
+        footprints = tile_footprints_um(
+            stage_positions[:positions_per_z],
+            scan_displacements_um=raw_scan_length_mm * 1000.0,
+            camera_scan_extent_um=camera_scan_overlap_um,
+            tile_width_um=camera_crop_x * pixel_size_um,
+        )
+        keep = polygon_tile_mask(footprints, region.polygon.poly)
+        stage_positions = [
+            position
+            for index, position in enumerate(stage_positions)
+            if keep[index % positions_per_z]
+        ]
+        positions_per_z = int(np.count_nonzero(keep))
+
     scan_axis_positions = int(np.rint(scan_tile_length_um / scan_axis_step_um))
     n_scan_axis_indices = (
         scan_axis_positions + int(excess_start_images) + int(excess_end_images)
@@ -2816,102 +2801,25 @@ def setup_stagescan(
 
     debug(
         "SCAN AXIS CALCULATED PARAMETERS",
-        f"number scan tiles: {n_scan_positions}",
+        f"number scan tiles: {scan_geometry['num_scan_positions']}",
         f"tile length um: {scan_tile_length_um}",
         f"configured extra overlap um: {configured_scan_overlap_um}",
         f"camera scan-direction footprint um: {camera_scan_overlap_um}",
-        f"effective trajectory overlap um: {scan_tile_overlap_um}",
+        f"effective trajectory overlap um: {scan_geometry['raw_scan_overlap_um']}",
         f"requested step (um): {scan_axis_step_um}",
         f"planned step (um): {planned_scan_step_um}",
         f"exposure (ms): {exposure_ms}",
         f"number of active channels: {n_active_channels}",
         f"scan axis speed (mm/s): {scan_axis_speed}",
-        "stage scan positions, units: mm",
-        f"scan axis start positions: {scan_axis_start_pos_mm}",
-        f"scan axis end positions: {scan_axis_end_pos_mm}",
+        f"scan axis start positions (um): {scan_geometry['scan_start_positions_um']}",
+        f"scan axis end positions (um): {scan_geometry['scan_end_positions_um']}",
+        f"tile axis positions (um): {scan_geometry['tile_positions_um']}",
+        f"z axis positions (um): {scan_geometry['z_positions_um']}",
         f"number of scan positions: {scan_axis_positions}",
     )
 
-    # Generate tile axis positions
-    n_tile_positions = int(np.ceil(range_y_um / tile_axis_step_max)) + 1
-    tile_axis_positions = np.round(
-        np.linspace(min_y_pos, max_y_pos, n_tile_positions), 3
-    )
-    if n_tile_positions == 1:
-        tile_axis_step = 0
-    else:
-        tile_axis_step = tile_axis_positions[1] - tile_axis_positions[0]
-
-    debug(
-        "TILE AXIS POSITIONS",
-        "units: um",
-        f"tile axis positions: {tile_axis_positions}",
-        f"num tile axis positions: {n_tile_positions}",
-        f"tile axis step: {tile_axis_step}",
-    )
-
-    # Generate z axis positions, ignoring coverslip slope
-    n_z_positions = int(np.ceil(np.abs(range_z_um / z_axis_step_max))) + 1
-    z_positions = np.round(np.linspace(min_z_pos, max_z_pos, n_z_positions), 3)
-    if n_z_positions == 1:
-        z_axis_step_um = 0.0
-    else:
-        z_axis_step_um = np.round(z_positions[1] - z_positions[0], 2)
-
-    debug(
-        "Z AXIS POSITIONS",
-        "units: um",
-        f"z axis positions: {z_positions}",
-        f"z axis range: {range_z_um} um",
-        f"z axis step: {z_axis_step_um} um",
-        f"num z axis positions: {n_z_positions}",
-        f"z axis step max: {z_axis_step_max}",
-    )
-
-    # Generate stage positions
-    stage_positions = compose_stage_positions(
-        scan_axis_start_pos_mm * 1000,
-        tile_axis_positions,
-        z_positions,
-        coverslip_slope_x=coverslip_slope,
-        coverslip_slope_y=coverslip_slope_y,
-    )
-    spatial_tile_mask = np.ones((n_scan_positions, n_tile_positions), dtype=bool)
-    if region is not None and region.polygon is not None:
-        # Keep full ASI trajectories so every retained position has the same
-        # frame count. Apply this same mask to positions and event-loop indices.
-        geometry = region.polygon.poly
-        half_tile = camera_crop_x * pixel_size_um / 2.0
-        half_camera_scan = camera_scan_overlap_um / 2.0
-        for scan_idx, (start, end) in enumerate(
-            zip(scan_axis_start_pos_um, scan_axis_end_pos_um, strict=True)
-        ):
-            for tile_idx, y_um in enumerate(tile_axis_positions):
-                spatial_tile_mask[scan_idx, tile_idx] = (
-                    geometry.intersection(
-                        box(
-                            start - half_camera_scan,
-                            y_um - half_tile,
-                            end + half_camera_scan,
-                            y_um + half_tile,
-                        )
-                    ).area
-                    > 0
-                )
-        stage_positions = [
-            position
-            for index, position in enumerate(stage_positions)
-            if spatial_tile_mask.flat[index % spatial_tile_mask.size]
-        ]
-    if region_coverslip_plane is not None:
-        scan_reference_z_um = region_coverslip_plane.z_at(min_x_pos, min_y_pos)
-        for position in stage_positions:
-            position["z"] = float(
-                np.round(region_coverslip_plane.z_at(position["x"], position["y"]), 3)
-            )
-            position["scan_reference_z_um"] = float(scan_reference_z_um)
-            position["focus_surface_slope_x"] = float(region_coverslip_plane.slope_x)
-            position["focus_surface_slope_y"] = float(region_coverslip_plane.slope_y)
+    if region is not None:
+        _apply_region_focus_plane(stage_positions, region)
     if region_coverslip_plane is None and (coverslip_slope or coverslip_slope_y):
         for position in stage_positions:
             position["focus_surface_slope_x"] = float(coverslip_slope)
@@ -2962,7 +2870,6 @@ def setup_stagescan(
             "planned retained frame centers with camera support; not measured readbacks"
         )
     # Each Z level contains the same retained scan-major tiles.
-    positions_per_z = int(np.count_nonzero(spatial_tile_mask))
     position_groups = [
         range(start, start + positions_per_z)
         for start in range(0, n_stage_positions, positions_per_z)

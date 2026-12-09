@@ -713,17 +713,20 @@ def tile_footprints_um(
     scan_displacements_um: ArrayLike,
     camera_scan_extent_um: float,
     tile_width_um: float,
+    centered: bool = False,
 ) -> FloatArray:
     """Return camera-extended trajectory rectangles in laboratory scan X/Y.
 
     Parameters
     ----------
     stage_positions : Sequence[dict[str, float]]
-        Commanded scan starts; ``lab_scan_um`` takes precedence over raw X.
+        Commanded scan origins; ``lab_scan_um`` takes precedence over raw X.
     scan_displacements_um : ArrayLike
         Signed commanded endpoint minus start, scalar or one per position.
     camera_scan_extent_um, tile_width_um : float
         Calibrated centered camera extents along scan X and tile Y, in um.
+    centered : bool
+        Treat the origins as sweep centers rather than trajectory starts.
 
     Returns
     -------
@@ -741,6 +744,8 @@ def tile_footprints_um(
     if not np.all(np.isfinite(displacements)):
         raise ValueError("Scan displacements must be finite")
     starts = np.asarray([p.get("lab_scan_um", p["x"]) for p in stage_positions])
+    if centered:
+        starts = starts - displacements / 2
     ends = starts + displacements
     return np.column_stack(
         (
@@ -749,6 +754,20 @@ def tile_footprints_um(
             ys - tile_width_um / 2,
             ys + tile_width_um / 2,
         )
+    )
+
+
+def footprint_regions(footprints_um: ArrayLike) -> NDArray[np.object_]:
+    """Convert X-min/X-max/Y-min/Y-max footprints to Shapely rectangles."""
+    return shapely.box(*np.asarray(footprints_um)[:, [0, 2, 1, 3]].T)
+
+
+def polygon_tile_mask(
+    footprints_um: ArrayLike, region: BaseGeometry
+) -> NDArray[np.bool_]:
+    """Retain full tiles having positive area within the requested polygon."""
+    return (
+        shapely.area(shapely.intersection(footprint_regions(footprints_um), region)) > 0
     )
 
 
@@ -902,7 +921,7 @@ def nearest_ao_grid_indices(
     if cell_regions is not None:
         # Bounding boxes identify candidate intersections; only polygon area counts.
         rows, cols = np.nonzero(areas)
-        tile_regions = shapely.box(*tiles[:, [0, 2, 1, 3]].T)
+        tile_regions = footprint_regions(tiles)
         areas[rows, cols] = shapely.area(
             shapely.intersection(tile_regions[rows], np.asarray(cell_regions)[cols])
         )
@@ -1149,6 +1168,8 @@ def generate_stage_positions(
     max_stage_scan_range_um: float,
     scan_axis_overlap_um: float,
     coverslip_slope_x: float,
+    z_overlap: float | None = None,
+    coverslip_slope_y: float = 0.0,
 ) -> tuple[list[dict[str, float]], dict[str, Any]]:
     """Generate stage-scan tile origins using the current OPM geometry.
 
@@ -1163,18 +1184,20 @@ def generate_stage_positions(
     angle_deg : float
         OPM sheet angle.
     tile_overlap : float
-        Fractional overlap along Y and Z.
+        Fractional overlap along Y.
     max_stage_scan_range_um : float
         Maximum X distance for one stage scan.
     scan_axis_overlap_um : float
         X overlap between adjacent stage scans.
-    coverslip_slope_x : float
-        Z rise per X run.
+    coverslip_slope_x, coverslip_slope_y : float
+        Signed Z rise per lateral micrometer.
+    z_overlap : float or None
+        Fractional axial overlap; defaults to ``tile_overlap``.
 
     Returns
     -------
     tuple[list[dict[str, float]], dict[str, Any]]
-        Stage positions and calculated grid dimensions.
+        Stage positions and scan geometry at ASI command precision.
 
     Raises
     ------
@@ -1183,7 +1206,9 @@ def generate_stage_positions(
     """
     if pixel_size_um <= 0 or max_stage_scan_range_um <= 0:
         raise ValueError("Pixel size and maximum stage range must be positive")
-    if not 0 <= tile_overlap < 1:
+    if z_overlap is None:
+        z_overlap = tile_overlap
+    if not 0 <= tile_overlap < 1 or not 0 <= z_overlap < 1:
         raise ValueError("Tile overlap must be in the range [0, 1)")
     crop_x, crop_y = camera_shape
     x_min, x_max = sorted(x_bounds_um)
@@ -1195,7 +1220,7 @@ def generate_stage_positions(
         crop_y, pixel_size_um, angle_deg
     )
     y_step_max = crop_x * pixel_size_um * (1 - tile_overlap)
-    z_step_max = camera_z_extent_um * (1 - tile_overlap)
+    z_step_max = camera_z_extent_um * (1 - z_overlap)
     scan_starts, scan_ends, raw_scan_overlap_um, _ = split_stage_scan_bounds(
         x_min,
         x_max,
@@ -1205,17 +1230,29 @@ def generate_stage_positions(
         pixel_size_um,
         angle_deg,
     )
-    n_scan = len(scan_starts)
+    # Quantize the common trajectory length once, preserving the requested
+    # outer bound and identical commanded lengths at every scan origin.
+    nominal_scan_length_um = float(scan_ends[0] - scan_starts[0])
+    scan_starts_mm = np.round(scan_starts / 1000.0, 6)
+    stop_mm = round(x_max / 1000.0, 6)
+    n_scan = len(scan_starts_mm)
+    if n_scan == 1:
+        scan_length_mm = round(stop_mm - scan_starts_mm[0], 6)
+    else:
+        scan_length_mm = round(nominal_scan_length_um / 1000.0, 6)
+        scan_starts_mm[-1] = round(stop_mm - scan_length_mm, 6)
+    scan_ends_mm = np.round(scan_starts_mm + scan_length_mm, 6)
+
     n_tile = max(1, _ceil_ratio(range_y, y_step_max) + 1)
     n_z = max(1, _ceil_ratio(range_z, z_step_max) + 1)
-    x_positions = scan_starts
-    y_positions = np.linspace(y_min, y_max, n_tile)
-    z_positions = np.linspace(z_start, z_stop, n_z)
+    y_positions = np.round(np.linspace(y_min, y_max, n_tile), 3)
+    z_positions = np.round(np.linspace(z_start, z_stop, n_z), 3)
     positions = compose_stage_positions(
-        x_positions,
+        scan_starts_mm * 1000,
         y_positions,
         z_positions,
         coverslip_slope_x=coverslip_slope_x,
+        coverslip_slope_y=coverslip_slope_y,
     )
     geometry = {
         "num_scan_positions": n_scan,
@@ -1224,6 +1261,11 @@ def generate_stage_positions(
         "num_stage_positions": len(positions),
         "camera_scan_extent_um": camera_scan_extent_um,
         "raw_scan_overlap_um": raw_scan_overlap_um,
-        "scan_end_positions_um": scan_ends.tolist(),
+        "nominal_scan_length_um": nominal_scan_length_um,
+        "scan_length_mm": scan_length_mm,
+        "scan_start_positions_um": (scan_starts_mm * 1000).tolist(),
+        "scan_end_positions_um": (scan_ends_mm * 1000).tolist(),
+        "tile_positions_um": y_positions.tolist(),
+        "z_positions_um": z_positions.tolist(),
     }
     return positions, geometry

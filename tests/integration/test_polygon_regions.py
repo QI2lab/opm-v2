@@ -409,3 +409,103 @@ def test_polygon_parser_rejects_empty_processed_region():
     position = AbsolutePosition(z=7, sequence=MDASequence(grid_plan=polygon))
     with pytest.raises(ValueError, match="empty or nonfinite polygon"):
         parse_mda_position_plan([json.loads(position.model_dump_json())])
+
+
+def test_stage_polygon_mask_and_ao_use_the_same_commanded_footprints(
+    demo_core,
+    workspace_tmp_path,
+    opm_config_factory,
+    simulated_acquisition_hardware,
+    split_events,
+    request,
+):
+    """A trajectory rounding away from the ROI must not generate an empty tile."""
+    pixel = 0.115
+    demo_core.setPixelSizeUm(demo_core.getCurrentPixelSizeConfig(), pixel)
+    config = opm_config_factory(
+        mode="stage",
+        camera_shape=(128, 64),
+        active_channels=(1,),
+        channel_powers=(10,),
+        channel_exposures_ms=(10,),
+        scan_axis_step_um=1,
+        updates={
+            "acq_config": {
+                "Positions": {
+                    "tile_axis_overlap": 0.15,
+                    "scan_axis_overlap_um": 2,
+                },
+                "stage_scan": {"max_stage_scan_range_um": 18},
+            }
+        },
+    )
+    x0, x1 = 100.0006, 132.0006
+    wall = 112.5647
+    roi = Polygon(
+        [(x0, 200), (x1, 200), (x1, 208), (wall, 208), (wall, 224), (x0, 224)]
+    )
+
+    def build(grid, name):
+        events, handler = setup_stagescan(
+            demo_core,
+            config,
+            MDASequence(
+                stage_positions=[
+                    AbsolutePosition(z=7, sequence=MDASequence(grid_plan=grid))
+                ]
+            ),
+            workspace_tmp_path / f"{name}.ome.zarr",
+        )
+        request.addfinalizer(handler.close)
+        return events, handler
+
+    rectangle_events, _ = build(
+        GridFromEdges(left=x0, right=x1, top=200, bottom=224), "rectangle"
+    )
+    camera_half_x = 64 * pixel * np.cos(np.deg2rad(30)) / 2
+    camera_half_y = 128 * pixel / 2
+    expected = []
+    excluded = []
+    for event in rectangle_events:
+        if getattr(event.action, "name", None) != ACTION_ASI_SETUP_SCAN:
+            continue
+        scan = event.action.data["ASI"]
+        y = event.action.data["StageScan"]["y_um"]
+        start = scan["scan_axis_start_mm"] * 1000
+        stop = scan["scan_axis_end_mm"] * 1000
+        footprint = box(
+            start - camera_half_x,
+            y - camera_half_y,
+            stop + camera_half_x,
+            y + camera_half_y,
+        )
+        (expected if footprint.intersection(roi).area > 0 else excluded).append(
+            (round(start, 3), y)
+        )
+    assert len(expected) == 8
+    assert excluded == [(115.752, 224.0)]
+    config["acq_config"]["AO"].update(
+        ao_mode="grid at start", num_scan_positions=2, num_tile_positions=2
+    )
+    events, handler = build(
+        GridFromPolygon(vertices=list(roi.exterior.coords)[:-1]), "polygon"
+    )
+    images, _ = split_events(events)
+    actual = [
+        (e.metadata["Stage"]["x_pos"], e.metadata["Stage"]["y_pos"])
+        for e in images
+        if e.index["z"] == e.index["c"] == 0
+    ]
+    np.testing.assert_allclose(actual, expected, atol=0.001)
+    assert handler.index_sizes["p"] == len(expected)
+    (grid,) = [
+        event.action.data["AO"]
+        for event in events
+        if getattr(event.action, "name", None) == ACTION_AO_GRID
+        and not event.action.data["AO"]["apply_ao_map"]
+    ]
+    assert len(grid["tile_bounds_um"]) == len(expected)
+    assert all(
+        box(x0, y0, x1, y1).intersection(roi).area > 0
+        for x0, x1, y0, y1 in grid["tile_bounds_um"]
+    )
