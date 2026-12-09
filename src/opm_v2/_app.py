@@ -2201,7 +2201,8 @@ class OPMAppController:
             return
 
         camera = str(self.config["Camera"]["camera_id"])
-        exposure_ms = round(float(self.mmc.getProperty(camera, "Exposure")), 1)
+        current_exposure_ms = round(float(self.mmc.getExposure()), 1)
+        exposure_ms = current_exposure_ms
         image_mirror_range_um = np.round(
             float(self.mmc.getProperty("ImageGalvoMirrorRange", "Position")),
             0,
@@ -2246,7 +2247,9 @@ class OPMAppController:
             )
         )
         roi_changed = tuple(self.mmc.getROI()) != roi
-        exposure_changed = self.mmc.getExposure() != exposure_ms
+        # Hamamatsu returns quantized exposure readbacks; compare at the same
+        # precision used to configure the preview waveform.
+        exposure_changed = current_exposure_ms != exposure_ms
         if (
             not roi_changed
             and not exposure_changed

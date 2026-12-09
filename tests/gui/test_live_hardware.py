@@ -160,6 +160,71 @@ def test_live_config_groups_change_camera_and_daq(live_microscope, qtbot):
             core.stopSequenceAcquisition()
 
 
+def test_quantized_exposure_readback_does_not_reprogram_live(
+    live_microscope, qtbot, monkeypatch
+):
+    """A camera's accepted exposure need not equal the requested decimal value."""
+    controller, devices = live_microscope
+    core = devices.core
+    camera = core.getCameraDevice()
+    get_exposure = core.getExposure
+    get_property = core.getProperty
+    set_property = core.setProperty
+    exposure_writes = []
+
+    def read_exposure(*args, **kwargs):
+        return get_exposure(*args, **kwargs) + 0.001647058823536
+
+    def read_property(device, prop):
+        if device == camera and prop == "Exposure":
+            return str(read_exposure())
+        return get_property(device, prop)
+
+    def write_property(device, prop, value):
+        if device == camera and prop == "Exposure":
+            exposure_writes.append(float(value))
+        return set_property(device, prop, value)
+
+    monkeypatch.setattr(core, "getExposure", read_exposure)
+    monkeypatch.setattr(core, "getProperty", read_property)
+    monkeypatch.setattr(core, "setProperty", write_property)
+    live = controller.win.get_action(CoreAction.TOGGLE_LIVE)
+    driver = devices.drivers.daq
+    task_count = driver.task_attempts.count("TaskDO")
+    try:
+        frame = _next_frame(devices, qtbot, live.trigger)
+        assert frame.clocked
+        assert frame.exposure_ms == pytest.approx(60.001647058823536)
+        assert devices.daq.exposure_ms == 60
+        assert not exposure_writes
+        assert driver.task_attempts.count("TaskDO") == task_count + 1
+
+        starts = len(devices.live_starts)
+        tasks = len(driver.tasks)
+        frame = _next_frame(
+            devices,
+            qtbot,
+            lambda: core.events.exposureChanged.emit(camera, read_exposure()),
+        )
+        assert frame.clocked
+        assert len(devices.live_starts) == starts
+        assert len(driver.tasks) == tasks
+        assert not exposure_writes
+
+        # A genuine exposure change still reconfigures the camera and waveform.
+        frame = _next_frame(
+            devices,
+            qtbot,
+            lambda: _group_control(controller, "Camera-Exposure").setValue(75),
+        )
+        assert frame.exposure_ms == pytest.approx(75.001647058823536)
+        assert devices.daq.exposure_ms == 75
+        assert len(devices.live_starts) == starts + 1
+    finally:
+        if core.isSequenceRunning():
+            core.stopSequenceAcquisition()
+
+
 @pytest.mark.parametrize(
     "preset,lines",
     [
