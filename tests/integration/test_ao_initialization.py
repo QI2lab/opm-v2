@@ -13,7 +13,7 @@ from opm_v2.engine.opm_custom_events import (
     create_ao_grid_event,
     create_ao_optimize_event,
 )
-from opm_v2.engine.setup_events import annotate_ao_positions
+from opm_v2.engine.setup_events import annotate_ao_positions, stage_position_z_groups
 from opm_v2.utils.ao_policy import PREVIOUS_AO
 from opm_v2.utils.sensorless_ao import ao_optimization_kwargs
 
@@ -125,7 +125,9 @@ def test_logical_position_annotations_follow_depth_shift(opm_config_factory):
     ]
     for idx, event in enumerate(events):
         event.action.data["AO"]["pos_idx"] = idx
-    annotate_ao_positions(events, positions)
+    groups = stage_position_z_groups(positions)
+    assert groups == [[0, 1], [2, 3]]
+    annotate_ao_positions(events, groups)
     assert [
         (e.action.data["AO"]["z_idx"], e.action.data["AO"]["logical_position_idx"])
         for e in events

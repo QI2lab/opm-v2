@@ -501,46 +501,33 @@ def positions_array(stage_positions: Sequence[dict[str, float]]) -> np.ndarray:
 
 def ao_grid_positions(
     stage_positions: Sequence[dict[str, float]],
-    num_scan_positions: int,
-    num_tile_positions: int,
+    cells: FloatArray,
     *,
-    bounds_um: dict[str, Sequence[float]],
     angle_deg: float | None = None,
     camera_zstage_orientation: str | None = None,
 ) -> list[dict[str, float]]:
-    """Sample equal acquisition cells on the existing focus surface.
-
-    Bounds, cells and tile footprints use depth-normalized laboratory scan X
-    and stage Y, in micrometers. Physical Z already includes the depth offset.
-    Fit that Z surface in the declared lateral frame, then convert each center
-    to physical stage X once, using its fitted Z and scan reference. Requested
-    sampling density is independent of the number of acquisition tile origins.
+    """Fit the depth's focus surface and convert cell centers to physical XYZ.
 
     Parameters
     ----------
-    stage_positions : Sequence[dict[str, float]]
-        Acquisition positions for one logical depth level.
-    num_scan_positions : int
-        Requested number of AO samples along physical stage X.
-    num_tile_positions : int
-        Requested number of AO samples along physical stage Y.
-    bounds_um : dict[str, Sequence[float]]
-        Explicit overall grid bounds with ``x`` and ``y`` pairs. These must
-        come from the acquisition plan or declared acquired support.
+    stage_positions : sequence of dict
+        Resolved tile origins; physical Z already includes sample depth.
+    cells : numpy.ndarray
+        AO cell rectangles from ``ao_grid_cells``, in depth-normalized lab X/Y (um).
     angle_deg : float or None
-        Calibrated OPM angle; required for compensated source positions.
+        Sheet angle required for scan-compensated positions.
     camera_zstage_orientation : str or None
-        Physical Z direction for depth; required for compensated positions.
+        Calibrated physical-Z depth direction for compensated positions.
 
     Returns
     -------
     list[dict[str, float]]
-        AO target positions in physical stage coordinates.
+        Cell centers with fitted Z and, when needed, compensated physical X.
 
     Raises
     ------
     ValueError
-        If the position list is empty or either requested count is invalid.
+        If the surface positions are empty, nonfinite, or lack compensation calibration.
     """
     coordinates = positions_array(stage_positions)
     z_values, y_values, _ = coordinates.T
@@ -550,7 +537,6 @@ def ao_grid_positions(
     )
     if not np.all(np.isfinite(coordinates)) or not np.all(np.isfinite(x_values)):
         raise ValueError("AO surface positions must be finite")
-    cells = ao_grid_cells(bounds_um, num_scan_positions, num_tile_positions)
     compensated = any("lab_scan_um" in position for position in stage_positions)
     if compensated and (
         angle_deg is None
@@ -645,6 +631,11 @@ def ao_grid_cells(
     -------
     numpy.ndarray
         Cell rectangles in the same frame as tile footprints, without rounding.
+
+    Raises
+    ------
+    ValueError
+        If bounds are not increasing finite intervals or counts are not positive integers.
     """
     edges = []
     for axis, count in (("x", num_scan_positions), ("y", num_tile_positions)):
@@ -900,6 +891,11 @@ def plan_ao_grid(
     -------
     dict
         Serializable targets, cells, global tile assignments, and their geometry.
+
+    Raises
+    ------
+    ValueError
+        If position indices, geometry, focus calibration, or tile assignments are invalid.
     """
     if position_indices is None:
         position_indices = range(len(stage_positions))
@@ -907,15 +903,13 @@ def plan_ao_grid(
         raise ValueError(
             "AO grid position indices must match the number of stage positions"
         )
+    cells = ao_grid_cells(grid_bounds_um, num_scan_positions, num_tile_positions)
     targets = ao_grid_positions(
         stage_positions,
-        num_scan_positions=num_scan_positions,
-        num_tile_positions=num_tile_positions,
-        bounds_um=grid_bounds_um,
+        cells,
         angle_deg=angle_deg,
         camera_zstage_orientation=camera_zstage_orientation,
     )
-    cells = ao_grid_cells(grid_bounds_um, num_scan_positions, num_tile_positions)
     assignments = nearest_ao_grid_indices(
         stage_positions, targets, cell_bounds_um=cells, tile_bounds_um=tile_bounds_um
     )

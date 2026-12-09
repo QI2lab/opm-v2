@@ -6,8 +6,6 @@ Create OPM acquisition event structures.
 - Projection scan (2d 'sum' projection)
 - Mirror scan (3d image-mirror scanning)
 - Stage scan (3d stage scanning)
-
-2025/09/05 SJS: Update to use opm_custom_events
 """
 
 from __future__ import annotations
@@ -234,11 +232,7 @@ def stage_positions_from_grid(
         warning("SCAN RANGE", "Scan range == 0.")
         return []
     else:
-        # Preserve the working main-branch placement rule for both projection
-        # and mirror scans.  The requested interval determines the number of
-        # positions, then that interval is divided evenly.  This deliberately
-        # produces at least the requested overlap instead of placing every
-        # origin at the maximum allowed stride.
+        # Divide the interval evenly to preserve at least the requested overlap.
         x_step_max = scan_range_um * (1 - scan_axis_overlap)
         n_x_positions = max(1, int(np.ceil(range_x_um / x_step_max)))
         x_step_um = np.round(range_x_um / n_x_positions, 2)
@@ -495,13 +489,7 @@ def stage_positions_from_position_plan(
 def _coordinate_range(
     positions: list[dict[str, float]], key: str
 ) -> list[float] | None:
-    """Return the finite minimum and maximum for one planned coordinate.
-
-    Returns
-    -------
-    list[float] or None
-        Inclusive coordinate range, or ``None`` when no finite values exist.
-    """
+    """Return [min, max] of finite values for key, rounded to 0.001 um, or None."""
     values = [
         float(position[key])
         for position in positions
@@ -1114,45 +1102,36 @@ def apply_opm_sample_depth_plan(
 
 def get_channel_plan(
     config: dict,
-    mode_key: str,
+    *,
     round_active_exposures: bool = False,
 ) -> dict:
-    """Read channel settings without mutating configuration lists.
+    """Resolve physical DAQ settings and stored channels without changing config.
 
     Parameters
     ----------
     config : dict
         OPM configuration.
-    mode_key : str
-        Acquisition subsection containing channel settings.
     round_active_exposures : bool
         Whether to round enabled-channel exposures to two decimals.
 
     Returns
     -------
     dict
-        Channel states, powers, exposures, names, and interleaving state.
+        Physical laser states, powers and exposures (ms), stored channel indices
+        and labels, and whether their exposures permit interleaving. A simultaneous
+        pair retains both physical lines but occupies one stored channel.
 
     Raises
     ------
     ValueError
         If laser powers are all zero or exposure times are incompatible.
     """
-    mode_config = config["acq_config"][mode_key]
+    mode_config = config["acq_config"]["DAQ"]
     channel_states = list(mode_config["channel_states"])
     channel_powers = list(mode_config["channel_powers"])
     channel_exposures_ms = list(mode_config["channel_exposures_ms"])
     channel_names = list(config["OPM"]["channel_ids"])
     laser_mode = mode_config["laser_mode"]
-    if laser_mode == INTERLEAVED:
-        validate_interleaved_exposures(
-            [
-                channel_exposures_ms[i]
-                for i, enabled in enumerate(channel_states)
-                if enabled
-            ],
-            [channel_names[i] for i, enabled in enumerate(channel_states) if enabled],
-        )
     if is_simultaneous(laser_mode):
         indices = simultaneous_channel_indices(channel_names, laser_mode)
         validate_simultaneous_exposures(
@@ -1160,26 +1139,24 @@ def get_channel_plan(
         )
         channel_states = [i in indices for i in range(len(channel_names))]
         channel_names[indices[0]] = SIMULTANEOUS_PRESETS[laser_mode]
+        active_indices = (indices[0],)
+    else:
+        active_indices = tuple(
+            index for index, active in enumerate(channel_states) if active
+        )
 
-    active_channel_exps = []
-    for index, channel_is_active in enumerate(channel_states):
-        if channel_is_active:
-            exposure = channel_exposures_ms[index]
-            if round_active_exposures:
-                exposure = np.round(exposure, 2)
-            active_channel_exps.append(exposure)
-        else:
+    active_channel_exps = [channel_exposures_ms[i] for i in active_indices]
+    active_names = [channel_names[i] for i in active_indices]
+    if laser_mode == INTERLEAVED:
+        validate_interleaved_exposures(active_channel_exps, active_names)
+    if round_active_exposures:
+        active_channel_exps = [np.round(exp, 2) for exp in active_channel_exps]
+
+    for index, active in enumerate(channel_states):
+        if not active:
             channel_powers[index] = 0
-
     if sum(channel_powers) == 0:
         raise ValueError("All lasers set to 0!")
-
-    active_indices = tuple(
-        index for index, active in enumerate(channel_states) if active
-    )
-    if is_simultaneous(laser_mode):
-        active_indices = (indices[0],)
-        active_channel_exps = active_channel_exps[:1]
 
     return {
         "laser_mode": laser_mode,
@@ -1188,7 +1165,7 @@ def get_channel_plan(
         "exposures_ms": channel_exposures_ms,
         "active_exposures_ms": active_channel_exps,
         "active_count": len(active_indices),
-        "active_names": [channel_names[index] for index in active_indices],
+        "active_names": active_names,
         "active_indices": active_indices,
         "interleaved": len(set(active_channel_exps)) == 1,
     }
@@ -1309,7 +1286,7 @@ def _finish_image_plan(
     index_sizes: dict,
     *,
     events: list[MDAEvent],
-    stage_positions: list[dict],
+    position_groups: Sequence[Sequence[int]],
     config: dict,
     spatial_plan: dict,
     timepoints: Sequence[float | None],
@@ -1328,8 +1305,8 @@ def _finish_image_plan(
         Planned extents of the indexed acquisition axes.
     events : list[MDAEvent]
         Ordered event plan including camera metadata.
-    stage_positions : list[dict]
-        Resolved physical stage positions used by the AO schedule.
+    position_groups : sequence of sequence of int
+        Global tile indices grouped by logical Z level.
     config : dict
         Acquisition configuration snapshot.
     spatial_plan : dict
@@ -1353,7 +1330,7 @@ def _finish_image_plan(
     output = Path(output)
     if not output.name.endswith(".zarr"):
         raise ValueError("Default handler selected, modify save path!")
-    annotate_ao_positions(events, stage_positions)
+    annotate_ao_positions(events, position_groups)
     _annotate_acquisition_start(events, output.parent, index_sizes["p"])
     resolved_order = list(acquisition_order or index_sizes)
     resolved_order.extend(
@@ -1460,7 +1437,11 @@ class AOEventScheduler:
         self._event = factory(config, self.output_dir, pixel_size_um=pixel_size_um)
 
     def set_positions(
-        self, stage_positions: list[dict], geometry: dict, config: dict
+        self,
+        stage_positions: list[dict],
+        position_groups: Sequence[Sequence[int]],
+        geometry: dict,
+        config: dict,
     ) -> list[dict]:
         """Plan AO layers only after the physical imaging tiles are resolved.
 
@@ -1468,6 +1449,8 @@ class AOEventScheduler:
         ----------
         stage_positions : list[dict]
             Final physical positions in acquisition order.
+        position_groups : sequence of sequence of int
+            Global tile indices at each logical Z level.
         geometry : dict
             Completed imaging ROI and tile footprints.
         config : dict
@@ -1500,7 +1483,7 @@ class AOEventScheduler:
                 tile_bounds_um=[geometry["tile_bounds_um"][i] for i in indices],
                 **grid_settings,
             )
-            for indices in stage_position_z_groups(stage_positions)
+            for indices in position_groups
         ]
         if len(plans) == 1:
             self._single_grid_plan = plans[0]
@@ -1755,10 +1738,8 @@ def stage_position_z_groups(
 ) -> list[list[int]]:
     """Group depth-major positions into levels with an identical XY pattern.
 
-    OPM position generators repeat the complete XY tile pattern at each
-    logical Z level.  Coverslip correction may give tiles within one level
-    different physical Z coordinates, so grouping on unique Z values would
-    incorrectly split a sloped level.
+    Use depth-normalized lab XY rather than physical Z: coverslip tilt can give
+    every tile in the same level a different physical Z.
 
     Parameters
     ----------
@@ -1784,8 +1765,12 @@ def stage_position_z_groups(
     for candidate in range(1, n_positions):
         if n_positions % candidate:
             continue
-        expected = np.tile(xy_positions[:candidate], (n_positions // candidate, 1))
-        if np.allclose(xy_positions, expected, rtol=0.0, atol=1e-6):
+        if np.allclose(
+            xy_positions.reshape(-1, candidate, 2),
+            xy_positions[:candidate],
+            rtol=0.0,
+            atol=1e-6,
+        ):
             positions_per_level = candidate
             break
     return [
@@ -1796,23 +1781,20 @@ def stage_position_z_groups(
 
 def annotate_ao_positions(
     events: list[MDAEvent],
-    stage_positions: list[dict[str, float]],
+    position_groups: Sequence[Sequence[int]],
 ) -> None:
-    """Attach logical layer and lateral tile IDs to individual AO events.
-
-    Use the planner's depth-major tile order, including lab-frame scan positions,
-    so a physical X shift with depth does not change a tile's identity.
+    """Attach logical Z and lateral tile IDs to single-position AO events.
 
     Parameters
     ----------
     events : list[MDAEvent]
         Planned events; AO payloads are updated in place.
-    stage_positions : list[dict[str, float]]
-        Depth-major physical tile origins used to assign logical IDs.
+    position_groups : sequence of sequence of int
+        Global tile indices grouped by logical Z level, in acquisition order.
     """
     locations = {
         pos_idx: (z_idx, lateral_idx)
-        for z_idx, group in enumerate(stage_position_z_groups(stage_positions))
+        for z_idx, group in enumerate(position_groups)
         for lateral_idx, pos_idx in enumerate(group)
     }
     for event in events:
@@ -1960,7 +1942,7 @@ def create_opm_image_events(
 
 
 def _configured_autofocus_event(config: dict) -> MDAEvent:
-    """Use the shared imaging center and the autofocus-specific crop height."""
+    """Build the O2-O3 focus action with the imaging center and AF-specific height."""
     roi = config["acq_config"]["camera_roi"]
     autofocus = config["O2O3-autofocus"]
     return create_o2o3_autofocus_event(
@@ -2060,7 +2042,7 @@ def setup_timelapse(
     pixel_size_um = float(mmc.getPixelSizeUm())
 
     # Get channel and camera metadata settings
-    channel_plan = get_channel_plan(config, "DAQ")
+    channel_plan = get_channel_plan(config)
     n_active_channels = channel_plan["active_count"]
     active_channel_exps = channel_plan["active_exposures_ms"]
     camera_conversion = get_camera_conversion(mmc, config)
@@ -2136,8 +2118,7 @@ def setup_timelapse(
         )
     estimated_loop_duration_s += 1.0  # DAQ start/stop
 
-    # If the timelapse loop is longer tan 6 hours,
-    # include a AO mirror update in the middle of the loop
+    # Refresh the AO mirror halfway through time series longer than six hours.
     update_ao_mirror_mid_loop = estimated_loop_duration_s > 6 * 60 * 60
 
     # Resolve the native useq spatial plan with the same physical-coordinate
@@ -2284,7 +2265,7 @@ def setup_timelapse(
                 )
 
     # Setup OPM custom handler
-    indice_sizes = {
+    index_sizes = {
         "t": int(np.maximum(1, n_time_steps)),
         "p": int(n_stage_positions),
         "c": int(np.maximum(1, n_active_channels)),
@@ -2292,10 +2273,10 @@ def setup_timelapse(
     }
     return _finish_image_plan(
         output,
-        indice_sizes,
+        index_sizes,
         acquisition_order=("p", "z", "t", "c"),
         events=opm_events,
-        stage_positions=stage_positions,
+        position_groups=stage_position_z_groups(stage_positions),
         config=config,
         spatial_plan=spatial_plan,
         timepoints=timepoints,
@@ -2414,7 +2395,7 @@ def _setup_image_scan(
                 scan_range_um, scan_step_um
             )
 
-    channel_plan = get_channel_plan(config, "DAQ", round_active_exposures=True)
+    channel_plan = get_channel_plan(config, round_active_exposures=True)
     n_active_channels = channel_plan["active_count"]
     camera_conversion = get_camera_conversion(mmc, config)
     sequence_plans = get_sequence_plans(sequence)
@@ -2451,10 +2432,11 @@ def _setup_image_scan(
         pixel_size_um,
     )
     n_stage_positions = len(stage_positions)
+    position_groups = stage_position_z_groups(stage_positions)
     ao_scheduler = AOEventScheduler(config, output, pixel_size_um=pixel_size_um)
     ao_scheduler.ao_mode = ao_mode
     ao_grid_plans = ao_scheduler.set_positions(
-        stage_positions, spatial_geometry, config
+        stage_positions, position_groups, spatial_geometry, config
     )
     spatial_plan = resolved_spatial_plan_summary(
         spatial_items=sequence_plans["positions"],
@@ -2545,7 +2527,7 @@ def _setup_image_scan(
         index_sizes,
         acquisition_order=None if projection else ("t", "p", "z", "c"),
         events=opm_events,
-        stage_positions=stage_positions,
+        position_groups=position_groups,
         config=config,
         spatial_plan=spatial_plan,
         timepoints=timepoints,
@@ -2623,7 +2605,7 @@ def setup_stagescan(
     excess_end_images = int(stage_config["excess_end_frames"])
 
     # Get channel and camera metadata settings
-    channel_plan = get_channel_plan(config, "DAQ", round_active_exposures=True)
+    channel_plan = get_channel_plan(config, round_active_exposures=True)
     n_active_channels = channel_plan["active_count"]
     active_channel_exps = channel_plan["active_exposures_ms"]
 
@@ -2673,9 +2655,7 @@ def setup_stagescan(
 
         region = regions[0]
         region_coverslip_plane = region.coverslip_plane
-        # Feed the Stage Explorer region into the established transposed-grid stage
-        # planner.  Only this adapter is new: all scan tiling, physical-X ASI setup,
-        # exposure calculation, and speed restoration below remain unchanged.
+        # Convert physical ROI bounds to the transposed ASI planner's axes.
         mda_grid_plan = {
             "bottom": region.x_min,
             "top": region.x_max,
@@ -2953,11 +2933,17 @@ def setup_stagescan(
         spatial_geometry["retained_sampled_support_source"] = (
             "planned retained frame centers with camera support; not measured readbacks"
         )
+    # Each Z level contains the same retained scan-major tiles.
+    positions_per_z = int(np.count_nonzero(spatial_tile_mask))
+    position_groups = [
+        range(start, start + positions_per_z)
+        for start in range(0, n_stage_positions, positions_per_z)
+    ]
     # The stage trajectories and their complete camera footprint are resolved.
     # Derive AO measurements and assignments from that same ROI before scheduling.
     ao_scheduler = AOEventScheduler(config, output, pixel_size_um=pixel_size_um)
     ao_grid_plans = ao_scheduler.set_positions(
-        stage_positions, spatial_geometry, config
+        stage_positions, position_groups, spatial_geometry, config
     )
     o2o3_event = _configured_autofocus_event(config) if o2o3_mode != "none" else None
     spatial_plan = resolved_spatial_plan_summary(
@@ -2981,10 +2967,6 @@ def setup_stagescan(
         f"AO frequency: {ao_mode}",
         f"o2o3 focus frequency: {o2o3_mode}",
     )
-
-    # The retained tiles repeat in scan-major order at each Z level.
-    positions_per_z = int(np.count_nonzero(spatial_tile_mask))
-    z_level_count = n_z_positions * len(sample_depths_um)
 
     for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
         timepoint_start_index = len(opm_events)
@@ -3032,7 +3014,7 @@ def setup_stagescan(
                     "position_index": int(pos_idx),
                     "position_count": int(n_stage_positions),
                     "z_level_index": int(z_idx),
-                    "z_level_count": int(z_level_count),
+                    "z_level_count": len(position_groups),
                     "x_um": float(position["x"]),
                     "y_um": float(position["y"]),
                     "z_um": float(position["z"]),
@@ -3067,7 +3049,7 @@ def setup_stagescan(
             start_time,
         )
 
-    indice_sizes = {
+    index_sizes = {
         "t": int(np.maximum(1, n_time_steps)),
         "p": int(np.maximum(1, n_stage_positions)),
         "c": int(np.maximum(1, n_active_channels)),
@@ -3075,10 +3057,10 @@ def setup_stagescan(
     }
     return _finish_image_plan(
         output,
-        indice_sizes,
+        index_sizes,
         acquisition_order=("t", "p", "z", "c"),
         events=opm_events,
-        stage_positions=stage_positions,
+        position_groups=position_groups,
         config=config,
         spatial_plan=spatial_plan,
         timepoints=timepoints,

@@ -25,8 +25,29 @@ from opm_v2.engine.setup_events import (
     get_sequence_plans,
     parse_mda_position_plan,
     resolve_imaging_spatial_geometry,
+    stage_position_z_groups,
     stage_positions_from_grid,
 )
+
+
+@pytest.mark.parametrize(
+    ("xy", "groups"),
+    [
+        ([], []),
+        ([(0, 0)], [[0]]),
+        ([(0, 0), (1, 0), (0, 1)], [[0, 1, 2]]),
+        ([(0, 0), (1, 0), (0, 1), (0, 0), (1, 0), (0, 1)], [[0, 1, 2], [3, 4, 5]]),
+        ([(0, 0), (0, 0), (0, 0)], [[0], [1], [2]]),
+        ([(0, 0), (1, 0), (0, 0), (1, 1)], [[0, 1, 2, 3]]),
+    ],
+)
+def test_logical_z_groups_use_lab_xy_not_physical_z(xy, groups):
+    """Use the complete repeating lateral pattern despite compensated X and sloped Z."""
+    positions = [
+        {"x": x + i * 2, "lab_scan_um": x, "y": y, "z": i * 3 + 7}
+        for i, (x, y) in enumerate(xy)
+    ]
+    assert stage_position_z_groups(positions) == groups
 
 
 @pytest.mark.parametrize("mode", ["mirror", "projection"])

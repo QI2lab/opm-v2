@@ -59,7 +59,7 @@ def test_simultaneous_planning_and_engine_powers(
         updates={"acq_config": {"DAQ": {"laser_mode": laser_mode}}},
     )
     original = deepcopy(config)
-    plan = get_channel_plan(config, "DAQ")
+    plan = get_channel_plan(config)
     assert config == original
     assert plan["active_count"] == 1
     assert plan["active_names"] == [name]
@@ -148,4 +148,4 @@ def test_simultaneous_rejects_invalid_exposures(
         updates={"acq_config": {"DAQ": {"laser_mode": laser_mode}}},
     )
     with pytest.raises(ValueError, match="equal, positive exposure"):
-        get_channel_plan(config, "DAQ")
+        get_channel_plan(config)

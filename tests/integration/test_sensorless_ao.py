@@ -18,6 +18,7 @@ from opm_v2.engine.opm_custom_events import (
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.utils import sensorless_ao
 from opm_v2.utils.position_tools import (
+    ao_grid_cells,
     ao_grid_positions,
     plan_ao_grid,
     tile_footprints_um,
@@ -315,9 +316,7 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
 
     ao_positions = ao_grid_positions(
         stage_positions,
-        3,
-        3,
-        bounds_um={"x": [-0.5, 2.5], "y": [-0.5, 2.5]},
+        ao_grid_cells({"x": [-0.5, 2.5], "y": [-0.5, 2.5]}, 3, 3),
     )
     expected_grid_indices = np.asarray([0, 3, 6, 1, 4, 7, 2, 5, 8])
     expected_first_coefficients = expected_grid_indices.astype(float) + 1.0

@@ -230,7 +230,7 @@ def test_stage_scan_roi_is_resolved_before_ao_grid(
         if e.index["t"] == e.index["z"] == e.index["c"] == 0
     }
     scans = {
-        e.action.data["StageScan"]["position_index"]: e.action.data["ASI"]
+        e.action.data["StageScan"]["position_index"]: e.action.data
         for e in events
         if getattr(e.action, "name", None) == ACTION_ASI_SETUP_SCAN
         and e.action.data["StageScan"]["time_index"] == 0
@@ -247,6 +247,15 @@ def test_stage_scan_roi_is_resolved_before_ao_grid(
         p for layer in layers.values() for p in layer["position_indices"]
     ) == list(first_images)
     assert len(grids) == len(layers) * (2 if ao_mode == "grid at timepoints" else 1)
+    for z_idx, layer in layers.items():
+        assert layer["position_indices"] == [
+            index
+            for index, scan in scans.items()
+            if scan["StageScan"]["z_level_index"] == z_idx
+        ]
+    assert {scan["StageScan"]["z_level_count"] for scan in scans.values()} == {
+        len(layers)
+    }
 
     cells = np.array(
         [
@@ -283,7 +292,7 @@ def test_stage_scan_roi_is_resolved_before_ao_grid(
             grid["tile_ao_indices"],
             strict=True,
         ):
-            stage, scan = first_images[index], scans[index]
+            stage, scan = first_images[index], scans[index]["ASI"]
             assert {a: position[a] for a in "xyz"} == pytest.approx(
                 stage["physical_stage_command_um"], abs=0.001
             )

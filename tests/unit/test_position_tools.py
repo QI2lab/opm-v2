@@ -40,9 +40,7 @@ def test_ao_grid_cells_and_centers_cover_explicit_requested_bounds() -> None:
     np.testing.assert_allclose(cells, expected_cells, rtol=0, atol=1e-12)
     targets = ao_grid_positions(
         [{"x": 100.0, "y": -120.0, "z": 50.0}],
-        3,
-        3,
-        bounds_um=bounds,
+        cells,
     )
     assert [(p["x"], p["y"], p["z"]) for p in targets] == [
         (x, y, 50.0) for y in (-20.0, 180.0, 380.0) for x in (250.0, 550.0, 850.0)
@@ -53,7 +51,7 @@ def test_single_long_trajectory_supports_complete_three_by_three_grid() -> None:
     """One trajectory is spatial support, not a limit on AO sampling count."""
     positions = [{"x": 1200.0, "y": 400.0, "z": 80.0}]
     targets = ao_grid_positions(
-        positions, 3, 3, bounds_um={"x": [1200.0, 2100.0], "y": [250.0, 550.0]}
+        positions, ao_grid_cells({"x": [1200.0, 2100.0], "y": [250.0, 550.0]}, 3, 3)
     )
     assert len(targets) == 9
     assert [p["x"] for p in targets[:3]] == [1350.0, 1650.0, 1950.0]
@@ -110,9 +108,7 @@ def test_single_long_trajectory_uses_authoritative_focus_plane(orientation, stag
         ]
         targets = ao_grid_positions(
             positions,
-            3,
-            3,
-            bounds_um=bounds,
+            ao_grid_cells(bounds, 3, 3),
             angle_deg=30.0,
             camera_zstage_orientation=orientation,
         )
@@ -178,7 +174,7 @@ def test_ao_grid_positions_follow_coverslip_surface_in_both_xy_axes() -> None:
         for y in (300.0, 500.0)
     ]
     targets = ao_grid_positions(
-        positions, 3, 2, bounds_um={"x": [80.0, 260.0], "y": [250.0, 550.0]}
+        positions, ao_grid_cells({"x": [80.0, 260.0], "y": [250.0, 550.0]}, 3, 2)
     )
     assert len(targets) == 6
     assert [p["x"] for p in targets[:3]] == [110.0, 170.0, 230.0]
@@ -210,9 +206,7 @@ def test_ao_targets_use_one_depth_and_surface_compensation(orientation, stage_si
                 )
         targets = ao_grid_positions(
             positions,
-            3,
-            3,
-            bounds_um=bounds,
+            ao_grid_cells(bounds, 3, 3),
             angle_deg=30.0,
             camera_zstage_orientation=orientation,
         )
@@ -243,9 +237,7 @@ def test_compensated_ao_grid_requires_declared_transform() -> None:
                     "scan_reference_z_um": 40.0,
                 }
             ],
-            3,
-            3,
-            bounds_um={"x": [100.0, 1000.0], "y": [-50.0, 50.0]},
+            ao_grid_cells({"x": [100.0, 1000.0], "y": [-50.0, 50.0]}, 3, 3),
         )
 
 
@@ -258,9 +250,7 @@ def test_ao_grid_rejects_invalid_dimensions(counts) -> None:
 def test_ao_grid_targets_preserve_three_decimal_micrometer_precision() -> None:
     targets = ao_grid_positions(
         [{"x": 100.0, "y": 200.0, "z": 50.12345}],
-        3,
-        1,
-        bounds_um={"x": [100.0005, 101.0005], "y": [199.9991, 200.9991]},
+        ao_grid_cells({"x": [100.0005, 101.0005], "y": [199.9991, 200.9991]}, 3, 1),
     )
     assert [p["x"] for p in targets] == [100.167, 100.5, 100.834]
     assert [p["y"] for p in targets] == [200.499] * 3
@@ -272,7 +262,7 @@ def test_largest_overlap_assigns_boundary_crossing_tiles_and_ties() -> None:
     bounds = {"x": [0.0, 300.0], "y": [0.0, 300.0]}
     cells = ao_grid_cells(bounds, 3, 3)
     positions = [{"x": x, "y": 50.0, "z": 0.0} for x in (90.0, 0.0, 50.0, 0.0)]
-    targets = ao_grid_positions(positions, 3, 3, bounds_um=bounds)
+    targets = ao_grid_positions(positions, cells)
     footprints = np.asarray(
         [
             [90.0, 220.0, 10.0, 90.0],  # overlap lengths 10,100,20 -> middle X
@@ -432,9 +422,7 @@ def test_balmer_requested_grid_and_tile_overlap_at_all_recorded_depths(depth_ind
     )
     targets = ao_grid_positions(
         positions,
-        3,
-        3,
-        bounds_um=bounds,
+        cells,
         angle_deg=calibration["angle_deg"],
         camera_zstage_orientation=calibration["camera_Zstage_orientation"],
     )
