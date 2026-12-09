@@ -882,8 +882,9 @@ def run_ao_optimization(
         daq.start_waveform_playback()
 
         if starting_mirror_coefficients is not None:
-            mirror.set_reference_state(starting_reference_state)
-            if not mirror.set_modal_coefficients(starting_mirror_coefficients.copy()):
+            if not mirror.apply_modal_correction(
+                starting_mirror_coefficients.copy(), starting_reference_state
+            ):
                 raise RuntimeError("Failed to apply inherited AO mirror coefficients")
             coefficient_source = starting_coefficients_source or "explicit coefficients"
             starting_state_label = f"{coefficient_source} ({starting_reference_state})"

@@ -628,18 +628,68 @@ class AOMirror:
     # Methods for applying saved mirror states
     # -------------------------------------------------#
 
+    def apply_modal_correction(
+        self,
+        coefficients: ArrayLike,
+        reference_state: str | None = None,
+        *,
+        expected_voltage: NDArray | None = None,
+    ) -> bool:
+        """Apply a correction, restoring the previous state if it is rejected.
+
+        Parameters
+        ----------
+        coefficients : array_like
+            Modal amplitudes to apply.
+        reference_state : str or None
+            New coefficient reference; None retains the active reference.
+        expected_voltage : ndarray or None
+            Saved actuator voltages to verify when restoring a known correction.
+
+        Returns
+        -------
+        bool
+            Whether the requested correction was applied and verified.
+
+        Raises
+        ------
+        RuntimeError
+            If the previous correction cannot be restored after a failed command.
+        """
+        previous_reference = self._reference_state, self._ref_voltage
+        previous_coefficients = self.current_coeffs.copy()
+        previous_voltage = self.current_voltage.copy()
+        try:
+            if reference_state is not None:
+                self.set_reference_state(reference_state)
+            if self.set_modal_coefficients(coefficients) and (
+                expected_voltage is None
+                or self._verify_current_voltage(expected_voltage)
+            ):
+                return True
+        except Exception as exc:
+            print(f"Exception occurred applying mirror correction: {exc}")
+
+        self._reference_state, self._ref_voltage = previous_reference
+        # During initialization no correction has been accepted yet.
+        if self._reference_state is not None:
+            try:
+                self._restore_modal_model(previous_coefficients)
+                if not self._verify_current_voltage(
+                    previous_voltage
+                ) and not self.set_mirror_voltage(previous_voltage):
+                    raise RuntimeError("Previous actuator voltage was not restored")
+            except Exception as exc:
+                raise RuntimeError(
+                    "Failed to restore previous mirror correction"
+                ) from exc
+        return False
+
     def _apply_flat_voltage(self, state: str, voltage: NDArray) -> bool:
         """Apply a zero-coefficient reference and verify its actuator readback."""
-        old_voltage = self.current_voltage.copy()
-        try:
-            self.set_reference_state(state)
-            return self.set_modal_coefficients(
-                np.zeros(self._n_modes)
-            ) and self._verify_current_voltage(voltage)
-        except Exception as exc:
-            print(f"Exception occurred in setting {state}:\n {exc}")
-            self.set_mirror_voltage(old_voltage)
-            return False
+        return self.apply_modal_correction(
+            np.zeros(self._n_modes), state, expected_voltage=voltage
+        )
 
     def apply_factory_flat_voltage(self) -> bool:
         """Apply and verify factory-flat mirror voltages."""
@@ -666,6 +716,8 @@ class AOMirror:
         ------
         ValueError
             If the named correction is unknown.
+        RuntimeError
+            If rollback of a rejected correction fails.
         """
         methods = {
             "system flat": self.apply_system_flat_voltage,
@@ -693,19 +745,17 @@ class AOMirror:
         -------
         bool
             Whether the requested state was applied and verified.
+
+        Raises
+        ------
+        RuntimeError
+            If rollback of a rejected correction fails.
         """
-        try:
-            _old_voltage = self.current_voltage.copy()
-            self.set_reference_state(reference_state or self.optimized_reference_state)
-            if not self.set_modal_coefficients(self.optimized_modal_coeffs):
-                return False
-            self._update_current_state()
-            success = self._verify_current_voltage(self.optimized_voltage)
-        except Exception as e:
-            print(f"Exception occurred in applying the last optimized state:\n {e}")
-            self.set_mirror_voltage(_old_voltage)
-            success = False
-        return success
+        return self.apply_modal_correction(
+            self.optimized_modal_coeffs,
+            reference_state or self.optimized_reference_state,
+            expected_voltage=self.optimized_voltage,
+        )
 
     def apply_positions_array(self, idx: int = 0) -> bool:
         """Set mirror positions from stored array.
@@ -721,18 +771,19 @@ class AOMirror:
         -------
         bool
             Whether the stored position was applied and verified.
+
+        Raises
+        ------
+        RuntimeError
+            If rollback of a rejected correction fails.
         """
         try:
-            _old_voltage = self.current_voltage.copy()
-            success = self.set_modal_coefficients(
-                self.positions_modal_array[idx, :]
-            ) and self._verify_current_voltage(self.positions_voltage_array[idx])
-        except Exception as e:
+            coefficients = self.positions_modal_array[idx]
+            voltage = self.positions_voltage_array[idx]
+        except IndexError as e:
             print(f"Exception occurred in applying POSITION ARRAY idx={idx}:\n {e}")
-            self.set_mirror_voltage(_old_voltage)
-            success = False
-
-        return success
+            return False
+        return self.apply_modal_correction(coefficients, expected_voltage=voltage)
 
     def apply_wfc_voltage_file(self, wfc_path: Path) -> bool:
         """Load actuator voltages from a WFC state file and clear the modal model.
@@ -771,6 +822,18 @@ class AOMirror:
     # -------------------------------------------------#
     # Methods for changing mirror positions
     # -------------------------------------------------#
+
+    def _restore_modal_model(self, coefficients: NDArray) -> None:
+        """Restore the retained modal model without commanding actuator motion."""
+        if self.simulate:
+            self.current_coeffs = coefficients
+            return
+        reported = np.asarray(self.modal_coeff.get_coefs_values()[0], dtype=np.float32)
+        if not np.array_equal(reported, coefficients):
+            self.modal_coeff.set_coefs_values(
+                coef_array=coefficients, index_array=self._mode_indices
+            )
+        self._update_current_state()
 
     def set_mirror_voltage(self, positions: NDArray) -> bool:
         """Apply validated mirror voltages and verify the actuator readback.
@@ -843,30 +906,26 @@ class AOMirror:
                 self.current_coeffs = amps.copy()
             return success
 
-        # update modal_coef model
-        self.modal_coeff.set_coefs_values(
-            coef_array=amps, index_array=self._mode_indices
-        )
-        # Create a new haso_slope from the new modal_coefs
-        haso_slopes = wkpy.HasoSlopes(
-            modalcoef=self.modal_coeff,
-            config_file_path=str(self._haso_config_file_path),
-        )
-        # Calculate the voltage delta to achieve the desired modalcoef
-        deltas = self.corr_data_manager.compute_delta_command_from_delta_slopes(
-            delta_slopes=haso_slopes
-        )
-        # New voltage relative reference voltage
-        new_voltage = self._ref_voltage + np.asarray(deltas)
-        success = self.set_mirror_voltage(new_voltage)
-
-        if not success:
-            # Revert to the modal_coef to the last saved state and update
+        # Snapshot before set_mirror_voltage reads the trial modal model.
+        previous_coefficients = self.current_coeffs.copy()
+        success = False
+        try:
             self.modal_coeff.set_coefs_values(
-                coef_array=self.current_coeffs, index_array=self._mode_indices
+                coef_array=amps, index_array=self._mode_indices
             )
-        # Update the current state
-        self._update_current_state()
+            haso_slopes = wkpy.HasoSlopes(
+                modalcoef=self.modal_coeff,
+                config_file_path=str(self._haso_config_file_path),
+            )
+            deltas = self.corr_data_manager.compute_delta_command_from_delta_slopes(
+                delta_slopes=haso_slopes
+            )
+            success = self.set_mirror_voltage(self._ref_voltage + np.asarray(deltas))
+        finally:
+            if success:
+                self._update_current_state()
+            else:
+                self._restore_modal_model(previous_coefficients)
         return success
 
     # -------------------------------------------------#

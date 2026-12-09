@@ -367,6 +367,45 @@ def test_manual_mirror_correction_is_visible_in_real_live_frames(
     live.trigger()
 
 
+def test_rejected_live_mirror_correction_is_retained_during_acquisition(
+    live_microscope, qtbot, workspace_tmp_path, caplog
+):
+    """A rejected GUI command must not change the next saved tile's correction."""
+    controller, devices = live_microscope
+    mirror = devices.mirror
+    combo = controller.opm_settings_widget.cmbx_ao_starting_correction
+    combo.setCurrentText("system flat")
+    coefficients = np.full_like(mirror.current_coeffs, 0.5)
+    assert mirror.set_modal_coefficients(coefficients)
+    live = controller.win.get_action(CoreAction.TOGGLE_LIVE)
+    before = _next_frame(devices, qtbot, live.trigger)
+    assert not np.allclose(before.voltage, mirror.factory_flat_voltage, atol=0.001)
+    move = mirror.wfc.move_to_absolute_positions
+    move.side_effect = lambda _: None
+    try:
+        after = _next_frame(
+            devices, qtbot, lambda: combo.setCurrentText("factory flat")
+        )
+        np.testing.assert_array_equal(after.voltage, before.voltage)
+        assert "AO MIRROR UPDATE FAILED" in caplog.text
+    finally:
+        move.side_effect = devices.drivers.mirror.set_voltage
+
+    settings = _prepare_mirror_acquisition(
+        controller, workspace_tmp_path / "retained.ome.zarr"
+    )
+    settings.cmbx_ao_mode.setCurrentText("none")
+    with wait_for_acquisition(controller, qtbot):
+        qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+    assert devices.core.mda.status.finish_reason.name == "COMPLETED"
+    assert len(devices.frames) == 2
+    for frame in devices.frames:
+        np.testing.assert_array_equal(frame.voltage, before.voltage)
+        np.testing.assert_array_equal(frame.coefficients, coefficients)
+    assert not devices.daq.running()
+    assert live.isEnabled()
+
+
 def test_acquisition_applies_entire_roi_when_height_is_unchanged(
     mock_app, mock_microscope, opm_config_factory, workspace_tmp_path, qtbot
 ):

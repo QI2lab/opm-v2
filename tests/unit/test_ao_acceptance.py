@@ -758,6 +758,11 @@ def test_unexpected_acquisition_failure_restores_accepted_state(
 @pytest.mark.parametrize("inherited", [False, True])
 def test_failed_starting_state_stops_before_imaging(ao_loop, inherited):
     """Do not silently optimize from another state if the chosen state fails."""
+    mirror = ao_loop.mirror
+    mirror.factory_flat_voltage[:] = 0.2
+    assert mirror.apply_factory_flat_voltage()
+    assert mirror.set_modal_coefficients(ao_loop.seed)
+    retained_voltage = mirror.current_voltage.copy()
     invalid = np.full_like(ao_loop.seed, 1000)
     if inherited:
         ao_loop.kwargs["starting_mirror_coefficients"] = invalid
@@ -774,6 +779,9 @@ def test_failed_starting_state_stops_before_imaging(ao_loop, inherited):
         sensorless_ao.run_ao_optimization(**ao_loop.kwargs)
 
     ao_loop.acquire.assert_not_called()
+    assert mirror._reference_state == "factory_flat"
+    np.testing.assert_array_equal(mirror.current_coeffs, ao_loop.seed)
+    np.testing.assert_array_equal(mirror.current_voltage, retained_voltage)
     assert not ao_loop.daq.running()
     assert not any(task.running for task in ao_loop.driver.tasks)
 

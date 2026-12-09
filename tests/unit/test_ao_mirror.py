@@ -229,8 +229,9 @@ def physical_mirror(monkeypatch, tmp_path):
         mirror.disconnect()
 
 
+@pytest.mark.parametrize("failure", ["SDK exception", "ignored command"])
 def test_physical_modal_conversion_applies_and_verifies_device_readback(
-    physical_mirror,
+    physical_mirror, failure
 ):
     mirror, state, module = physical_mirror
     assert mirror.set_modal_coefficients([0.1, -0.2, 0.3, -0.4])
@@ -242,9 +243,14 @@ def test_physical_modal_conversion_applies_and_verifies_device_readback(
         config_file_path=str(mirror._haso_config_file_path),
     )
     before = state.coefficients.copy()
-    mirror.wfc.move_to_absolute_positions.side_effect = OSError("USB disconnected")
+    voltage = state.voltage.copy()
+    mirror.wfc.move_to_absolute_positions.side_effect = (
+        OSError("USB disconnected") if failure == "SDK exception" else lambda _: None
+    )
     assert mirror.set_modal_coefficients([0.5] * 4) is False
     np.testing.assert_array_equal(mirror.current_coeffs, before)
+    np.testing.assert_array_equal(state.coefficients, before)
+    np.testing.assert_array_equal(state.voltage, voltage)
 
 
 def test_physical_mode_labels_and_position_arrays_match_configured_count(
@@ -382,3 +388,95 @@ def test_flat_restore_reports_a_rejected_device_command(physical_mirror, method)
     mirror, _, _ = physical_mirror
     mirror.wfc.move_to_absolute_positions.side_effect = OSError("USB disconnected")
     assert getattr(mirror, method)() is False
+
+
+@pytest.mark.parametrize("correction", ["factory flat", "last optimized"])
+@pytest.mark.parametrize(
+    "failure", ["ignored command", "partial command", "conversion"]
+)
+def test_failed_reference_change_retains_reapplicable_correction(
+    physical_mirror, correction, failure
+):
+    """A rejected correction must not reinterpret the previous modal amplitudes."""
+    mirror, driver, _ = physical_mirror
+    assert mirror.apply_factory_flat_voltage()
+    assert mirror.set_modal_coefficients([0.4] * 4)
+    mirror.update_optimized_array()
+    assert mirror.apply_system_flat_voltage()
+    assert mirror.set_modal_coefficients([0.2] * 4)
+    accepted = driver.voltage.copy()
+    coefficients = mirror.current_coeffs.copy()
+    reference = mirror._reference_state
+    reference_voltage = mirror._ref_voltage.copy()
+    move = mirror.wfc.move_to_absolute_positions
+    conversion = mirror.corr_data_manager.compute_delta_command_from_delta_slopes
+
+    if failure == "conversion":
+        conversion.side_effect = OSError("WaveKit conversion failed")
+    else:
+
+        def issue_once(voltage):
+            move.side_effect = driver.set_voltage
+            if failure == "partial command":
+                driver.set_voltage((accepted + voltage) / 2)
+
+        move.side_effect = issue_once
+
+    assert mirror.apply_correction(correction) is False
+    assert mirror._reference_state == reference
+    np.testing.assert_array_equal(mirror._ref_voltage, reference_voltage)
+    np.testing.assert_array_equal(mirror.current_coeffs, coefficients)
+    np.testing.assert_array_equal(driver.coefficients, coefficients)
+    np.testing.assert_array_equal(driver.voltage, accepted)
+
+    conversion.side_effect = driver.modal_voltages
+    move.side_effect = driver.set_voltage
+    assert mirror.set_modal_coefficients(mirror.current_coeffs.copy())
+    np.testing.assert_array_equal(driver.voltage, accepted)
+
+
+@pytest.mark.parametrize("saved", ["optimized", "position"])
+def test_inconsistent_saved_correction_restores_previous_state(physical_mirror, saved):
+    """Do not retain a command that disagrees with its saved actuator voltages."""
+    mirror, driver, _ = physical_mirror
+    assert mirror.set_modal_coefficients([0.8] * 4)
+    mirror.update_optimized_array()
+    mirror.update_positions_array(0)
+    if saved == "optimized":
+        mirror.optimized_voltage[:] += 0.05
+        apply = mirror.apply_optimized_voltage
+    else:
+        mirror.positions_voltage_array[0] += 0.05
+        apply = mirror.apply_positions_array
+    assert mirror.set_modal_coefficients([0.2] * 4)
+    coefficients = mirror.current_coeffs.copy()
+    voltage = driver.voltage.copy()
+
+    assert apply() is False
+
+    np.testing.assert_array_equal(mirror.current_coeffs, coefficients)
+    np.testing.assert_array_equal(driver.coefficients, coefficients)
+    np.testing.assert_array_equal(driver.voltage, voltage)
+
+
+def test_unverified_rollback_is_reported(physical_mirror):
+    """Do not claim the previous correction was restored when the mirror is stuck."""
+    mirror, driver, _ = physical_mirror
+    assert mirror.set_modal_coefficients([0.2] * 4)
+    coefficients = mirror.current_coeffs.copy()
+    voltage = driver.voltage.copy()
+    move = mirror.wfc.move_to_absolute_positions
+
+    def stuck_after_partial_move(requested):
+        driver.set_voltage((voltage + requested) / 2)
+        move.side_effect = lambda _: None
+
+    move.side_effect = stuck_after_partial_move
+    with pytest.raises(
+        RuntimeError, match="Failed to restore previous mirror correction"
+    ):
+        mirror.apply_factory_flat_voltage()
+    assert mirror._reference_state == "system_flat"
+    np.testing.assert_array_equal(mirror.current_coeffs, coefficients)
+    np.testing.assert_array_equal(mirror.current_voltage, driver.voltage)
+    assert not np.array_equal(driver.voltage, voltage)
