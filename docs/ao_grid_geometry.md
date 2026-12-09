@@ -1,74 +1,52 @@
 # AO grid geometry
 
-AO grids divide the requested acquisition region into equal cells in
-depth-normalized laboratory scan X and stage Y, in micrometers. Targets lie at
-cell centers, independently of the number or length of acquisition trajectories.
-The scan setup resolves the imaging ROI, trajectories, and tile footprints first.
-AO targets and tile assignments are calculated once from that completed plan and
-reused by preflight, execution, and metadata. AO measurements precede imaging;
-each target uses the ordinary stage-move setup, including ASI idle, movement
-speed, settling, timeout, and readback handling.
+OPM resolves the imaging ROI and scan trajectories before planning AO. The AO
+grid divides that region into equal cells in laboratory scan X and stage Y.
+Measurements occur at cell centers, independently of the imaging tile layout.
 
 ## Tile assignment
 
-Each tile uses the correction from the cell with the greatest overlap with its
-full lateral footprint. The footprint includes the complete trajectory and
-centered camera projection along X, and the centered camera width along Y.
-Reverse trajectories have the same footprint. Equal overlaps select the lowest
-grid index. One correction applies to every frame and channel of a tile;
-some grid corrections may remain unused.
+Each tile uses the cell correction with the greatest overlap with its full
+trajectory plus centered camera footprint. Ties select the lowest grid index.
+One correction applies to all frames and channels of the tile.
 
-Requested bounds set the grid extent. Camera support determines tile overlap.
-For literal position plans without region bounds, the grid uses the union of
-acquired footprints. A zero-width requested axis expands to camera support;
-the original bounds and expansion are recorded separately.
+The requested ROI sets the grid extent. Literal positions use the combined
+camera and scan footprints; zero-width ROI axes expand to camera support.
 
-For stage scans, each commanded segment must fit the configured maximum length
-and the coverslip Z-change limit. The segment count includes the overlap needed
-for deskewing and the requested reconstructed overlap. Configurations whose
-required overlap consumes the available segment length cannot form a tiled scan.
+Stage scan segments respect the maximum scan length and coverslip Z-change
+limit. Trajectory overlap includes the requested reconstructed overlap plus
+the camera footprint needed for deskewing.
 
 ## Coordinates
 
-Let `L` be laboratory scan X, `X` commanded stage X, `Z` stage Z,
-`Zref` the scan reference Z, `s` the configured depth sign, and `theta`
-the sheet angle. Positions are in micrometers:
+The coverslip surface and selected sample depth determine stage Z. OPM
+converts laboratory scan X to physical stage X using the sheet angle:
 
 ```text
-X = L + s * (Z - Zref) * cot(theta)
-L = X - s * (Z - Zref) * cot(theta)
+stage_x = lab_x + depth_sign * (stage_z - reference_z) * cot(angle)
 ```
 
-The fitted coverslip surface determines Z at each cell center, including the
-scheduled depth offset. If trajectories cannot constrain a surface slope, the
-declared coverslip or configured slope supplies it. Convert laboratory X to
-stage X once, after evaluating Z. Cell boundaries and tile footprints remain in
-the laboratory frame across depths.
+Positions are in micrometers; `depth_sign` is the configured depth direction
+(±1), and `reference_z` is the scan reference Z. Cell and tile footprints remain
+in laboratory coordinates across depths. OPM uses the declared coverslip slope
+where a scan cannot constrain it.
 
-Geometry calculations retain full precision. Stored micrometer coordinates use
-three decimal places; ASI millimeter commands use six.
+Calculations retain full precision; stage commands use 0.001 µm precision.
 
 ## Metadata
 
-`ao_grid_geometry.json` records requested bounds, cells, tile footprints,
-position indices, assigned corrections, and boundary provenance.
-`ao_stage_positions.json` and `exp_stage_positions.json` retain their
-existing formats.
+`ao_grid_geometry.json` records ROI bounds, cell and tile footprints, and
+assignments. Positions are saved in `ao_stage_positions.json` and
+`exp_stage_positions.json`.
 
 AO position records and image `Stage` metadata distinguish:
 
 | Field | Meaning |
 | --- | --- |
-| `laboratory_scan_um` | Planned depth-normalized laboratory position. |
-| `physical_stage_command_um` | Commanded physical stage position. |
-| `stage_readback_um` | Measured position when available; null for planned image positions. |
-| `coordinate_transform` | Coordinate frame, units, and transform definition. |
+| `laboratory_scan_um` | Depth-normalized planned position. |
+| `physical_stage_command_um` | Commanded XYZ. |
+| `stage_readback_um` | Measured XYZ, when available. |
+| `coordinate_transform` | Frame, units, and transform. |
 
-Legacy `Stage.x_pos` is a planned laboratory scan coordinate calculated from
-the scan origin, frame index, and step. AO moves record measured readbacks
-separately; optimization metadata uses `physical_stage_readback_um` and labels
-the legacy `stage_position` as measured.
-
-Offline tests cover cell spacing, reverse trajectories, overlap ties, surface
-and depth transforms, metadata, and correction inheritance. See the
-[test guide](../tests/README.md).
+`Stage.x_pos` is planned laboratory X, not a stage readback. AO optimization
+records measured XYZ as `physical_stage_readback_um`.
