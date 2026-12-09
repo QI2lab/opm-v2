@@ -1,14 +1,16 @@
 # AO grid geometry
 
-OPM resolves the imaging ROI and scan trajectories before planning AO. The AO
-grid divides that region into equal cells in laboratory scan X and stage Y.
-Measurements occur at cell centers, independently of the imaging tile layout.
+OPM resolves the imaging ROI and scan trajectories before planning AO. The
+grid measures exactly the configured scan-axis count × tile-axis count.
+Rectangular ROIs use uniform cells. Polygon ROIs use equal-area cells that
+follow the shape, with one interior measurement per cell.
 
 ## Tile assignment
 
 Each tile uses the cell correction with the greatest overlap with its full
 trajectory plus centered camera footprint. Ties select the lowest grid index.
-One correction applies to all frames and channels of the tile.
+For polygons, overlap uses the actual cell shape. One correction applies to
+all frames and channels of the tile.
 
 The requested ROI sets the grid extent. Literal positions use the combined
 camera and scan footprints; zero-width ROI axes expand to camera support.
@@ -36,8 +38,9 @@ Calculations retain full precision; stage commands use 0.001 µm precision.
 ## Metadata
 
 `ao_grid_geometry.json` records ROI bounds, cell and tile footprints, and
-assignments. Positions are saved in `ao_stage_positions.json` and
-`exp_stage_positions.json`.
+assignments. For polygon ROIs, `cell_bounds_um` contains bounding boxes and
+`cell_regions_um` contains the exact cell shapes.
+Positions are saved in `ao_stage_positions.json` and `exp_stage_positions.json`.
 
 AO position records and image `Stage` metadata distinguish:
 

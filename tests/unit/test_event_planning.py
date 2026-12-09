@@ -6,9 +6,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from shapely import box, union_all
+from shapely.geometry import shape
 from useq import (
     AbsolutePosition,
     GridFromEdges,
+    GridFromPolygon,
     GridRowsColumns,
     MDAEvent,
     MDASequence,
@@ -145,6 +148,40 @@ def test_literal_position_ao_geometry_uses_declared_full_footprint_fallback() ->
     assert geometry["requested_region_bounds_um"] is None
     assert geometry["grid_bounds_source"] == "acquired_support_for_literal_positions"
     assert geometry["coordinate_frame"] == "depth_normalized_laboratory_scan_x_stage_y"
+
+
+def test_ao_geometry_retains_processed_polygons_and_other_requested_regions():
+    """Mixed spatial plans use the ROI union, not a bounding rectangle."""
+    polygon = GridFromPolygon(vertices=[(0, 0), (8, 0), (0, 8)], offset=1)
+    items = parse_mda_position_plan(
+        [
+            AbsolutePosition(z=7, sequence=MDASequence(grid_plan=polygon)),
+            AbsolutePosition(
+                z=7,
+                sequence=MDASequence(
+                    grid_plan=GridFromEdges(left=20, right=28, top=0, bottom=8)
+                ),
+            ),
+            AbsolutePosition(x=40, y=4, z=7),
+        ]
+    )
+    geometry = resolve_imaging_spatial_geometry(
+        stage_positions=[
+            {"x": x + 3, "lab_scan_um": x, "y": y, "z": 9}
+            for x, y in [(0, 0), (20, 0), (40, 4)]
+        ],
+        spatial_items=items,
+        mda_grid_plan=None,
+        opm_mode="mirror",
+        scan_displacement_um=6,
+        camera_scan_extent_um=2,
+        tile_width_um=4,
+    )
+    expected = union_all([polygon.poly, box(20, 0, 28, 8), box(36, 2, 44, 6)])
+    assert shape(geometry["roi_geometry_um"]).equals(expected)
+    x0, y0, x1, y1 = expected.bounds
+    assert geometry["grid_bounds_um"] == {"x": [x0, x1], "y": [y0, y1]}
+    assert geometry["grid_bounds_source"] == "requested_regions_and_literal_support"
 
 
 def test_sequence_plans_preserve_exported_regions_and_native_timing() -> None:

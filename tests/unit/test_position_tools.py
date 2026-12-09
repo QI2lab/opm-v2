@@ -7,6 +7,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import shapely
+from shapely.geometry import MultiPolygon, Point, Polygon, box, shape
 
 from opm_v2.utils.position_tools import (
     ao_grid_cells,
@@ -84,6 +86,82 @@ def test_plan_ao_grid_keeps_global_tile_indices(indices):
         {"x": 15, "y": 5, "z": 7},
     ]
     assert json.loads(json.dumps(plan)) == plan
+
+
+@pytest.mark.parametrize(
+    "roi",
+    [
+        Polygon([(0, 0), (32, 0), (32, 8), (12, 8), (12, 24), (0, 24)]),
+        Polygon(box(0, 0, 30, 30).exterior.coords, [box(5, 5, 25, 25).exterior.coords]),
+        MultiPolygon([box(0, 0, 10, 10), box(20, 20, 40, 40)]),
+        box(100, 200, 180, 280),
+    ],
+    ids=["concave", "hole", "disconnected", "rectangular-polygon"],
+)
+@pytest.mark.parametrize("counts", [(1, 1), (3, 1), (1, 4), (3, 2), (20, 20)])
+def test_polygon_grid_partitions_the_exact_area_into_interior_samples(roi, counts):
+    """Every requested sample represents an equal area of the actual ROI."""
+    x0, y0, x1, y1 = roi.bounds
+    plan = plan_ao_grid(
+        [{"x": x0, "y": y0, "z": 7.0}],
+        num_scan_positions=counts[0],
+        num_tile_positions=counts[1],
+        grid_bounds_um={"x": [x0, x1], "y": [y0, y1]},
+        tile_bounds_um=[[x0, x1, y0, y1]],
+        angle_deg=30,
+        camera_zstage_orientation="positive",
+        spatial_geometry={"roi_geometry_um": json.loads(shapely.to_geojson(roi))},
+    )
+    cells = [shape(cell) for cell in plan["cell_regions_um"]]
+    targets = [
+        (position["x"], position["y"]) for position in plan["ao_stage_positions"]
+    ]
+    count = counts[0] * counts[1]
+    assert len(cells) == len(targets) == len(set(targets)) == count
+    assert [cell.area for cell in cells] == pytest.approx([roi.area / count] * count)
+    assert shapely.union_all(cells).symmetric_difference(roi).area < 1e-7
+    assert all(
+        cell.contains(Point(target)) and roi.contains(Point(target))
+        for cell, target in zip(cells, targets, strict=True)
+    )
+    assert plan["tile_ao_indices"] == [0]  # Full ROI: all cell areas tie.
+    assert json.loads(json.dumps(plan)) == plan
+
+
+def test_polygon_grid_assigns_tiles_by_clipped_cell_area():
+    """A concave cell's empty bounding-box area must not win an overlap."""
+    roi = Polygon([(0, 0), (32, 0), (32, 8), (12, 8), (12, 24), (0, 24)])
+    plan = plan_ao_grid(
+        [{"x": 0, "y": 0, "z": 7}] * 4,
+        num_scan_positions=2,
+        num_tile_positions=2,
+        grid_bounds_um={"x": [0, 32], "y": [0, 24]},
+        tile_bounds_um=[[0, 32, 0, 24], [0, 32, 5, 24], [20, 32, 0, 6], [0, 6, 9, 24]],
+        angle_deg=30,
+        camera_zstage_orientation="positive",
+        spatial_geometry={"roi_geometry_um": json.loads(shapely.to_geojson(roi))},
+    )
+    assert plan["tile_ao_indices"] == [0, 2, 1, 2]
+    assert [shape(cell).area for cell in plan["cell_regions_um"]] == pytest.approx(
+        [112.0] * 4
+    )
+    assert plan["ao_stage_positions"][0] == {"x": 8.0, "y": 3.5, "z": 7.0}
+
+
+def test_polygon_grid_rejects_cells_narrower_than_stage_command_precision():
+    """Never round an AO point out of a sub-resolution polygon."""
+    roi = box(0.0001, 0, 0.0002, 10)
+    with pytest.raises(ValueError, match="stage-command precision"):
+        plan_ao_grid(
+            [{"x": 0, "y": 0, "z": 7}],
+            num_scan_positions=1,
+            num_tile_positions=1,
+            grid_bounds_um={"x": [0.0001, 0.0002], "y": [0, 10]},
+            tile_bounds_um=[[0, 1, 0, 10]],
+            angle_deg=30,
+            camera_zstage_orientation="positive",
+            spatial_geometry={"roi_geometry_um": json.loads(shapely.to_geojson(roi))},
+        )
 
 
 @pytest.mark.parametrize("orientation,stage_sign", [("positive", 1), ("negative", -1)])

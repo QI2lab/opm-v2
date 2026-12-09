@@ -7,6 +7,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 from shapely import box
+from shapely.geometry import Point, Polygon, shape
 from useq import AbsolutePosition, GridFromEdges, GridFromPolygon, MDASequence
 
 from opm_v2.engine.opm_custom_events import (
@@ -257,15 +258,36 @@ def test_stage_scan_roi_is_resolved_before_ao_grid(
         len(layers)
     }
 
-    cells = np.array(
-        [
-            [x0, x1, y0, y0 + 40]
+    if polygon:
+        roi = Polygon(CONCAVE_VERTICES)
+        # Analytic split of the L: 1152 um² per Y band and 384 um²
+        # per cell. The upper band is 65.6 um deep along the left arm.
+        row_cut = 214.4
+        upper_edges = [100, 100 + 384 / 65.6, 100 + 768 / 65.6, 180]
+        boxes = [
+            roi.intersection(box(x0, y0, x1, y1))
+            for y0, y1, edges in (
+                (200, row_cut, np.linspace(100, 180, 4)),
+                (row_cut, 280, upper_edges),
+            )
+            for x0, x1 in itertools.pairwise(edges)
+        ]
+    else:
+        boxes = [
+            box(x0, y0, x1, y0 + 40)
             for y0 in (200, 240)
             for x0, x1 in itertools.pairwise(np.linspace(100, 180, 4))
         ]
-    )
-    centers = np.column_stack((cells[:, :2].mean(axis=1), cells[:, 2:].mean(axis=1)))
-    boxes = [box(a, c, b, d) for a, b, c, d in cells]
+    cells = np.array([cell.bounds for cell in boxes])[:, [0, 2, 1, 3]]
+    centers = [
+        (point.x, point.y)
+        for cell in boxes
+        for point in [
+            cell.centroid
+            if cell.contains(cell.centroid)
+            else cell.representative_point()
+        ]
+    ]
     pixel = demo_core.getPixelSizeUm()
     half_x = 8 * pixel * np.cos(np.deg2rad(config["OPM"]["angle_deg"]))
     half_y = 4 * pixel
@@ -277,6 +299,35 @@ def test_stage_scan_roi_is_resolved_before_ao_grid(
             centers,
             atol=0.001,
         )
+        if polygon:
+            assert shape(grid["spatial_geometry"]["roi_geometry_um"]).equals(roi)
+            for cell, payload, point in zip(
+                boxes,
+                grid["cell_regions_um"],
+                grid["ao_stage_positions"],
+                strict=True,
+            ):
+                assert shape(payload).symmetric_difference(cell).area < 1e-7
+                lab_x, y = point["lab_scan_um"], point["y"]
+                assert roi.contains(Point(lab_x, y))
+                assert point["z"] == pytest.approx(
+                    plane.z_at(lab_x, y) + point["stage_depth_offset_um"],
+                    abs=0.002,
+                )
+                sign = (
+                    1
+                    if config["OPM"]["camera_Zstage_orientation"] == "positive"
+                    else -1
+                )
+                assert point["x"] == pytest.approx(
+                    lab_x
+                    + sign
+                    * (point["z"] - plane.z_at(100, 200))
+                    / np.tan(np.deg2rad(config["OPM"]["angle_deg"])),
+                    abs=0.003,
+                )
+        else:
+            assert "cell_regions_um" not in grid
         assert grid["spatial_geometry"]["planned_retained_sampled_support_bounds_um"]
         for key in (
             "ao_stage_positions",
@@ -316,6 +367,11 @@ def test_stage_scan_roi_is_resolved_before_ao_grid(
     assert (
         summary["ao_spatial_geometry"]["cell_bounds_um"] == np.round(cells, 3).tolist()
     )
+    if polygon:
+        assert (
+            summary["ao_spatial_geometry"]["cell_regions_um"]
+            == grids[0]["cell_regions_um"]
+        )
 
 
 def test_polygon_parser_retains_processed_shape_and_coverslip_metadata():

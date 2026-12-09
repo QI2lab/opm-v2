@@ -1,13 +1,17 @@
 """Acquire real tiled OME-Zarr volumes of an independently defined specimen."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 from scipy import ndimage as ndi
+from shapely.geometry import Point, box, shape
 from tests._fixtures import run_saved_acquisition
 from tests._specimen import FluorescentBeads, assert_landmarks
 from useq import AbsolutePosition, GridFromEdges, GridFromPolygon, MDASequence
+
+from opm_v2.engine.opm_custom_events import ACTION_AO_GRID
 
 
 def _specimen():
@@ -113,6 +117,7 @@ def _assemble_laboratory_volume(tiles, manifest, *, time, channel, xyz):
         pytest.param("mirror", False, id="mirror"),
         pytest.param("stage", False, id="stage"),
         pytest.param("timelapse", False, id="timelapse"),
+        pytest.param("mirror", True, id="mirror-grid-ao"),
         pytest.param("stage", True, id="stage-grid-ao"),
     ],
 )
@@ -128,6 +133,7 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
     qtbot,
     workspace_tmp_path,
     read_tensorstore_array,
+    camera_frame_recorder,
 ):
     sample = _specimen()
     pixel_size = 0.5
@@ -185,13 +191,19 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
     devices = mock_microscope(controller, sample=sample)
     demo_core.setPosition(devices.o3, devices.focus_um)
     if ao_grid:
-        devices.target_voltage = devices.drivers.mirror.system_flat.copy()
-        devices.target_voltage[2] += 0.002
+        flat = devices.drivers.mirror.system_flat.copy()
+
+        def optimal_voltage(xyz):
+            voltage = flat.copy()
+            voltage[2] += 0.002 if xyz[1] > 7 else -0.002
+            return voltage
+
+        devices.wavefront_target = optimal_voltage
     else:
         devices.mirror.set_mirror_voltage(devices.target_voltage)
     grid = (
         GridFromPolygon(
-            vertices=[(0, 0), (16, 0), (16, 14), (8, 14), (8, 12), (0, 12)],
+            vertices=[(0, 0), (16, 0), (16, 8), (10, 8), (10, 14), (0, 14)],
             fov_width=12,
             fov_height=16,
         )
@@ -204,7 +216,7 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
         z=0,
         sequence=MDASequence(grid_plan=grid),
     )
-    run_saved_acquisition(
+    events = run_saved_acquisition(
         controller,
         qtbot,
         MDASequence(stage_positions=[region], time_plan={"loops": 2, "interval": 0}),
@@ -214,6 +226,55 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
     output = controller.data_handler.path
     if ao_grid:
         assert any(abs(frame.coefficients[2]) > 0.05 for frame in devices.frames)
+        corrections = {}
+        for event in events:
+            if getattr(event.action, "name", None) != ACTION_AO_GRID:
+                continue
+            plan = event.action.data["AO"]
+            if plan["apply_ao_map"]:
+                continue
+            directory = Path(plan["output_path"])
+            geometry = json.loads((directory / "ao_grid_geometry.json").read_text())
+            assert len(geometry["ao_positions"]) == 4
+            if polygon:
+                cells = [shape(cell) for cell in geometry["cell_regions_um"]]
+                assert len(cells) == 4
+                for cell, target in zip(cells, geometry["ao_positions"], strict=True):
+                    lab = target["laboratory_scan_um"]
+                    assert cell.contains(Point(lab["x"], lab["y"]))
+                    assert grid.poly.contains(Point(lab["x"], lab["y"]))
+            voltages = [
+                json.loads(
+                    (
+                        directory / f"grid_pos_{i}" / "optimized_aoMirror_state.json"
+                    ).read_text()
+                )["current_state"]["volt_amplitudes"]
+                for i in range(4)
+            ]
+            for p, footprint, assignment in zip(
+                plan["position_indices"],
+                plan["tile_bounds_um"],
+                geometry["tile_ao_indices"],
+                strict=True,
+            ):
+                if polygon:
+                    x0, x1, y0, y1 = footprint
+                    areas = [
+                        box(x0, y0, x1, y1).intersection(cell).area for cell in cells
+                    ]
+                    assert (
+                        assignment
+                        == np.flatnonzero(
+                            np.isclose(areas, max(areas), rtol=1e-12, atol=1e-9)
+                        )[0]
+                    )
+                corrections[p] = voltages[assignment]
+        assert set(corrections) == set(range(controller.data_handler.index_sizes["p"]))
+        for frame, event in zip(
+            devices.frames, camera_frame_recorder.events, strict=True
+        ):
+            np.testing.assert_allclose(frame.voltage, corrections[event.index["p"]])
+        camera_frame_recorder.assert_matches_dataset(output, read_tensorstore_array)
     manifest = json.loads((output.parent / "specimen.manifest.json").read_text())
     tiles = list(_read_tiles(output, read_tensorstore_array))
     assert len(tiles) == manifest["index_sizes"]["p"] > 4

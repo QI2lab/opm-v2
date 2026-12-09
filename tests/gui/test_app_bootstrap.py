@@ -13,6 +13,7 @@ from pymmcore_gui import CoreAction, WidgetAction
 from pymmcore_gui._qt.QtCore import QEvent, Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
+from shapely.geometry import Point
 from tests._fixtures import hold_exposure, load_demo_live_controls, wait_for_acquisition
 from useq import GridFromEdges, GridFromPolygon, MDASequence, ZTopBottom
 
@@ -34,6 +35,7 @@ from opm_v2._app import (
     launch_opm_app,
 )
 from opm_v2.engine.opm_custom_events import (
+    ACTION_AO_GRID,
     ACTION_DAQ,
     ACTION_STAGE_MOVE,
 )
@@ -612,6 +614,11 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
         # through every requested OPM planner.  This guards the integration seam
         # separately from each mode's component-level coordinate assertions.
         exported_sequence = mda_widget.value()
+        if polygon:
+            settings = controller.opm_settings_widget
+            settings.cmbx_ao_mode.setCurrentText("grid at start")
+            settings.spbx_num_scan_positions.setValue(3)
+            settings.spbx_num_tile_positions.setValue(2)
         for mode in ("projection", "mirror", "stage"):
             controller.config["acq_config"]["opm_mode"] = mode
             events, handler = OPMEventBuilder(
@@ -623,6 +630,18 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
             assert events
             assert handler is not None
             assert handler.index_sizes["p"] >= 1
+            if polygon:
+                (grid,) = [
+                    e.action.data["AO"]
+                    for e in events
+                    if getattr(e.action, "name", None) == ACTION_AO_GRID
+                    and not e.action.data["AO"]["apply_ao_map"]
+                ]
+                assert len(grid["ao_stage_positions"]) == 6
+                assert all(
+                    region.poly.contains(Point(p.get("lab_scan_um", p["x"]), p["y"]))
+                    for p in grid["ao_stage_positions"]
+                )
             if with_coverslip:
                 image_events = [
                     event

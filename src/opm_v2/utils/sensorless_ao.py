@@ -2065,7 +2065,7 @@ def run_ao_grid_mapping(
     daq: OPMNIDAQ,
     move_stage: Callable[[MDAEvent], dict[str, float]],
 ) -> AOGridResult | None:
-    """Measure equal spatial cells and assign one correction to each whole tile.
+    """Measure planned AO cells and assign one correction to each whole tile.
 
     Parameters
     ----------
@@ -2248,6 +2248,8 @@ def run_ao_grid_mapping(
             for position in ao_stage_positions
         ],
     }
+    if "cell_regions_um" in grid_plan:
+        geometry_metadata["cell_regions_um"] = grid_plan["cell_regions_um"]
     save_json(geometry_metadata, geometry_path)
 
     # Visit AO stage positions and measure best WFC positions

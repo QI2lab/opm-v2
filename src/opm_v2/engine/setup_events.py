@@ -19,13 +19,14 @@ if TYPE_CHECKING:
     from useq import AnyTimePlan
 
 
+import json
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from pymmcore_plus import CMMCorePlus
-from shapely import box
+from shapely import box, to_geojson, union_all
 from tqdm import trange
 from useq import (
     AbsolutePosition,
@@ -531,7 +532,7 @@ def resolve_imaging_spatial_geometry(
     Returns
     -------
     dict
-        Requested bounds, commanded support, AO grid bounds, and per-tile footprints.
+        Requested bounds and polygon geometry, AO grid bounds, and tile footprints.
     """
     footprint_origins = stage_positions
     if opm_mode != "stage":
@@ -586,7 +587,7 @@ def resolve_imaging_spatial_geometry(
         if np.isclose(bounds[axis][0], bounds[axis][1], rtol=0.0, atol=1e-9):
             bounds[axis] = support[axis].copy()
             expanded_axes.append(axis)
-    return {
+    geometry = {
         "coordinate_frame": "depth_normalized_laboratory_scan_x_stage_y",
         "units": "um",
         "grid_bounds_source": source,
@@ -600,6 +601,34 @@ def resolve_imaging_spatial_geometry(
         "tile_width_um": float(tile_width_um),
         "scan_displacement_um": float(scan_displacement_um),
     }
+    if any(region.polygon is not None for region in regions):
+        literal_xy = {
+            (item.x, item.y)
+            for item in spatial_items
+            if isinstance(item, LiteralStagePosition)
+        }
+        roi = union_all(
+            [
+                region.polygon.poly
+                if region.polygon is not None
+                else box(region.x_min, region.y_min, region.x_max, region.y_max)
+                for region in regions
+            ]
+            + [
+                box(x0, y0, x1, y1)
+                for position, (x0, x1, y0, y1) in zip(
+                    stage_positions, footprints, strict=True
+                )
+                if (position.get("lab_scan_um", position["x"]), position["y"])
+                in literal_xy
+            ]
+        )
+        x0, y0, x1, y1 = roi.bounds
+        geometry["grid_bounds_um"] = {"x": [x0, x1], "y": [y0, y1]}
+        if literal_xy:
+            geometry["grid_bounds_source"] = "requested_regions_and_literal_support"
+        geometry["roi_geometry_um"] = json.loads(to_geojson(roi))
+    return geometry
 
 
 def resolved_spatial_plan_summary(
@@ -722,6 +751,10 @@ def resolved_spatial_plan_summary(
                 "cell_bounds_um": ao_grid_plans[0]["cell_bounds_um"],
             }
         )
+        if "cell_regions_um" in ao_grid_plans[0]:
+            summary["ao_spatial_geometry"]["cell_regions_um"] = ao_grid_plans[0][
+                "cell_regions_um"
+            ]
 
     diagnostic_lines: list[object] = [
         f"source: {source}",

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import shapely
 from numpy.typing import ArrayLike, NDArray
+from scipy.optimize import brentq
+from shapely.geometry import Point, shape
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from shapely.geometry.base import BaseGeometry
 
 FloatArray = NDArray[np.float64]
 
@@ -503,6 +509,7 @@ def ao_grid_positions(
     stage_positions: Sequence[dict[str, float]],
     cells: FloatArray,
     *,
+    cell_centers_um: Sequence[tuple[float, float]] | None = None,
     angle_deg: float | None = None,
     camera_zstage_orientation: str | None = None,
 ) -> list[dict[str, float]]:
@@ -513,7 +520,9 @@ def ao_grid_positions(
     stage_positions : sequence of dict
         Resolved tile origins; physical Z already includes sample depth.
     cells : numpy.ndarray
-        AO cell rectangles from ``ao_grid_cells``, in depth-normalized lab X/Y (um).
+        AO cell bounding rectangles in depth-normalized lab X/Y (um).
+    cell_centers_um : sequence of tuple of float or None
+        Interior sample coordinates for nonrectangular cells; otherwise use midpoints.
     angle_deg : float or None
         Sheet angle required for scan-compensated positions.
     camera_zstage_orientation : str or None
@@ -573,9 +582,10 @@ def ao_grid_positions(
             rcond=None,
         )
 
+    if cell_centers_um is None:
+        cell_centers_um = [((x0 + x1) / 2, (y0 + y1) / 2) for x0, x1, y0, y1 in cells]
     targets: list[dict[str, float]] = []
-    for x_min, x_max, y_min, y_max in cells:
-        x_value, y_value = (x_min + x_max) / 2, (y_min + y_max) / 2
+    for x_value, y_value in cell_centers_um:
         prediction = [1.0]
         if varying_x:
             prediction.append(float(x_value) - x_center)
@@ -656,6 +666,45 @@ def ao_grid_cells(
         ],
         dtype=float,
     )
+
+
+def _equal_area_strips(
+    region: BaseGeometry, count: int, axis: int
+) -> list[BaseGeometry]:
+    """Partition a region into equal-area strips along X (0) or Y (1)."""
+    bounds = region.bounds
+    lower, upper = bounds[axis], bounds[axis + 2]
+
+    def strip(start: float, stop: float) -> BaseGeometry:
+        extent = list(bounds)
+        extent[axis], extent[axis + 2] = start, stop
+        return region.intersection(shapely.box(*extent))
+
+    edges = [
+        lower,
+        *(
+            brentq(
+                lambda edge, target=region.area * i / count: (
+                    strip(lower, edge).area - target
+                ),
+                lower,
+                upper,
+                xtol=1e-12,
+            )
+            for i in range(1, count)
+        ),
+        upper,
+    ]
+    return [strip(start, stop) for start, stop in pairwise(edges)]
+
+
+def _cell_sample_xy(cell: BaseGeometry) -> tuple[float, float]:
+    """Choose an interior cell sample at stage-command precision."""
+    for point in (cell.centroid, cell.representative_point()):
+        x, y = round(point.x, 3), round(point.y, 3)
+        if cell.contains(Point(x, y)):
+            return x, y
+    raise ValueError("AO cell sample is outside at stage-command precision")
 
 
 def tile_footprints_um(
@@ -789,11 +838,12 @@ def nearest_ao_grid_indices(
     *,
     cell_bounds_um: ArrayLike,
     tile_bounds_um: ArrayLike,
+    cell_regions: Sequence[BaseGeometry] | None = None,
 ) -> np.ndarray:
     """Assign each entire tile to the AO cell of largest physical overlap.
 
-    The legacy helper name is retained for import compatibility. Both rectangle
-    collections must use the same declared laboratory scan X/stage Y frame,
+    The legacy helper name is retained for import compatibility. All geometries
+    must use the same declared laboratory scan X/stage Y frame,
     in micrometers. Numerically tied areas choose the first cell in stable
     Y-major/X-minor grid order. No constraint is imposed on tile counts per cell.
 
@@ -804,7 +854,10 @@ def nearest_ao_grid_indices(
     ao_stage_positions : Sequence[dict[str, float]]
         AO optimization positions on the same surface.
     cell_bounds_um, tile_bounds_um : ArrayLike
-        AO-cell and full tile rectangles as X-min/X-max/Y-min/Y-max, in um.
+        AO-cell bounding rectangles and full tile rectangles as
+        X-min/X-max/Y-min/Y-max, in um.
+    cell_regions : sequence of shapely geometry or None
+        Exact AO cell shapes when the ROI is nonrectangular.
 
     Returns
     -------
@@ -846,6 +899,13 @@ def nearest_ao_grid_indices(
         - np.maximum(tiles[:, None, 2], cells[None, :, 2]),
     )
     areas = x_overlap * y_overlap
+    if cell_regions is not None:
+        # Bounding boxes identify candidate intersections; only polygon area counts.
+        rows, cols = np.nonzero(areas)
+        tile_regions = shapely.box(*tiles[:, [0, 2, 1, 3]].T)
+        areas[rows, cols] = shapely.area(
+            shapely.intersection(tile_regions[rows], np.asarray(cell_regions)[cols])
+        )
     maximum = np.max(areas, axis=1, keepdims=True)
     if np.any(maximum <= 0):
         raise ValueError("Every tile must have positive overlap with the AO grid")
@@ -884,7 +944,7 @@ def plan_ao_grid(
     camera_zstage_orientation : str
         Configured physical-Z depth orientation.
     spatial_geometry : dict or None
-        Imaging ROI provenance and commanded support.
+        Imaging ROI provenance, commanded support, and optional polygon geometry.
 
     Returns
     -------
@@ -903,16 +963,32 @@ def plan_ao_grid(
             "AO grid position indices must match the number of stage positions"
         )
     cells = ao_grid_cells(grid_bounds_um, num_scan_positions, num_tile_positions)
+    cell_regions = None
+    centers = None
+    if spatial_geometry and "roi_geometry_um" in spatial_geometry:
+        roi = shape(spatial_geometry["roi_geometry_um"])
+        cell_regions = [
+            cell
+            for row in _equal_area_strips(roi, int(num_tile_positions), 1)
+            for cell in _equal_area_strips(row, int(num_scan_positions), 0)
+        ]
+        cells = np.asarray([cell.bounds for cell in cell_regions])[:, [0, 2, 1, 3]]
+        centers = [_cell_sample_xy(cell) for cell in cell_regions]
     targets = ao_grid_positions(
         stage_positions,
         cells,
+        cell_centers_um=centers,
         angle_deg=angle_deg,
         camera_zstage_orientation=camera_zstage_orientation,
     )
     assignments = nearest_ao_grid_indices(
-        stage_positions, targets, cell_bounds_um=cells, tile_bounds_um=tile_bounds_um
+        stage_positions,
+        targets,
+        cell_bounds_um=cells,
+        tile_bounds_um=tile_bounds_um,
+        cell_regions=cell_regions,
     )
-    return {
+    plan = {
         "stage_positions": stage_positions,
         "position_indices": list(position_indices),
         "ao_stage_positions": targets,
@@ -928,6 +1004,11 @@ def plan_ao_grid(
         "camera_zstage_orientation": camera_zstage_orientation,
         "spatial_geometry": spatial_geometry,
     }
+    if cell_regions is not None:
+        plan["cell_regions_um"] = [
+            json.loads(shapely.to_geojson(cell)) for cell in cell_regions
+        ]
+    return plan
 
 
 def select_ao_positions(
