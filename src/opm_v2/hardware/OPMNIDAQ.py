@@ -113,7 +113,7 @@ class OPMNIDAQ:
         name : str
             NI-DAQmx device name.
         scan_type : str
-            Acquisition waveform mode.
+            One of "2d", "mirror", "projection", or "stage".
         exposure_ms : float
             Camera exposure in milliseconds.
         laser_blanking : bool
@@ -153,6 +153,7 @@ class OPMNIDAQ:
         self.image_mirror_calibration = image_mirror_calibration
         self.projection_mirror_calibration = projection_mirror_calibration
         self.image_mirror_step_um = image_mirror_step_um
+        self._image_mirror_range_um: float | None = None
         self.verbose = verbose
 
         # Define waveform generation parameters
@@ -194,17 +195,6 @@ class OPMNIDAQ:
         self._programmed = False
         self._programmed_signature = None
 
-    @property
-    def scan_type(self) -> str:
-        """Scan type.
-
-        Returns
-        -------
-        scan_type : str
-            scan type. One of "2d", "mirror", "projection", or "stage"
-        """
-        return getattr(self, "_scan_type", None)
-
     def set_mirror_neutral_position(
         self,
         *,
@@ -227,208 +217,47 @@ class OPMNIDAQ:
 
     @property
     def analog_waveform(self) -> np.ndarray:
-        """Copy of the generated analog-output waveform.
-
-        Returns
-        -------
-        numpy.ndarray
-            Analog samples with image and projection mirror columns.
-        """
+        """Copy of the analog samples, with image and projection galvo columns."""
         return np.asarray(self._ao_waveform).copy()
 
     @property
     def digital_waveform(self) -> np.ndarray:
-        """Copy of the generated digital-output waveform.
-
-        Returns
-        -------
-        numpy.ndarray
-            Digital samples with one column per configured output line.
-        """
+        """Copy of the digital samples, with one column per output line."""
         return np.asarray(self._do_waveform).copy()
 
     @property
     def mirror_neutral_positions(self) -> tuple[float, float]:
-        """Image and projection galvo neutral voltages.
-
-        Returns
-        -------
-        tuple[float, float]
-            Image-mirror and projection-mirror neutral voltages.
-        """
+        """Image and projection galvo neutral voltages, in that order."""
         return tuple(float(value) for value in self._ao_neutral_positions)
-
-    @scan_type.setter
-    def scan_type(self, value: str) -> None:
-        """Set the scan type.
-
-        Parameters
-        ----------
-        value : str
-            scan type. One of "2d", "mirror", "projection", or "stage
-        """
-        self._scan_type = value
 
     @property
     def exposure_ms(self) -> float:
-        """Exposure time in milliseconds.
-
-        Returns
-        -------
-        exposure_ms: float
-            exposure time in units of milliseconds.
-        """
-        return getattr(self, "_exposure_s", None) * 1000.0
+        """Camera exposure in milliseconds, stored internally in seconds."""
+        return self._exposure_s * 1000.0
 
     @exposure_ms.setter
     def exposure_ms(self, value: float) -> None:
-        """Set the exposure time in milliseconds.
-
-        Parameters
-        ----------
-        value : float
-            exposure time in units of milliseconds.
-        """
+        """Set the camera exposure in milliseconds."""
         self._exposure_s = value / 1000.0
 
     @property
-    def laser_blanking(self) -> bool:
-        """Laser blanking state.
-
-        Returns
-        -------
-        laser_blanking: bool
-            Laser blanking state: Active (True) or Inactive (False)
-        """
-        return getattr(self, "_laser_blanking", None)
-
-    @laser_blanking.setter
-    def laser_blanking(self, value: bool) -> None:
-        """Set whether illumination follows the camera's open exposure interval.
-
-        Parameters
-        ----------
-        value : bool
-            True gates the laser outputs with the camera exposure; False leaves
-            enabled illumination active through the cycle.
-        """
-        self._laser_blanking = value
-
-    @property
-    def image_mirror_calibration(self) -> float:
-        """Image mirror calibration (V/um).
-
-        Returns
-        -------
-        image_mirror_calibration: float
-            Image mirror calibration in V/um
-        """
-        return getattr(self, "_image_mirror_calibration", None)
-
-    @image_mirror_calibration.setter
-    def image_mirror_calibration(self, value: float) -> None:
-        """Set the image mirror calibration (V/um).
-
-        Parameters
-        ----------
-        value : float
-            Image mirror calibration in V/um
-        """
-        self._image_mirror_calibration = value
-
-    @property
-    def projection_mirror_calibration(self) -> float:
-        """Projection mirror calibration (V/um).
-
-        Returns
-        -------
-        projection_mirror_calibration: float
-            Projection mirror calibration in V/um
-        """
-        return getattr(self, "_projection_mirror_calibration", None)
-
-    @projection_mirror_calibration.setter
-    def projection_mirror_calibration(self, value: float) -> None:
-        """Set the projection mirror calibration (V/um).
-
-        Parameters
-        ----------
-        value : float
-            Projection mirror calibration in V/um
-        """
-        self._projection_mirror_calibration = value
-
-    @property
-    def image_mirror_step_um(self) -> float:
-        """Image mirror step size in microns.
-
-        This is the lateral footprint along the coverslip.
-
-        Returns
-        -------
-        image_mirror_step_um: float
-            Image mirror step size in microns.
-        """
-        return getattr(self, "_image_mirror_step_um", None)
-
-    @image_mirror_step_um.setter
-    def image_mirror_step_um(self, value: float) -> None:
-        """Set the image mirror step size in microns.
-
-        Parameters
-        ----------
-        value : float
-            Image mirror step size in microns.
-        """
-        self._image_mirror_step_um = value
-
-    @property
-    def image_mirror_range_um(self) -> float:
-        """Image mirror sweep in microns.
-
-        This is the lateral footprint of sweep, symmetric around the zero point, along the coverslip.
-
-        Returns
-        -------
-        image_mirror_range_um: float
-            Image mirror sweep in microns.
-        """
-        return getattr(self, "_image_mirror_range_um", None)
+    def image_mirror_range_um(self) -> float | None:
+        """Sweep length in micrometers, centered on neutral, or None if unset."""
+        return self._image_mirror_range_um
 
     @image_mirror_range_um.setter
     def image_mirror_range_um(self, value: float) -> None:
-        """Set the image mirror sweep in microns.
-
-        Parameters
-        ----------
-        value : float
-            Image mirror sweep in microns.
-        """
+        """Set the sweep length in micrometers and update both galvo ranges."""
         self._image_mirror_range_um = value
-
-        # setup image galvo mirror
+        self._image_axis_range_volts = value * self.image_mirror_calibration
         self._image_mirror_min_volt = (
-            -(self._image_mirror_range_um * self._image_mirror_calibration) / 2.0
-            + self._ao_neutral_positions[0]
-        )  # unit: volts
-        self._image_axis_range_volts = (
-            self._image_mirror_range_um * self._image_mirror_calibration
+            -self._image_axis_range_volts / 2.0 + self._ao_neutral_positions[0]
         )
-        # setup projection galvo mirror
-        self._projection_scan_range_volts = (
-            self._image_mirror_range_um * self._projection_mirror_calibration
-        )
+        self._projection_scan_range_volts = value * self.projection_mirror_calibration
 
     @property
     def n_scan_steps(self) -> int:
-        """Image mirror scan steps.
-
-        Returns
-        -------
-        n_scan_steps: int
-            Number of scan steps for a mirror sweep.
-
-        """
+        """Number of planes in the configured image-mirror sweep."""
         return self.mirror_scan_plane_count(
             self.image_mirror_range_um, self.image_mirror_step_um
         )
@@ -469,25 +298,13 @@ class OPMNIDAQ:
         )
 
     @property
-    def channel_states(self) -> Sequence:
-        """Active channel states.
-
-        Returns
-        -------
-        channel_states: Sequence
-            Boolean array of active laser lines
-        """
-        return getattr(self, "_channel_states", None)
+    def channel_states(self) -> Sequence[bool]:
+        """Enabled laser lines in physical DAQ channel order."""
+        return self._channel_states
 
     @channel_states.setter
-    def channel_states(self, value: Sequence) -> None:
-        """Set the active channel states.
-
-        Parameters
-        ----------
-        value : Sequence
-            Boolean array of active laser lines.
-        """
+    def channel_states(self, value: Sequence[bool]) -> None:
+        """Set enabled lines and resolve their physical output indices."""
         self._channel_states = value
 
         self._active_channels_indices = [
@@ -497,23 +314,11 @@ class OPMNIDAQ:
         ]
 
     def running(self) -> bool:
-        """Report whether waveform playback is active.
-
-        Returns
-        -------
-        bool
-            ``True`` while waveform playback is active.
-        """
+        """Whether waveform playback is active."""
         return self._running
 
     def programmed(self) -> bool:
-        """Report whether the current acquisition parameters have DAQ tasks ready.
-
-        Returns
-        -------
-        bool
-            Whether stopped or running tasks match the current DAQ parameters.
-        """
+        """Whether prepared tasks match the current waveform parameters."""
         return bool(
             self._programmed
             and self._programmed_signature == self._acquisition_signature()
@@ -555,22 +360,22 @@ class OPMNIDAQ:
         exposure_ms: float | None = None,
         simultaneous: bool = False,
     ) -> None:
-        """Configure the DAQ for an acquisition.
+        """Update waveform settings, leaving omitted values unchanged.
 
         Parameters
         ----------
-        scan_type : str
-            scan type. One of "2d", "mirror", "projection", or "stage"
-        channel_states : Sequence[bool]
-            channel states, in order of [405nm, 488nm, 561nm, 637nm, 730nm].
-        image_mirror_step_um : float
-            Image mirror step size in microns. This is the lateral footprint along the coverslip.
-        image_mirror_range_um : float
-            Image mirror sweep in microns.
-        laser_blanking : bool
-            Laser blanking state: Active (True) or Inactive (False)
-        exposure_ms : float
-            camera exposure time in milliseconds.
+        scan_type : str or None
+            One of "2d", "mirror", "projection", or "stage".
+        channel_states : sequence of bool or None
+            Enabled lines in 405/488/561/637/730 nm order.
+        image_mirror_step_um : float or None
+            Plane spacing along the coverslip in micrometers.
+        image_mirror_range_um : float or None
+            Sweep length in micrometers.
+        laser_blanking : bool or None
+            Gate laser outputs by the camera exposure signal when True.
+        exposure_ms : float or None
+            Camera exposure in milliseconds.
         simultaneous : bool
             Gate all enabled lasers together for one camera channel. Defaults to
             False so subsequent single-laser AO runs restore normal timing.
@@ -608,7 +413,7 @@ class OPMNIDAQ:
             self.reset_ao_channels()
 
     def _create_ao_channels(self, task: daqmx.Task, names: tuple[str, str]) -> None:
-        """Configure the image and projection galvo outputs in hardware order."""
+        """Create the named galvo channels on task in image/projection order."""
         for address, name, limit in zip(
             self._address_ao_mirrors, names, (6.0, 1.0), strict=True
         ):
@@ -619,7 +424,7 @@ class OPMNIDAQ:
     def _write_static_galvos(
         self, task: daqmx.Task, position: Sequence[float], names: tuple[str, str]
     ) -> None:
-        """Write a stationary image and projection galvo voltage pair."""
+        """Write position (image, projection volts) to the task's named channels."""
         self._create_ao_channels(task, names)
         task.WriteAnalogF64(
             1,
@@ -699,11 +504,11 @@ class OPMNIDAQ:
             (self.samples_per_do_ch, self._num_do_channels), dtype=np.uint8
         )
         for index, lines in enumerate(groups):
-            if self._laser_blanking:
+            if self.laser_blanking:
                 digital[2 * index :: samples_per_plane, lines] = 1
             else:
                 digital[:, lines] = 1
-        if self._laser_blanking:
+        if self.laser_blanking:
             digital[-1] = 0
 
         if self.scan_type == "projection":
@@ -729,7 +534,6 @@ class OPMNIDAQ:
                 )
             )
             analog = np.vstack((sweep, sweep[0]))
-            self.samples_per_ao_ch = len(analog)
         elif self.scan_type == "mirror":
             # Each plane occupies one complete channel cycle. Advance on its
             # final falling edge and return to the first plane after the last.

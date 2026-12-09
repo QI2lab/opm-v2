@@ -318,24 +318,12 @@ class AOMirror:
 
     @output_path.setter
     def output_path(self, value: str | Path | None) -> None:
-        """Set or clear the mirror output directory.
-
-        Parameters
-        ----------
-        value : str, Path, or None
-            Destination for mirror state files; None disables output.
-        """
+        """Set the mirror state directory, or disable file output with None."""
         self._output_path = None if value is None else Path(value)
 
     @property
     def n_positions(self) -> int:
-        """Number of experimental "positions".
-
-        Returns
-        -------
-        n_positions: int
-            number of wavefronts to store, tied to experimental "positions".
-        """
+        """Number of acquisition-position correction slots."""
         return self._n_positions
 
     @n_positions.setter
@@ -358,13 +346,7 @@ class AOMirror:
 
     @property
     def current_voltage(self) -> NDArray:
-        """Current mirror actuator voltages.
-
-        Returns
-        -------
-        numpy.ndarray
-            Current actuator-voltage array.
-        """
+        """Tracked actuator voltages, one per mirror actuator."""
         return self._current_voltage
 
     @current_voltage.setter
@@ -391,13 +373,7 @@ class AOMirror:
 
     @property
     def current_coeffs(self) -> NDArray:
-        """Current modal coefficients.
-
-        Returns
-        -------
-        numpy.ndarray
-            Current modal-coefficient array.
-        """
+        """Tracked modal coefficients in the active reference basis."""
         return self._current_coeffs
 
     @current_coeffs.setter
@@ -423,13 +399,7 @@ class AOMirror:
 
     @property
     def optimized_voltage(self) -> NDArray:
-        """Last optimized actuator voltages.
-
-        Returns
-        -------
-        numpy.ndarray
-            Last accepted actuator-voltage array.
-        """
+        """Actuator voltages of the last accepted optimization."""
         return self._optimized_voltage
 
     @optimized_voltage.setter
@@ -453,13 +423,7 @@ class AOMirror:
 
     @property
     def optimized_modal_coeffs(self) -> NDArray:
-        """Last optimized modal coefficients.
-
-        Returns
-        -------
-        numpy.ndarray
-            Last accepted modal-coefficient array.
-        """
+        """Modal coefficients of the last accepted optimization."""
         return self._optimized_modal_coefs
 
     @optimized_modal_coeffs.setter
@@ -482,14 +446,8 @@ class AOMirror:
         self._optimized_modal_coefs = value
 
     @property
-    def current_zernikes(self) -> dict:
-        """Current Zernike mode names and amplitudes.
-
-        Returns
-        -------
-        dict[str, str]
-            Formatted coefficient indexed by Zernike mode name.
-        """
+    def current_zernikes(self) -> dict[str, str]:
+        """Current coefficients formatted to four decimals by Zernike mode name."""
         return {
             name: f"{float(self._current_coeffs[i]):.4f}"
             for i, name in enumerate(self.mode_names)
@@ -551,7 +509,7 @@ class AOMirror:
         else:
             return True
 
-    def _verify_current_voltage(self, volts: NDArray, tolerance: int = 0.001) -> bool:
+    def _verify_current_voltage(self, volts: NDArray, tolerance: float = 0.001) -> bool:
         """Check whether current mirror state matches requested voltages.
 
         Parameters
@@ -567,9 +525,7 @@ class AOMirror:
             Whether current and requested voltages match.
         """
         success = np.allclose(self.current_voltage, volts, atol=tolerance)
-        if success:
-            return success
-        else:
+        if not success:
             print(
                 "------- AOmirror: VOLTAGE ERROR -------",
                 f"Requested mirror voltage: {volts}",
@@ -577,7 +533,7 @@ class AOMirror:
                 f"Current ref state: {self._reference_state}",
                 sep="\n",
             )
-            return False
+        return success
 
     # -------------------------------------------------#
     # Method for updating and saving mirror reference states,
@@ -598,29 +554,24 @@ class AOMirror:
             If the requested reference state is unknown.
         """
         if state == "system_flat":
-            self._reference_state = "system_flat"
-            self._ref_voltage = self.system_flat_voltage.copy()
+            voltage = self.system_flat_voltage
         elif state == "factory_flat":
-            self._reference_state = "factory_flat"
-            self._ref_voltage = self.factory_flat_voltage.copy()
+            voltage = self.factory_flat_voltage
         elif state == "zeros_voltage":
-            self._reference_state = "zeros_voltage"
-            self._ref_voltage = self.zeros_voltage.copy()
+            voltage = self.zeros_voltage
         else:
             raise ValueError(
                 "Invalid reference state, must be 'system_flat', 'factory_flat', or 'zeros_voltage'!"
             )
+        self._reference_state = state
+        self._ref_voltage = voltage.copy()
 
     # -------------------------------------------------#
     # Methods for updating saved arrays
     # -------------------------------------------------#
 
     def _update_current_state(self) -> None:
-        """Update mirror state tracking arrays.
-
-        Voltage values from WFC
-        Modal coef amplitudes from the model_coef
-        """
+        """Read tracked voltages from the WFC and coefficients from the modal model."""
         if self.simulate:
             return
 
@@ -751,7 +702,7 @@ class AOMirror:
             self._update_current_state()
             success = self._verify_current_voltage(self.optimized_voltage)
         except Exception as e:
-            print(f"Exception occurred in setting SYSTEM FLAT state:\n {e}")
+            print(f"Exception occurred in applying the last optimized state:\n {e}")
             self.set_mirror_voltage(_old_voltage)
             success = False
         return success

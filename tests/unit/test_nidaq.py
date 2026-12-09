@@ -232,3 +232,40 @@ def test_simultaneous_lasers_share_one_exposure_and_mirror_step(scan_type, blank
         assert daq.digital_waveform[0, 1] == 1
         assert daq.digital_waveform[0, 3] == 0
         assert daq.digital_waveform[2, 3] == 1
+
+
+def test_waveform_parameters_can_be_updated_between_acquisitions():
+    """Changing DAQ values invalidates the old tasks and drives the next waveform."""
+    daq = OPMNIDAQ(simulate=True)
+    daq.set_acquisition_params(
+        scan_type="mirror",
+        channel_states=[False, True, False, False, False],
+        image_mirror_range_um=4,
+        image_mirror_step_um=1,
+    )
+    daq.generate_waveforms()
+    daq.program_daq_waveforms()
+    assert daq.programmed()
+
+    daq.image_mirror_calibration = 0.05
+    daq.projection_mirror_calibration = 0.01
+    daq.image_mirror_step_um = 2
+    daq.laser_blanking = False
+    daq.scan_type = "projection"
+    daq.exposure_ms = 10
+    daq.image_mirror_range_um = 4
+    assert not daq.programmed()
+    daq.clear_tasks()
+    daq.generate_waveforms()
+    daq.program_daq_waveforms()
+    assert daq.programmed()
+    assert daq.analog_waveform.shape == (101, 2)
+    np.testing.assert_allclose(daq.analog_waveform[0], [-0.1, 0.02])
+    np.testing.assert_allclose(daq.analog_waveform[-2], [0.1, -0.02])
+    np.testing.assert_allclose(daq.analog_waveform[-1], daq.analog_waveform[0])
+    assert daq.digital_waveform[:, 1].all()
+
+    daq.scan_type = "mirror"
+    daq.generate_waveforms()
+    assert daq.n_scan_steps == 2
+    np.testing.assert_allclose(np.unique(daq.analog_waveform[:, 0]), [-0.05, 0.05])
