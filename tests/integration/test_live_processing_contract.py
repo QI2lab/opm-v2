@@ -219,7 +219,6 @@ def started_writer(workspace_tmp_path):
     events = tuple(
         MDAEvent(
             index={"t": t, "p": 0, "c": 0, "z": 0},
-            metadata={"DAQ": {"current_channel": "488nm"}},
         )
         for t in range(2)
     )
@@ -290,6 +289,16 @@ def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
     data = read_tensorstore_array(handler.path / "0")
     for t in range(frames_saved):
         np.testing.assert_array_equal(data[t, 0, 0], t + 1)
+    ome = json.loads((handler.path / "zarr.json").read_text())["attributes"]["ome"]
+    assert ome["omero"]["channels"][0]["label"] == "488nm"
+    transforms = ome["multiscales"][0]["datasets"][0]["coordinateTransformations"]
+    assert next(t["translation"] for t in transforms if t["type"] == "translation") == [
+        0,
+        0,
+        30,
+        200,
+        100,
+    ]
 
     # Repeated cleanup callbacks cannot append a second terminal record.
     handler.sequenceFinished(None)

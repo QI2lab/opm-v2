@@ -19,7 +19,10 @@ from ome_writers import (
 
 from opm_v2.engine.debug_printing import info
 from opm_v2.engine.opm_custom_events import TILE_RETRY_ATTEMPT_METADATA_KEY
-from opm_v2.handlers.live_acquisition import LiveAcquisitionPublisher
+from opm_v2.handlers.live_acquisition import (
+    LiveAcquisitionPublisher,
+    planned_stage_positions,
+)
 from opm_v2.utils.metadata_serialization import json_metadata
 
 if TYPE_CHECKING:
@@ -763,7 +766,10 @@ class OpmDataHandler:
             Count, channel labels, or physical stage positions.
         """
         count = self.index_sizes[axis]
+        manifest = self._publisher.manifest if self._publisher is not None else None
         if axis == "c":
+            if manifest is not None:
+                return [channel["name"] for channel in manifest["channels"]]
             labels = [str(index) for index in range(count)]
             for event in self._events:
                 if "c" in event.index:
@@ -772,25 +778,13 @@ class OpmDataHandler:
                         labels[int(event.index["c"])] = str(label)
             return labels
         if axis == "p":
-            positions = [Position(name=str(index)) for index in range(count)]
-            # Stage scans advance x_pos on every plane; the OME tile origin
-            # must remain anchored to the first plane at that position.
-            seen = set()
-            for event in self._events:
-                if "p" not in event.index:
-                    continue
-                index = int(event.index["p"])
-                if index in seen:
-                    continue
-                seen.add(index)
-                stage = event.metadata.get("Stage", {})
-                positions[index] = Position(
-                    name=str(index),
-                    x_coord=_optional_float(stage.get("x_pos")),
-                    y_coord=_optional_float(stage.get("y_pos")),
-                    z_coord=_optional_float(stage.get("z_pos")),
-                )
-            return positions
+            if manifest is not None:
+                return [
+                    Position(name=str(i), x_coord=x, y_coord=y, z_coord=z)
+                    for i, (z, x, y) in enumerate(manifest["stage_positions_zxy"])
+                ]
+            positions = planned_stage_positions(self._events, count)
+            return [positions.get(i) or Position(name=str(i)) for i in range(count)]
         return count
 
     def _axis_scale(self, axis: str) -> float | None:
@@ -902,19 +896,3 @@ class OpmDataHandler:
                 event.metadata, stringify_unknown=True
             )
         return result
-
-
-def _optional_float(value: Any) -> float | None:
-    """Convert an optional coordinate to a floating-point value.
-
-    Parameters
-    ----------
-    value : Any
-        Coordinate value or ``None``.
-
-    Returns
-    -------
-    float or None
-        Floating-point coordinate when one was supplied.
-    """
-    return None if value is None else float(value)

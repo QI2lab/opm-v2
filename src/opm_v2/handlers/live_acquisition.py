@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 from uuid import uuid4
 
+from ome_writers import Position
+
 if TYPE_CHECKING:
     from useq import MDAEvent
 
@@ -440,10 +442,49 @@ def _channel_records(
     return records
 
 
+def planned_stage_positions(
+    events: Sequence[MDAEvent], count: int
+) -> dict[int, Position]:
+    """Return native OME positions anchored to the first frame of each tile.
+
+    OPM Stage metadata takes precedence over native event XYZ because it
+    describes the laboratory tile origin rather than the compensated command.
+
+    Parameters
+    ----------
+    events : sequence of MDAEvent
+        Planned camera events in acquisition order.
+    count : int
+        Number of expected tile positions.
+
+    Returns
+    -------
+    dict[int, Position]
+        First observed coordinate for each position index.
+    """
+    positions: dict[int, Position] = {}
+    for event in events:
+        if "p" not in event.index:
+            continue
+        index = int(event.index["p"])
+        if index in positions:
+            continue
+        stage = event.metadata.get("Stage", {})
+        positions[index] = Position(
+            name=str(index),
+            x_coord=stage.get("x_pos", event.x_pos),
+            y_coord=stage.get("y_pos", event.y_pos),
+            z_coord=stage.get("z_pos", event.z_pos),
+        )
+        if len(positions) == count:
+            break
+    return positions
+
+
 def _position_records(
     image_events: Sequence[MDAEvent], count: int
 ) -> list[list[float]]:
-    """Return one physical ZXY coordinate in storage-position order.
+    """Return planned ZXY coordinates in storage-position order.
 
     Returns
     -------
@@ -455,20 +496,16 @@ def _position_records(
     ValueError
         If planned events do not describe every position.
     """
-    positions: list[list[float] | None] = [None] * count
-    for event in image_events:
-        position_index = int(event.index["p"])
-        if positions[position_index] is not None:
-            continue
-        stage = event.metadata.get("Stage", {})
-        positions[position_index] = [
-            _required_float(stage.get("z_pos", event.z_pos), "stage z"),
-            _required_float(stage.get("x_pos", event.x_pos), "stage x"),
-            _required_float(stage.get("y_pos", event.y_pos), "stage y"),
-        ]
-    if any(position is None for position in positions):
+    positions = planned_stage_positions(image_events, count)
+    if set(positions) != set(range(count)):
         raise ValueError("Planned events do not describe every acquisition position")
-    return [position for position in positions if position is not None]
+    return [
+        [
+            _required_float(getattr(positions[i], f"{axis}_coord"), f"stage {axis}")
+            for axis in "zxy"
+        ]
+        for i in range(count)
+    ]
 
 
 def _wavelength(name: object) -> float | None:

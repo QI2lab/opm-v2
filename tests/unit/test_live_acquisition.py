@@ -3,7 +3,7 @@
 import pytest
 from useq import MDAEvent
 
-from opm_v2.handlers.live_acquisition import _channel_records
+from opm_v2.handlers.live_acquisition import _channel_records, _position_records
 
 
 def test_channel_records_use_resolved_exposures_in_storage_order():
@@ -57,3 +57,24 @@ def test_channel_records_fall_back_to_resolved_event_metadata():
             "laser_power": None,
         }
     ]
+
+
+def test_position_records_anchor_first_laboratory_tile_and_native_positions():
+    events = [
+        MDAEvent(),
+        MDAEvent(
+            index={"p": 1, "z": 0},
+            x_pos=104,
+            y_pos=200,
+            z_pos=7,
+            metadata={"Stage": {"x_pos": 100, "y_pos": 200, "z_pos": 7}},
+        ),
+        MDAEvent(
+            index={"p": 1, "z": 1},
+            metadata={"Stage": {"x_pos": 101, "y_pos": 200, "z_pos": 7}},
+        ),
+        MDAEvent(index={"p": 0}, x_pos=10, y_pos=20, z_pos=3),
+    ]
+    assert _position_records(events, 2) == [[3, 10, 20], [7, 100, 200]]
+    with pytest.raises(ValueError, match="do not describe every acquisition position"):
+        _position_records(events[:-1], 2)
