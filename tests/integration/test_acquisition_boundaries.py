@@ -222,6 +222,48 @@ def test_stop_during_a_real_ao_probe_restores_the_retained_mirror(
     assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
 
 
+def test_stage_trigger_refusal_stops_before_camera_sequence(
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    monkeypatch,
+    thread_errors,
+):
+    controller, _ = mock_app(opm_config_factory(mode="stage", camera_shape=(32, 16)))
+    devices = mock_microscope(controller)
+    core = controller.mmc
+    set_property = core.setProperty
+
+    def refuse_external_trigger(device, prop, value):
+        if (device, prop, value) != (devices.camera, "TRIGGER SOURCE", "EXTERNAL"):
+            return set_property(device, prop, value)
+        return None
+
+    monkeypatch.setattr(core, "setProperty", refuse_external_trigger)
+    monkeypatch.setattr(core, "getTimeoutMs", lambda: 20)
+    controller.mda_widget.setValue(
+        MDASequence(grid_plan=GridFromEdges(top=4, bottom=0, left=0, right=0))
+    )
+    controller.mda_widget.save_info.setValue(workspace_tmp_path / "trigger.ome.zarr")
+    with wait_for_acquisition(controller, qtbot):
+        qtbot.mouseClick(
+            controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
+        )
+    assert core.mda.status.finish_reason.name == "ERRORED"
+    assert len(thread_errors) == 1 and "Could not arm stage camera" in str(
+        thread_errors[0]
+    )
+    assert (
+        not devices.frames and not devices.sequence_attempts and not devices.scan_starts
+    )
+    assert devices.properties[(devices.xy, "ScanState")] == "Idle"
+    assert devices.properties[(devices.camera, "TRIGGER SOURCE")] == "INTERNAL"
+    assert not devices.daq.running() and not devices.drivers.daq.digital.any()
+    assert not controller.data_handler.is_finalized
+
+
 @pytest.mark.parametrize("stop", [False, True], ids=["position-error", "stop"])
 def test_ao_grid_does_not_measure_after_failed_or_stopped_stage_move(
     stop,

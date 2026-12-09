@@ -446,6 +446,26 @@ def test_stage_move_uses_standard_mda_position_fields() -> None:
     }
 
 
+@pytest.mark.parametrize("accept", [True, False])
+def test_stage_trigger_readback_retries_are_bounded(accept):
+    engine = make_mock_engine(config={"Camera": {"camera_id": "camera"}})
+    core = engine.mmcore
+    core.hasProperty.side_effect = lambda _device, prop: prop == "Trigger"
+    core.getTimeoutMs.return_value = 100
+    core.getProperty.side_effect = ["NORMAL", "START" if accept else "NORMAL"]
+    with (
+        patch("opm_v2.engine.opm_engine.monotonic", side_effect=[0.0, 0.01, 0.2]),
+        patch("opm_v2.engine.opm_engine.sleep"),
+    ):
+        if accept:
+            engine.configure_stage_camera_trigger()
+        else:
+            with pytest.raises(RuntimeError, match="Could not arm stage camera"):
+                engine.configure_stage_camera_trigger()
+    assert core.setProperty.call_args_list == [call("camera", "Trigger", "START")] * 2
+    assert core.waitForDevice.call_args_list == [call("camera")] * 2
+
+
 def test_asi_setup_waits_for_post_camera_sequence_hook() -> None:
     """Verify ASI coordinates hardware only after camera sequencing has started."""
     engine = make_mock_engine()

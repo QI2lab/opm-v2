@@ -319,17 +319,24 @@ class OPMEngineV2(MDAEngine):
         return active_exposures
 
     def configure_stage_camera_trigger(self) -> None:
-        """Configure the camera hardware to accept the ASI stage-sync trigger."""
+        """Arm the camera for ASI sync, failing if the adapter rejects a setting."""
         camera = str(self._config["Camera"]["camera_id"])
         for property_name, value in STAGE_TRIGGER_PROPERTIES:
             if not self.mmcore.hasProperty(camera, property_name):
                 continue
-            self.mmcore.setProperty(camera, property_name, value)
-            self.mmcore.waitForDevice(camera)
-            while self.mmcore.getProperty(camera, property_name) != value:
-                sleep(0.1)
+            deadline = monotonic() + self.mmcore.getTimeoutMs() / 1000.0
+            while True:
                 self.mmcore.setProperty(camera, property_name, value)
                 self.mmcore.waitForDevice(camera)
+                actual = self.mmcore.getProperty(camera, property_name)
+                if actual == value:
+                    break
+                if monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Could not arm stage camera: {property_name}={actual!r}, "
+                        f"expected {value!r}"
+                    )
+                sleep(0.1)
 
     def _set_laser_powers(self, powers: Iterable[float]) -> None:
         """Write one power per physical laser in configured channel order."""
