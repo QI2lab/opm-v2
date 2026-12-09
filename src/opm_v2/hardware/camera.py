@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import TYPE_CHECKING
 
 from opm_v2.engine.debug_printing import info
@@ -45,6 +46,45 @@ def camera_roi_from_center(center: Sequence[float], crop: Sequence[float]) -> li
         int(crop[0]),
         int(crop[1]),
     ]
+
+
+def apply_camera_settings(
+    mmc: CMMCorePlus,
+    camera: str,
+    *,
+    roi: Sequence[int] | None = None,
+    exposure_ms: float | None = None,
+) -> None:
+    """Apply changed camera settings in adapter-safe order.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Core owning the stopped camera.
+    camera : str
+        Active camera label.
+    roi : sequence of int or None
+        New integer X/Y/width/height ROI, or None to retain it.
+    exposure_ms : float or None
+        New exposure in milliseconds, or None to retain it.
+
+    Raises
+    ------
+    ValueError
+        If the requested exposure is not finite and positive.
+    """
+    if exposure_ms is not None and (not isfinite(exposure_ms) or exposure_ms <= 0):
+        raise ValueError(
+            f"Camera exposure must be greater than 0 ms and finite; received {exposure_ms}"
+        )
+    if roi is not None:
+        mmc.clearROI()
+        mmc.waitForDevice(camera)
+        mmc.setROI(*roi)
+        mmc.waitForDevice(camera)
+    if exposure_ms is not None:
+        mmc.setProperty(camera, "Exposure", exposure_ms)
+        mmc.waitForDevice(camera)
 
 
 def prepare_internal_snap(mmc: CMMCorePlus, camera: str | None = None) -> None:

@@ -362,17 +362,12 @@ class StageExplorer(BaseStageExplorer):
         rois: Iterable[ROI] | None = None,
         *,
         flatten: bool = False,
-        preserve_regions: bool = True,
         z_pos: float | None = None,
-        transform: Callable[[useq.AbsolutePosition, ROI], useq.AbsolutePosition]
-        | None = None,
     ) -> list[useq.AbsolutePosition]:
         """Build positions from the current ROI planning state.
 
-        This is the shared conversion used by applications that need more than
-        the default Stage Explorer scan action.  It preserves single-FOV regions
-        when requested and provides a domain-neutral transform hook for per-ROI
-        Z models or metadata.
+        Preserve even single-FOV regions for ROI scans and exports, or flatten
+        the native grid into literal positions. Apply the configured ROI transform.
 
         Parameters
         ----------
@@ -380,12 +375,8 @@ class StageExplorer(BaseStageExplorer):
             ROIs to export; defaults to all current ROIs.
         flatten : bool
             Expand nested grid plans into individual positions.
-        preserve_regions : bool
-            Retain single-FOV regions as region plans when not flattening.
         z_pos : float or None
             Absolute Z coordinate in micrometers, if specified.
-        transform : callable or None
-            Optional position transform overriding the configured hook.
 
         Returns
         -------
@@ -398,7 +389,7 @@ class StageExplorer(BaseStageExplorer):
         fov_w, fov_h = self._fov_w_h()
         positions: list[useq.AbsolutePosition] = []
 
-        position_transform = transform or self._roi_position_transform
+        position_transform = self._roi_position_transform
 
         def _apply(position: useq.AbsolutePosition, roi: ROI) -> useq.AbsolutePosition:
             """Apply the selected position transform, if configured."""
@@ -432,9 +423,9 @@ class StageExplorer(BaseStageExplorer):
                     positions.append(_apply(position, roi))
                 continue
 
-            center_x, center_y = roi.center()
-            centered = position.model_copy(update={"x": center_x, "y": center_y})
-            if flatten or not preserve_regions:
+            if flatten:
+                center_x, center_y = roi.center()
+                centered = position.model_copy(update={"x": center_x, "y": center_y})
                 positions.append(_apply(centered, roi))
                 continue
 
@@ -652,7 +643,6 @@ class StageExplorer(BaseStageExplorer):
         z_pos = self._mmc.getZPosition()
         positions = self.positions_from_rois(
             flatten=flatten,
-            preserve_regions=not flatten,
             z_pos=z_pos,
         )
         if not positions:

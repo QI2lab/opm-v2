@@ -40,7 +40,11 @@ from opm_v2.engine.opm_custom_events import (
     TILE_RETRY_ATTEMPT_METADATA_KEY,
 )
 from opm_v2.hardware.AOMirror import AOMirror
-from opm_v2.hardware.camera import STAGE_TRIGGER_PROPERTIES, prepare_internal_snap
+from opm_v2.hardware.camera import (
+    STAGE_TRIGGER_PROPERTIES,
+    apply_camera_settings,
+    prepare_internal_snap,
+)
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
 from opm_v2.utils.ao_policy import AOCorrectionHistory
@@ -245,23 +249,13 @@ class OPMEngineV2(MDAEngine):
         ValueError
             If the exposure is not positive.
         """
-        exposure_ms = float(exposure_ms)
-        if exposure_ms <= 0:
-            raise ValueError(
-                f"Camera exposure must be greater than 0 ms; received {exposure_ms}"
-            )
         camera = str(self._config["Camera"]["camera_id"])
-        if tuple(self.mmcore.getROI()) != tuple(roi):
-            self.mmcore.clearROI()
-            self.mmcore.waitForDevice(camera)
-            self.mmcore.setROI(*roi)
-
-        self.mmcore.setProperty(
+        apply_camera_settings(
+            self.mmcore,
             camera,
-            "Exposure",
-            np.round(exposure_ms, 2),
+            roi=roi if tuple(self.mmcore.getROI()) != tuple(roi) else None,
+            exposure_ms=float(np.round(float(exposure_ms), 2)),
         )
-        self.mmcore.waitForDevice(camera)
 
     @staticmethod
     def _active_daq_exposures(data_dict: dict) -> list[float]:

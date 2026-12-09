@@ -55,7 +55,7 @@ from opm_v2.engine.setup_events import (
     setup_optimizenow,
 )
 from opm_v2.hardware.AOMirror import AOMirror
-from opm_v2.hardware.camera import camera_roi_from_center
+from opm_v2.hardware.camera import apply_camera_settings, camera_roi_from_center
 from opm_v2.hardware.ElveFlow import OB1Controller
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.PicardShutter import PicardShutter
@@ -536,32 +536,6 @@ def _configure_live_preview(preview_dock: CDockWidget | None) -> None:
         preview._opm_bounded_timer_filter = timer_filter
 
 
-def _stage_explorer_region_position(
-    stage_explorer: StageExplorer, roi: ROI
-) -> useq.AbsolutePosition:
-    """Export roi as a nested physical grid at the current sample Z.
-
-    Raises
-    ------
-    ValueError
-        If the selected ROI produces no positions.
-    """
-    controller = _stage_explorer_controller(stage_explorer)
-    z_position = controller.mmc.getZPosition() if controller is not None else None
-    positions = stage_explorer.positions_from_rois(
-        [roi],
-        preserve_regions=True,
-        z_pos=z_position,
-        transform=partial(
-            _transform_stage_explorer_position,
-            stage_explorer=stage_explorer,
-        ),
-    )
-    if not positions:
-        raise ValueError("The selected Stage Explorer ROI produced no positions.")
-    return positions[0]
-
-
 def _transform_stage_explorer_position(
     position: useq.AbsolutePosition, roi: ROI, *, stage_explorer: StageExplorer
 ) -> useq.AbsolutePosition:
@@ -805,7 +779,9 @@ def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
         return
 
     try:
-        position = _stage_explorer_region_position(stage_explorer, selected_rois[0])
+        (position,) = stage_explorer.positions_from_rois(
+            [selected_rois[0]], z_pos=controller.mmc.getZPosition()
+        )
     except ValueError as exc:
         controller.warning("STAGE EXPLORER PREVIEW", str(exc))
         return
@@ -2269,18 +2245,16 @@ class OPMAppController:
         elif self.opm_nidaq.running():
             self.opm_nidaq.reset_outputs()
 
+        apply_camera_settings(
+            self.mmc,
+            camera,
+            roi=roi if roi_changed else None,
+            exposure_ms=exposure_ms if exposure_changed else None,
+        )
         if roi_changed:
-            self.mmc.clearROI()
-            self.mmc.waitForDevice(camera)
-            self.mmc.setROI(*roi)
-            self.mmc.waitForDevice(camera)
-
             self.debug("CAMERA ROI UPDATED", f"ROI: {roi}")
 
-        # Set / check camera exposure
         if exposure_changed:
-            self.mmc.setProperty(camera, "Exposure", exposure_ms)
-            self.mmc.waitForDevice(camera)
             self.debug("CAMERA EXPOSURE UPDATED", f"Exposure: {exposure_ms} ms")
 
         self.debug(

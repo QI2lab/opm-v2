@@ -463,7 +463,7 @@ def test_invalid_stage_event_does_not_start_motion(axis):
     engine.mmcore.setProperty.assert_not_called()
 
 
-@pytest.mark.parametrize("exposure_ms", [0, -1])
+@pytest.mark.parametrize("exposure_ms", [0, -1, 0.001, float("nan"), float("inf")])
 def test_invalid_camera_exposure_does_not_change_roi(exposure_ms):
     engine = make_mock_engine(config={"Camera": {"camera_id": "camera"}})
     engine.mmcore.getROI.return_value = (0, 0, 100, 100)
