@@ -448,22 +448,17 @@ class OpmDataHandler:
         if self._stream is None:  # pragma: no cover - guarded by caller
             raise RuntimeError("OME stream is not active")
         settings = self._stream._settings
-        dimensions = settings.dimensions[:-2]
         position_axis = settings.position_dimension_index
-        acquisition_indices = [
-            int(event.index.get(dimension.name, 0))
-            for axis, dimension in enumerate(dimensions)
-            if axis != position_axis
-        ]
-        permutation = settings.storage_index_permutation
-        if permutation is not None:
-            acquisition_indices = [acquisition_indices[index] for index in permutation]
         position_index = (
-            int(event.index.get(dimensions[position_axis].name, 0))
+            int(event.index.get(settings.dimensions[position_axis].name, 0))
             if position_axis is not None
             else 0
         )
-        return position_index, tuple(acquisition_indices)
+        storage_index = tuple(
+            int(event.index.get(dimension.name, 0))
+            for dimension in settings.storage_index_dimensions
+        )
+        return position_index, storage_index
 
     def _rewrite_frame(
         self,

@@ -392,6 +392,65 @@ def test_tile_retry_rewrites_every_pixel_and_metadata_entry(
     )
 
 
+@pytest.mark.parametrize(
+    "order",
+    [("t", "p", "z", "c"), ("p", "z", "t", "c"), ("t", "p", "c", "z"), ("t", "c", "z")],
+)
+def test_tile_retry_uses_ome_storage_axes(
+    order, workspace_tmp_path, read_tensorstore_array
+):
+    """Replace nonzero T/C/Z indices with and without separate position arrays."""
+    output = workspace_tmp_path / "retry-axis-order.ome.zarr"
+    sizes = dict.fromkeys(order, 2)
+    events = [
+        MDAEvent(index=dict(zip(order, indices, strict=True)))
+        for indices in product(*(range(sizes[axis]) for axis in order))
+    ]
+    handler = OpmDataHandler(
+        path=output, index_sizes=sizes, acquisition_order=order, events=events
+    )
+    sequence = MDASequence()
+    handler.sequenceStarted(sequence, {})
+    expected = {}
+
+    def write(event, value):
+        handler.frameReady(
+            np.full((2, 2), value, dtype=np.uint16), event, {"runner_time_ms": value}
+        )
+        expected[tuple(event.index.get(axis, 0) for axis in "ptcz")] = value
+
+    try:
+        for index, event in enumerate(events[:-1]):
+            write(event, index + 1)
+        tile = events[-4:]
+        handler.prepare_tile_retry(tile, attempt=1, received_frames=3)
+        for index, event in enumerate(tile):
+            retry = event.model_copy(deep=True)
+            retry.metadata[TILE_RETRY_ATTEMPT_METADATA_KEY] = 1
+            write(retry, 100 + index)
+    finally:
+        handler.sequenceFinished(sequence)
+
+    for position in range(sizes.get("p", 1)):
+        group = output / str(position) if "p" in sizes else output
+        pixels = read_tensorstore_array(group / "0")
+        metadata = json.loads((group / "zarr.json").read_text())
+        frames = metadata["attributes"]["ome_writers"]["frame_metadata"]
+        assert len(frames) == 8
+        assert len({tuple(frame["storage_index"]) for frame in frames}) == 8
+        for frame in frames:
+            t, c, z = frame["storage_index"]
+            value = expected[position, t, c, z]
+            assert tuple(frame["event_index"].get(axis, 0) for axis in "ptcz") == (
+                position,
+                t,
+                c,
+                z,
+            )
+            assert frame["delta_t"] == pytest.approx(value / 1000)
+            assert np.all(pixels[t, c, z] == value)
+
+
 def test_tile_retry_waits_for_queued_failed_pass_metadata(
     workspace_tmp_path,
     read_tensorstore_array,
