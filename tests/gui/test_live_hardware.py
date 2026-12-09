@@ -8,7 +8,8 @@ import numpy as np
 import pytest
 from pymmcore_gui import WidgetAction
 from pymmcore_gui._qt.QtCore import Qt
-from pymmcore_gui.actions import CoreAction
+from pymmcore_gui._qt.QtWidgets import QWidget
+from pymmcore_gui.actions import ActionInfo, CoreAction, QCoreAction
 from pymmcore_plus import FocusDirection
 from pymmcore_widgets.control._rois.roi_model import RectangleROI
 from tests._fixtures import (
@@ -20,6 +21,7 @@ from tests._fixtures import (
 from tests._hardware_mocks import UsbError
 from useq import MDASequence
 
+from opm_v2._app import _install_camera_action_hooks
 from opm_v2.utils import script_io
 
 
@@ -217,6 +219,40 @@ def test_preview_daq_failure_does_not_start_camera(
         controller.win.get_action(action).trigger()
 
 
+@pytest.mark.parametrize("bootstrapping", [False, True])
+def test_native_camera_actions_before_opm_bootstrap(
+    demo_core, app_controller, offline_icons, qtbot, bootstrapping
+):
+    """Keep native actions functional and prevent early OPM hardware access."""
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    if bootstrapping:
+        assert not app_controller.bootstrap_complete
+        parent.opm_controller = app_controller
+    _install_camera_action_hooks()
+    snap = QCoreAction(demo_core, ActionInfo.for_key(CoreAction.SNAP), parent)
+    live = QCoreAction(demo_core, ActionInfo.for_key(CoreAction.TOGGLE_LIVE), parent)
+    snapped = []
+
+    def record_snap(*_args):
+        snapped.append(True)
+
+    demo_core.events.imageSnapped.connect(record_snap)
+    try:
+        snap.trigger()
+        assert len(snapped) == (0 if bootstrapping else 1)
+        live.trigger()
+        assert demo_core.isSequenceRunning() == (not bootstrapping)
+        assert live.isChecked() == (not bootstrapping)
+        if not bootstrapping:
+            live.trigger()
+        assert not demo_core.isSequenceRunning() and not live.isChecked()
+    finally:
+        demo_core.events.imageSnapped.disconnect(record_snap)
+        if demo_core.isSequenceRunning():
+            demo_core.stopSequenceAcquisition()
+
+
 def test_alignment_shutter_button_controls_the_live_optical_path(
     live_microscope, qtbot, caplog
 ):
@@ -407,8 +443,9 @@ def test_saved_acquisition_hardware_failure_aborts_before_camera(
     assert settings.run_button.isEnabled()
 
 
-def test_stage_explorer_dispatch_failure_releases_hardware(
-    live_microscope, qtbot, monkeypatch, caplog, workspace_tmp_path
+@pytest.mark.parametrize("failure", ["dispatch", "no channel"])
+def test_stage_explorer_preview_failure_releases_hardware(
+    live_microscope, qtbot, monkeypatch, caplog, workspace_tmp_path, failure
 ):
     controller, devices = live_microscope
     controller.win.get_action(WidgetAction.STAGE_EXPLORER).trigger()
@@ -424,17 +461,51 @@ def test_stage_explorer_dispatch_failure_releases_hardware(
         assert devices.daq.running() and not live.isEnabled()
         raise ValueError("mock dispatcher rejected output")
 
-    monkeypatch.setattr(devices.core, "run_mda", reject_dispatch)
+    channel = _group_control(controller, "Channel")
+    if failure == "dispatch":
+        monkeypatch.setattr(devices.core, "run_mda", reject_dispatch)
+        message = "mock dispatcher rejected output"
+    else:
+        channel.setValue("Off")
+        message = "enables no OPM laser"
     explorer.toolBar().scan_action.trigger()
-    assert "mock dispatcher rejected output" in caplog.text
+    assert message in caplog.text
     assert not explorer._our_mda_running
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()
     assert live.isEnabled() and controller.opm_settings_widget.run_button.isEnabled()
     assert not controller._stage_explorer_scratch_dirs
-    assert list((workspace_tmp_path / "stage_explorer_scratch").iterdir()) == []
+    scratch = workspace_tmp_path / "stage_explorer_scratch"
+    if failure == "dispatch":
+        assert scratch.is_dir() and not list(scratch.iterdir())
+    else:
+        assert not scratch.exists()
+    assert not devices.sequence_attempts
+    channel.setValue("FITC")
     frame = _next_frame(devices, qtbot, live.trigger)
     assert frame.clocked
     live.trigger()
+
+
+def test_stage_explorer_missing_channel_group_does_not_dispatch(
+    live_microscope, qtbot, caplog
+):
+    controller, devices = live_microscope
+    controller.win.get_action(WidgetAction.STAGE_EXPLORER).trigger()
+    explorer = controller.win.get_widget(WidgetAction.STAGE_EXPLORER)
+    qtbot.waitUntil(lambda: explorer._scan_handler is not None)
+    roi = RectangleROI((0, 0), (20, 20), fov_size=explorer.camera_fov_size_um())
+    explorer.roi_manager.add_roi(roi)
+    explorer.roi_manager.select_roi(roi)
+    devices.core.deleteConfigGroup("Channel")
+
+    explorer.toolBar().scan_action.trigger()
+
+    assert "No Micro-Manager channel config group" in caplog.text
+    assert not devices.sequence_attempts and not devices.frames
+    assert not devices.daq.running()
+    assert not controller._stage_explorer_scratch_dirs
+    assert controller._opm_mda_thread is None
+    assert controller.opm_settings_widget.run_button.isEnabled()
 
 
 @pytest.mark.parametrize("failure_phase", ["suspend", "dispatch"])

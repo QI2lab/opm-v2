@@ -779,11 +779,7 @@ def _stage_explorer_scratch_output(controller: OPMAppController) -> AcquisitionS
         dir=scratch_parent,
         ignore_cleanup_errors=True,
     )
-    retained_dirs = getattr(controller, "_stage_explorer_scratch_dirs", None)
-    if retained_dirs is None:
-        retained_dirs = []
-        controller._stage_explorer_scratch_dirs = retained_dirs
-    retained_dirs.append(scratch_dir)
+    controller._stage_explorer_scratch_dirs.append(scratch_dir)
     return AcquisitionSettings(
         root_path=scratch_dir.name,
         format="scratch",
@@ -1786,16 +1782,17 @@ class OPMAppController:
         if viewers_manager is not None:
             viewers_manager._follow_acquisition = enabled
 
+    def _existing_stage_explorer(self) -> StageExplorer | None:
+        """Return the Explorer dock's widget without creating it."""
+        try:
+            return self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
+        except (KeyError, RuntimeError):
+            return None
+
     def _set_stage_explorer_frame_updates(self, enabled: bool) -> None:
         """Use the widget's idempotent MDA frame subscription property."""
-        try:
-            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
-        except (KeyError, RuntimeError):
-            return
-        if explorer is None:
-            return
-        _connect_stage_explorer_to_mda(explorer, self.mda_widget)
-        explorer.mda_frame_updates_enabled = enabled
+        if (explorer := self._configure_stage_explorer()) is not None:
+            explorer.mda_frame_updates_enabled = enabled
 
     def _set_stage_explorer_position_polling(self, enabled: bool) -> None:
         """Suspend Explorer's serial position queries during an OPM acquisition."""
@@ -1807,11 +1804,7 @@ class OPMAppController:
         elif self._stage_explorer_polling_was_enabled is not None:
             return
 
-        try:
-            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
-        except (KeyError, RuntimeError):
-            return
-        if explorer is None:
+        if (explorer := self._existing_stage_explorer()) is None:
             return
 
         if enabled:
@@ -1902,11 +1895,7 @@ class OPMAppController:
         live_action = self.win.get_action(CoreAction.TOGGLE_LIVE)
         live_action.setChecked(False)
         controls = [live_action, self.win.get_action(CoreAction.SNAP)]
-        try:
-            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
-        except KeyError:
-            pass
-        else:
+        if (explorer := self._existing_stage_explorer()) is not None:
             controls.append(explorer.toolBar().poll_stage_action)
         controls.extend(self.win.findChildren(OCToolBar))
         for key in (
@@ -2144,26 +2133,19 @@ class OPMAppController:
 
     def refresh_stage_explorer_footprint(self) -> None:
         """Refresh an existing Explorer without creating its dock implicitly."""
-        try:
-            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
-        except (KeyError, RuntimeError):
-            return
-        if explorer is not None:
-            _connect_stage_explorer_to_mda(explorer, self.mda_widget)
+        if (explorer := self._configure_stage_explorer()) is not None:
             _refresh_stage_explorer_display_footprint(explorer)
 
     def _schedule_stage_explorer_configuration(self, *_args: object) -> None:
         """Configure an Explorer after pymmcore-gui has created its dock."""
         QTimer.singleShot(0, self._configure_stage_explorer)
 
-    def _configure_stage_explorer(self) -> None:
-        """Attach OPM behavior through the public Stage Explorer API."""
-        try:
-            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
-        except (KeyError, RuntimeError):
-            return
+    def _configure_stage_explorer(self) -> StageExplorer | None:
+        """Attach OPM behavior and return the existing Explorer, if present."""
+        explorer = self._existing_stage_explorer()
         if explorer is not None:
             _connect_stage_explorer_to_mda(explorer, self.mda_widget)
+        return explorer
 
     def _on_live_controls_changed(self, *_args: object) -> None:
         """Do not let GUI property signals reconfigure an active MDA camera."""

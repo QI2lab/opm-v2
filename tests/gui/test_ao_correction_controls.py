@@ -80,14 +80,20 @@ def test_gui_mirror_selection_applies_correction(
     np.testing.assert_array_equal(mirror.current_voltage, current_voltage)
 
 
-def test_gui_reports_rejected_mirror_correction(ao_app, qtbot, caplog):
-    """Reject invalid actuator voltages without reporting a successful update."""
+@pytest.mark.parametrize("failure", ["voltage limits", "modal SDK"])
+def test_gui_reports_rejected_mirror_correction(ao_app, qtbot, caplog, failure):
+    """Reject invalid or failed device commands without reporting success."""
     controller, _ = ao_app
     mirror = controller.opm_ao_mirror
     combo = controller.opm_settings_widget.cmbx_ao_starting_correction
     combo.setCurrentText("last optimized")
     before = mirror.current_voltage.copy()
-    mirror.factory_flat_voltage[:] = 1.1
+    if failure == "voltage limits":
+        mirror.factory_flat_voltage[:] = 1.1
+    else:
+        mirror.modal_coeff.set_coefs_values.side_effect = OSError(
+            "WaveKit disconnected"
+        )
     caplog.clear()
 
     qtbot.keyClick(combo, Qt.Key.Key_Down)
