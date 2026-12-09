@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 from pathlib import Path
 from threading import Condition
 from time import monotonic
@@ -714,12 +713,14 @@ class OpmDataHandler:
             "y": pixel_size_um,
             "x": pixel_size_um,
         }
-        dimensions = [
-            dimension.model_copy(update={"scale": scales[dimension.name]})
-            if scales.get(dimension.name) is not None
-            else dimension
-            for dimension in dimensions
-        ]
+        for index, dimension in enumerate(dimensions):
+            scale = scales.get(dimension.name)
+            if scale is not None:
+                dimensions[index] = dimension.model_copy(update={"scale": scale})
+            elif dimension.name == "t" and dimension.count > 1:
+                # An affine scale cannot represent irregular or untimed frames.
+                # Keep the time index and measured per-frame elapsed times.
+                dimensions[index] = dimension.model_copy(update={"unit": None})
         settings = AcquisitionSettings(
             root_path=str(self.path),
             dimensions=dimensions,
@@ -842,19 +843,23 @@ class OpmDataHandler:
                     if daq.get(key) is not None:
                         return abs(float(daq[key]))
         if axis == "t":
-            times = sorted(
-                {
-                    float(event.min_start_time)
-                    for event in self._events
-                    if event.min_start_time is not None
-                }
-            )
-            if len(times) > 1:
-                return min(
-                    later - earlier
-                    for earlier, later in itertools.pairwise(times)
-                    if later > earlier
+            times = self._acquisition_metadata.get("planned_timepoint_starts_s")
+            if times is None:
+                times = sorted(
+                    {
+                        float(event.min_start_time)
+                        for event in self._events
+                        if event.min_start_time is not None
+                    }
                 )
+            if (
+                len(times) == self.index_sizes.get("t", 1)
+                and len(times) > 1
+                and None not in times
+            ):
+                intervals = np.diff(times)
+                if intervals[0] > 0 and np.allclose(intervals, intervals[0]):
+                    return float(intervals[0])
         return None
 
     def _flat_event_index(self, event: MDAEvent) -> int:

@@ -50,7 +50,14 @@ def test_stop_during_ao_dispatch_cancels_without_completing_history(
         return False
 
     monkeypatch.setattr("opm_v2.engine.opm_engine.run_ao_optimization", optimize)
-    assert engine.exec_event(create_ao_optimize_event(config)) == ()
+    assert (
+        engine.exec_event(
+            create_ao_optimize_event(
+                config, pixel_size_um=config["OPM"]["pixel_size_um"]
+            )
+        )
+        == ()
+    )
     core.mda.cancel.assert_called_once()
     history.complete.assert_not_called()
 
@@ -182,7 +189,9 @@ def test_ao_grid_passes_gui_integer_counts(
         },
     )
 
-    ao_data = create_ao_grid_event(config).action.data["AO"]
+    ao_data = create_ao_grid_event(
+        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+    ).action.data["AO"]
 
     assert ao_data["num_scan_positions"] == 2
     assert type(ao_data["num_scan_positions"]) is int
@@ -225,7 +234,9 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
             }
         },
     )
-    ao_dict = create_ao_grid_event(config).action.data["AO"]["ao_dict"]
+    ao_dict = create_ao_grid_event(
+        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+    ).action.data["AO"]["ao_dict"]
     stage_positions = [
         {
             "x": x,
@@ -376,7 +387,9 @@ def test_ao_grid_inherits_matching_coarse_grid_point_from_previous_z(
             }
         },
     )
-    ao_dict = create_ao_grid_event(config).action.data["AO"]["ao_dict"]
+    ao_dict = create_ao_grid_event(
+        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+    ).action.data["AO"]["ao_dict"]
     stage_positions = [
         {"x": x, "y": y, "z": 40.0}
         for x in (0.0, 10.0, 20.0, 30.0, 40.0)
@@ -540,7 +553,9 @@ def test_grid_uses_acquisition_correction_policy(
             }
         },
     )
-    ao_dict = create_ao_grid_event(config).action.data["AO"]["ao_dict"]
+    ao_dict = create_ao_grid_event(
+        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+    ).action.data["AO"]["ao_dict"]
     mirror = SimpleNamespace(
         current_coeffs=np.zeros(2),
         current_voltage=np.zeros(3),

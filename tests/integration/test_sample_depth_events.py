@@ -21,6 +21,48 @@ from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
 
 
 @pytest.mark.parametrize(
+    "mode,setup",
+    [
+        ("projection", setup_projection),
+        ("mirror", setup_mirrorscan),
+        ("stage", setup_stagescan),
+    ],
+)
+def test_native_absolute_z_bounds_keep_existing_slab_geometry(
+    mode,
+    setup,
+    demo_core,
+    workspace_tmp_path,
+    opm_config_factory,
+    simulated_acquisition_hardware,
+    split_events,
+):
+    """Keep the absolute-grid Z convention while refusing other native Z plans."""
+    config = opm_config_factory(mode=mode, camera_shape=(32, 16), scan_range_um=8)
+    events, handler = setup(
+        demo_core,
+        config,
+        MDASequence(
+            grid_plan=GridFromEdges(top=8, bottom=0, left=0, right=8),
+            z_plan={"top": 19, "bottom": 7, "step": 1},
+        ),
+        workspace_tmp_path / "absolute-z.ome.zarr",
+    )
+    try:
+        images, _ = split_events(events)
+        z_values = sorted({event.metadata["Stage"]["z_pos"] for event in images})
+        assert z_values[0] == 7
+        if mode == "projection":
+            assert z_values == [7]
+        elif mode == "stage":
+            assert z_values[-1] == 19 and len(z_values) > 1
+        else:
+            assert len(z_values) > 1 and z_values[-1] < 19
+    finally:
+        handler.close()
+
+
+@pytest.mark.parametrize(
     ("mode", "setup", "axis_order"),
     [
         ("projection", setup_projection, "pc"),

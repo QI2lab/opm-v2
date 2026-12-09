@@ -392,6 +392,10 @@ def test_unequal_exposures_are_rejected_before_hardware(
         ("no time plan", "requires an MDA Time plan"),
         ("timelapse fluidics", "Fluidics rounds require"),
         ("zero stage span", "Stage scan range is zero"),
+        ("relative grid Z", "Native MDA Z requires absolute top/bottom"),
+        ("relative stage Z", "Native MDA Z requires absolute top/bottom"),
+        ("literal Z", "Native MDA Z requires absolute top/bottom"),
+        ("competing depth", "OPM sample depth cannot be combined"),
     ],
 )
 def test_invalid_acquisition_refused_from_run_button(
@@ -409,7 +413,7 @@ def test_invalid_acquisition_refused_from_run_button(
         "timelapse"
         if case in {"no time plan", "timelapse fluidics"}
         else "stage"
-        if case == "zero stage span"
+        if case in {"zero stage span", "relative stage Z"}
         else "mirror"
     )
     active = () if case == "no channels" else (1,)
@@ -419,18 +423,36 @@ def test_invalid_acquisition_refused_from_run_button(
         channel_powers=tuple(0 if case == "zero power" else 25 for _ in active),
         channel_exposures_ms=(10,) * len(active),
         updates={
-            "acq_config": {"fluidics": "2" if case == "timelapse fluidics" else "none"}
+            "acq_config": {
+                "fluidics": "2" if case == "timelapse fluidics" else "none",
+                "Positions": {
+                    "sample_depth_end_um": 5 if case == "competing depth" else 0
+                },
+            }
         },
     )
     controller, _ = mock_app(config)
     devices = mock_microscope(controller)
     spatial = (
-        {"grid_plan": GridFromEdges(top=0, bottom=0, left=0, right=10)}
-        if mode == "stage"
+        {
+            "grid_plan": GridFromEdges(
+                top=0 if case == "zero stage span" else 4, bottom=0, left=0, right=10
+            )
+        }
+        if mode == "stage" or case in {"relative grid Z", "competing depth"}
         else {"stage_positions": [(0, 0, 0)]}
     )
     time_plan = None if case == "no time plan" else {"loops": 2, "interval": 0}
-    controller.mda_widget.setValue(MDASequence(**spatial, time_plan=time_plan))
+    z_plan = (
+        {"range": 4, "step": 2}
+        if case in {"relative grid Z", "relative stage Z", "competing depth"}
+        else {"top": 4, "bottom": 0, "step": 2}
+        if case == "literal Z"
+        else None
+    )
+    controller.mda_widget.setValue(
+        MDASequence(**spatial, time_plan=time_plan, z_plan=z_plan)
+    )
     controller.mda_widget.save_info.setValue(workspace_tmp_path / "invalid.ome.zarr")
     monkeypatch.setattr(
         QMessageBox, "information", lambda *_: QMessageBox.StandardButton.Yes

@@ -23,9 +23,9 @@ def test_alignment_refocus_gui_roundtrip_and_gating(
     widget.spbx_alignment_refocus.setValue(4)
     saved = json.loads(path.read_text())
     assert (
-        create_ao_optimize_event(saved).action.data["AO"][
-            "alignment_refocus_every_n_modes"
-        ]
+        create_ao_optimize_event(
+            saved, pixel_size_um=saved["OPM"]["pixel_size_um"]
+        ).action.data["AO"]["alignment_refocus_every_n_modes"]
         == 4
     )
     reopened = OPMSettingsV2(path)
@@ -38,9 +38,9 @@ def test_alignment_refocus_gui_roundtrip_and_gating(
         modified = json.loads(json.dumps(saved))
         modified["acq_config"]["AO"][key] = value
         assert (
-            create_ao_optimize_event(modified).action.data["AO"][
-                "alignment_refocus_every_n_modes"
-            ]
+            create_ao_optimize_event(
+                modified, pixel_size_um=modified["OPM"]["pixel_size_um"]
+            ).action.data["AO"]["alignment_refocus_every_n_modes"]
             == 0
         )
     reopened.cmbx_ao_mode.setCurrentText("none")

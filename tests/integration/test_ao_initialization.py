@@ -40,26 +40,26 @@ def test_ao_events_share_camera_and_illumination_settings(opm_config_factory, da
         mode="mirror",
         camera_shape=(32, 16),
         updates={
-            "OPM": {"pixel_size_um": 0.5},
+            "OPM": {"pixel_size_um": 0.25},
             "acq_config": {
                 "camera_roi": {"center_x": 80, "center_y": 100},
                 "AO": {
                     "daq_mode": daq_mode,
                     "image_mirror_range_um": 10,
-                    "exposure_ms": 23,
+                    "exposure_ms": 23.45,
                     "active_channel_id": "637nm",
                     "active_channel_power": 37,
                 },
             },
         },
     )
-    optimization = create_ao_optimize_event(config).action.data
-    grid = create_ao_grid_event(config).action.data
+    optimization = create_ao_optimize_event(config, pixel_size_um=0.5).action.data
+    grid = create_ao_grid_event(config, pixel_size_um=0.5).action.data
     assert (
         optimization["Camera"]
         == grid["Camera"]
         == {
-            "exposure_ms": 23,
+            "exposure_ms": 23.45,
             "camera_crop": [64, 92, 32, 16] if daq_mode == "2d" else [64, 90, 32, 20],
         }
     )
@@ -70,6 +70,7 @@ def test_ao_events_share_camera_and_illumination_settings(opm_config_factory, da
         ao_optimization_kwargs(optimization["AO"])
         == ao_optimization_kwargs(grid["AO"]["ao_dict"])
         == {
+            "exposure_ms": 23.45,
             "channel_states": [False, False, False, True, False],
             "metric_to_use": "DCT",
             "daq_mode": daq_mode,
@@ -101,7 +102,11 @@ def test_alignment_refocus_event_reaches_engine(opm_config_factory):
     with patch(
         "opm_v2.engine.opm_engine.run_ao_optimization", return_value=True
     ) as optimize:
-        engine.exec_event(create_ao_optimize_event(config))
+        engine.exec_event(
+            create_ao_optimize_event(
+                config, pixel_size_um=config["OPM"]["pixel_size_um"]
+            )
+        )
     assert optimize.call_args.kwargs["alignment_refocus_every_n_modes"] == 3
     assert optimize.call_args.kwargs["alignment_stage_name"] == "Alignment O3"
 
@@ -114,7 +119,10 @@ def test_logical_position_annotations_follow_depth_shift(opm_config_factory):
         for z in range(2)
         for x in (0, 100)
     ]
-    events = [create_ao_optimize_event(config) for _ in positions]
+    events = [
+        create_ao_optimize_event(config, pixel_size_um=config["OPM"]["pixel_size_um"])
+        for _ in positions
+    ]
     for idx, event in enumerate(events):
         event.action.data["AO"]["pos_idx"] = idx
     annotate_ao_positions(events, positions)
@@ -151,7 +159,9 @@ def test_engine_resets_chain_at_each_sequence_and_does_not_publish_failure(
         mirror.current_coeffs = kwargs["starting_mirror_coefficients"] + 1
         return True
 
-    event = create_ao_optimize_event(config)
+    event = create_ao_optimize_event(
+        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+    )
     with (
         patch.object(MDAEngine, "setup_sequence"),
         patch(
@@ -214,7 +224,9 @@ def test_per_position_dispatch_uses_matching_history(opm_config_factory, policy)
         for time_idx in range(2):
             for z_idx in range(2):
                 for position in range(2):
-                    event = create_ao_optimize_event(config)
+                    event = create_ao_optimize_event(
+                        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+                    )
                     event.action.data["AO"].update(
                         time_idx=time_idx,
                         z_idx=z_idx,

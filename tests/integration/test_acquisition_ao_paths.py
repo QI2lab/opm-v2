@@ -6,13 +6,22 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
-from tests._fixtures import run_saved_acquisition
-from useq import CustomAction, GridFromEdges, MDASequence
+from pymmcore_gui._qt.QtCore import Qt
+from pymmcore_gui._qt.QtWidgets import QMessageBox
+from tests._fixtures import run_saved_acquisition, wait_for_acquisition
+from useq import (
+    CustomAction,
+    GridFromEdges,
+    MDASequence,
+    MultiPhaseTimePlan,
+    TIntervalLoops,
+)
 
 from opm_v2.engine.opm_custom_events import (
     ACTION_AO_GRID,
     ACTION_AO_MIRROR_UPDATE,
     ACTION_AO_OPTIMIZE,
+    ACTION_FLUIDICS,
     ACTION_O2O3_AUTOFOCUS,
     ACTION_STAGE_MOVE,
 )
@@ -276,6 +285,9 @@ def test_ao_schedule_applies_the_saved_optical_correction(
     assert len(devices.frames) == len(recorder.events)
     for state, event in zip(devices.frames, recorder.events, strict=True):
         t, p = event.index["t"], event.index["p"]
+        if mode != "stage":
+            command = event.metadata["Stage"]["physical_stage_command_um"]
+            assert state.xyz_um == pytest.approx([command[a] for a in "xyz"], abs=0.1)
         correction_t = max(candidate for candidate in due if candidate <= t)
         correction_p = p if per_position or grid else 0
         _assert_correction(state, results[(correction_t, correction_p)], flat)
@@ -307,6 +319,277 @@ def test_ao_schedule_applies_the_saved_optical_correction(
     )
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()
     assert devices.drivers.shutter.device.State == "Closed"
+
+
+@pytest.mark.parametrize("schedule", ["grid at start", "grid at timepoints"])
+def test_mirror_restores_single_tile_and_rearms_after_focus(
+    schedule,
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    camera_frame_recorder,
+    read_tensorstore_array,
+):
+    """Grid movement and per-position autofocus must not relocate or stop imaging."""
+    ao = _ao_settings(schedule, "previous AO result")
+    ao.update(num_scan_positions=2, num_tile_positions=2)
+    controller, _ = mock_app(
+        opm_config_factory(
+            mode="mirror",
+            camera_shape=(32, 16),
+            scan_range_um=4,
+            updates={"acq_config": {"AO": ao, "o2o3_mode": "per xyz position"}},
+        )
+    )
+    devices = mock_microscope(controller)
+    _install_spatial_aberration(devices)
+    target = (20, 30, 5)
+    interval = 0 if schedule == "grid at start" else 0.01
+    started = run_saved_acquisition(
+        controller,
+        qtbot,
+        MDASequence(
+            stage_positions=[target], time_plan={"interval": interval, "loops": 2}
+        ),
+        workspace_tmp_path / "grid-tile.ome.zarr",
+    )
+    grids = [
+        event.action.data["AO"]
+        for event in started
+        if getattr(event.action, "name", None) == ACTION_AO_GRID
+        and not event.action.data["AO"]["apply_ao_map"]
+    ]
+    assert len(grids) == (1 if interval == 0 else 2)
+    assert all(len(grid["ao_stage_positions"]) == 4 for grid in grids)
+    for grid in grids:
+        assert any(
+            tuple(point[a] for a in "xyz") != target
+            for point in grid["ao_stage_positions"]
+        )
+        assert len(list(Path(grid["output_path"]).rglob("ao_results.zarr"))) == 4
+    assert devices.drivers.shutter.device.requests.count("Open") == 2
+    assert len(devices.frames) == 2 * 2 * 2  # two colors, planes, and timepoints
+    for frame in devices.frames:
+        assert frame.xyz_um == pytest.approx(target, abs=0.1)
+        assert frame.clocked and not frame.alignment_open
+    camera_frame_recorder.assert_matches_dataset(
+        controller.data_handler.path, read_tensorstore_array
+    )
+
+
+@pytest.mark.parametrize("mode", ["mirror", "timelapse"])
+def test_mixed_native_time_plan_optimizes_only_at_timed_boundaries(
+    mode,
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    camera_frame_recorder,
+    read_tensorstore_array,
+):
+    """Exercise both continuous and timed phases through the actual MDA widget."""
+    controller, _ = mock_app(
+        opm_config_factory(
+            mode=mode,
+            active_channels=(1,),
+            channel_powers=(25,),
+            channel_exposures_ms=(10,),
+            camera_shape=(32, 16),
+            scan_range_um=4,
+            updates={
+                "acq_config": {
+                    "AO": _ao_settings("at timepoints", "previous AO result"),
+                    "o2o3_mode": "per timepoint",
+                }
+            },
+        )
+    )
+    devices = mock_microscope(controller)
+    flat = _install_spatial_aberration(devices)
+    devices.core.setPosition(devices.o3, 1.2)
+    plan = MultiPhaseTimePlan(
+        phases=[
+            TIntervalLoops(interval=0, loops=3),
+            TIntervalLoops(interval=0.025, loops=3),
+        ]
+    )
+    started = run_saved_acquisition(
+        controller,
+        qtbot,
+        MDASequence(stage_positions=[(0, 20, 0)], time_plan=plan),
+        workspace_tmp_path / "mixed-time.ome.zarr",
+    )
+    payloads = [
+        event.action.data["AO"]
+        for event in started
+        if getattr(event.action, "name", None) == ACTION_AO_OPTIMIZE
+        and not event.action.data["AO"]["apply_existing"]
+    ]
+    due = (0, 3, 4)
+    planes = 2 if mode == "timelapse" else 1
+    assert [(p["scan_idx"], p["time_idx"]) for p in payloads] == [
+        (z, t) for z in range(planes) for t in due
+    ]
+    assert devices.drivers.shutter.device.requests.count("Open") == len(due) * planes
+    results = {
+        (p["scan_idx"], p["time_idx"]): zarr.open_group(
+            str(Path(p["output_path"]) / "ao_results.zarr"), mode="r"
+        )["optimal_coeffs"][-1]
+        for p in payloads
+    }
+    assert len(devices.frames) == 10
+    for frame, event in zip(devices.frames, camera_frame_recorder.events, strict=True):
+        z = event.index["z"] if mode == "timelapse" else 0
+        t = max(t for t in due if t <= event.index["t"])
+        _assert_correction(frame, results[z, t], flat)
+        assert frame.clocked and not frame.alignment_open
+    attrs = json.loads((controller.data_handler.path / "zarr.json").read_text())[
+        "attributes"
+    ]
+    assert attrs["opm_v2"]["configuration"]["planned_timepoint_starts_s"] == [
+        0,
+        None,
+        None,
+        0.025,
+        0.05,
+    ]
+    time_axis = next(
+        axis for axis in attrs["ome"]["multiscales"][0]["axes"] if axis["name"] == "t"
+    )
+    assert time_axis.get("unit") is None  # no fictitious uniform seconds per frame
+    assert all(
+        frame["delta_t"] >= 0 for frame in attrs["ome_writers"]["frame_metadata"]
+    )
+    camera_frame_recorder.assert_matches_dataset(
+        controller.data_handler.path, read_tensorstore_array
+    )
+
+
+def test_mirror_fluidics_rounds_are_independent_optimization_boundaries(
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    camera_frame_recorder,
+    read_tensorstore_array,
+    monkeypatch,
+):
+    controller, _ = mock_app(
+        opm_config_factory(
+            mode="mirror",
+            camera_shape=(32, 16),
+            scan_range_um=4,
+            updates={
+                "acq_config": {
+                    "AO": _ao_settings("grid at timepoints", "previous AO result"),
+                    "o2o3_mode": "per timepoint",
+                    "fluidics": "2",
+                }
+            },
+        )
+    )
+    devices = mock_microscope(controller)
+    _install_spatial_aberration(devices)
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *_: QMessageBox.StandardButton.Yes
+    )
+    started = run_saved_acquisition(
+        controller,
+        qtbot,
+        MDASequence(stage_positions=[(0, 0, 0)], time_plan={"interval": 0, "loops": 5}),
+        workspace_tmp_path / "fluidics-grid.ome.zarr",
+    )
+    actions = [
+        event.action for event in started if isinstance(event.action, CustomAction)
+    ]
+    assert [
+        a.data["AO"]["time_idx"]
+        for a in actions
+        if a.name == ACTION_AO_GRID and not a.data["AO"]["apply_ao_map"]
+    ] == [0, 1]
+    assert sum(a.name == ACTION_FLUIDICS for a in actions) == 1
+    assert devices.drivers.shutter.device.requests.count("Open") == 2
+    assert len(devices.drivers.boards) == 1 and devices.drivers.boards[0].pulses == 1
+    assert len(devices.frames) == 8
+    for frame in devices.frames:
+        assert frame.xyz_um == pytest.approx((0, 0, 0), abs=0.1)
+        assert frame.clocked and not frame.alignment_open
+    camera_frame_recorder.assert_matches_dataset(
+        controller.data_handler.path, read_tensorstore_array
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,schedule",
+    [
+        ("mirror", "optimize now"),
+        ("mirror", "once at start"),
+        ("stage", "grid at start"),
+        ("projection", "grid at start"),
+        ("timelapse", "at xyz position"),
+    ],
+)
+def test_ao_uses_active_camera_calibration_and_fractional_exposure(
+    mode,
+    schedule,
+    demo_core,
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+):
+    demo_core.setPixelSizeUm(demo_core.getCurrentPixelSizeConfig(), 0.5)
+    ao = _ao_settings(schedule, "use starting correction")
+    ao.update(daq_mode="projection", image_mirror_range_um=10, num_tile_positions=1)
+    controller, _ = mock_app(
+        opm_config_factory(
+            mode=mode,
+            camera_shape=(32, 16),
+            scan_range_um=8 if mode == "projection" else 4,
+            updates={"OPM": {"pixel_size_um": 0.25}, "acq_config": {"AO": ao}},
+        )
+    )
+    devices = mock_microscope(controller)
+    devices.core.setPosition(devices.o3, devices.focus_um)
+    _install_spatial_aberration(devices)
+    settings = controller.opm_settings_widget
+    settings.spbx_ao_exposure.setValue(23.45)
+    assert settings.value()["acq_config"]["AO"]["exposure_ms"] == 23.45
+    if schedule == "optimize now":
+        controller.mda_widget.save_info.setChecked(False)
+        with wait_for_acquisition(controller, qtbot):
+            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+        assert devices.core.mda.status.finish_reason.name == "COMPLETED"
+    else:
+        spatial = (
+            {"grid_plan": GridFromEdges(top=4, bottom=0, left=0, right=0)}
+            if mode == "stage"
+            else {"stage_positions": [(0, 0, 0)]}
+        )
+        run_saved_acquisition(
+            controller,
+            qtbot,
+            MDASequence(**spatial, time_plan={"interval": 0, "loops": 1}),
+            workspace_tmp_path / "ao-calibration.ome.zarr",
+        )
+    imaging = {id(state) for state in devices.frames}
+    measurements = [state for state in devices.measurements if id(state) not in imaging]
+    assert measurements
+    assert all(
+        state.roi[2:] == (32, 20) and state.exposure_ms == 23.45
+        for state in measurements
+    )
+    results = list(workspace_tmp_path.rglob("ao_results.zarr"))
+    assert results
+    for result in results:
+        assert (
+            zarr.open_group(str(result), mode="r").attrs["channel_exposure_ms"] == 23.45
+        )
 
 
 @pytest.mark.parametrize(

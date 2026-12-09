@@ -100,8 +100,12 @@ def test_optimize_now_reserves_its_own_result_directory(
     config = opm_config_factory(
         mode="mirror", updates={"acq_config": {"AO": {"ao_mode": "optimize now"}}}
     )
-    (first,), _ = setup_optimizenow(config)
-    (second,), _ = setup_optimizenow(config)
+    (first,), _ = setup_optimizenow(
+        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+    )
+    (second,), _ = setup_optimizenow(
+        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+    )
     directories = [
         Path(event.action.data["AO"]["output_path"]) for event in (first, second)
     ]

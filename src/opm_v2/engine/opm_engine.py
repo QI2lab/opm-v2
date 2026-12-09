@@ -1354,7 +1354,6 @@ class OPMEngineV2(MDAEngine):
                         daq=self.opmDAQ,
                         stop_requested=self._ao_stop_requested,
                         **history.initializer(**context),
-                        exposure_ms=float(data_dict["Camera"]["exposure_ms"]),
                         **ao_optimization_kwargs(ao),
                         alignment_stage_name=ao["alignment_stage_name"],
                         alignment_refocus_every_n_modes=ao[

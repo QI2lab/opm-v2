@@ -2612,7 +2612,9 @@ class OPMAppController:
             acquisition can be built.
         """
         if optimize_now:
-            return setup_optimizenow(self.config)
+            return setup_optimizenow(
+                self.config, pixel_size_um=float(self.mmc.getPixelSizeUm())
+            )
 
         if not output:
             return None, None

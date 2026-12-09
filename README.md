@@ -72,11 +72,16 @@ correction and its mirror reference. **AO mode** controls when optimization runs
 Each acquisition starts a new correction history. Changing **Sequential
 correction** does not move the mirror.
 
-Zero-interval mirror and timelapse image series run per-timepoint AO and O2–O3
-autofocus at the start instead of interrupting the image block. With a nonzero
-interval, timelapse runs them at each timepoint of the current mirror plane.
-Timelapse grid modes optimize per position; fluidics rounds require projection,
-mirror, or stage mode.
+Native useq interval, duration, and multiphase time plans retain their start
+times. Mirror and timelapse run per-timepoint AO and O2–O3 autofocus only at
+timed boundaries, or at the start of a wholly zero-interval series. Timelapse
+holds each mirror plane throughout its time series; its grid modes optimize per
+position. Fluidics rounds are separate acquisition blocks and require projection,
+mirror, or stage mode. Irregular or untimed series store planned boundaries and
+measured frame times rather than a uniform time-scale calibration.
+
+AO projection ROIs use the active Micro-Manager pixel calibration. The camera
+and AO feedback use the same exposure, including fractional milliseconds.
 
 **AO Metric Accept** controls valid fitted updates:
 
@@ -135,6 +140,11 @@ Projection, mirror, timelapse, and stage scans support polygons. Stage mode acce
 one region per acquisition and keeps full scan segments that intersect it.
 Stage Explorer's **Scan** action supports polygon previews. See
 [AO grid geometry](docs/ao_grid_geometry.md) for grid placement and tile assignment.
+
+Native Z bounds are supported only as absolute top/bottom bounds of a top-level
+grid. Use OPM sample-depth settings for positions, exported regions, or relative
+depths; do not combine the two depth plans. Projection uses the native bottom
+plane; use OPM depth settings for additional slabs.
 
 ## Laser channels
 

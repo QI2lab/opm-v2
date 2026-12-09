@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from numpy.typing import NDArray
+    from useq import AnyTimePlan
 
 
 from copy import deepcopy
@@ -389,7 +390,6 @@ def parse_mda_position_plan(
 def stage_positions_from_position_plan(
     spatial_items: Sequence[SpatialItem],
     *,
-    mda_z_plan: dict | None,
     opm_mode: str,
     camera_crop_x: int,
     camera_crop_y: int,
@@ -408,8 +408,6 @@ def stage_positions_from_position_plan(
     ----------
     spatial_items : Sequence[SpatialItem]
         Parsed literal positions and Stage Explorer regions in table order.
-    mda_z_plan : dict or None
-        Top-level useq Z plan; incompatible with exported regions.
     opm_mode : str
         Projection or mirror-like acquisition mode.
     camera_crop_x, camera_crop_y : int
@@ -429,20 +427,7 @@ def stage_positions_from_position_plan(
     -------
     list[dict[str, float]]
         Physical XYZ stage positions for the OPM event builders.
-
-    Raises
-    ------
-    ValueError
-        If Stage Explorer regions are combined with a top-level Z plan.
     """
-    if mda_z_plan is not None and any(
-        isinstance(item, StageExplorerRegion) for item in spatial_items
-    ):
-        raise ValueError(
-            "A top-level MDA Z plan cannot be combined with Stage Explorer ROI "
-            "regions. Export regions at the required Z position or disable the Z tab."
-        )
-
     stage_positions: list[dict[str, float]] = []
     for item in spatial_items:
         if isinstance(item, LiteralStagePosition):
@@ -803,8 +788,8 @@ def get_sequence_plans(sequence: MDASequence) -> dict:
     Returns
     -------
     dict
-        Serialized grid, time, and Z plans plus parsed spatial items. A top-level
-        absolute grid excludes synthetic positions.
+        Serialized grid and Z plans, native time plan, and parsed spatial items.
+        A top-level absolute grid excludes synthetic positions.
 
     Raises
     ------
@@ -824,16 +809,50 @@ def get_sequence_plans(sequence: MDASequence) -> dict:
             name: plan.model_dump(mode="json") if plan is not None else None
             for name, plan in (
                 ("grid", sequence.grid_plan),
-                ("time", sequence.time_plan),
                 ("z", sequence.z_plan),
             )
         },
+        "time": sequence.time_plan,
         # An absolute grid owns XY. MDAWidget may supply a synthetic position
         # with only Z populated when its Positions tab is unchecked.
         "positions": []
         if sequence.grid_plan is not None
         else parse_mda_position_plan(sequence.stage_positions),
     }
+
+
+def _validate_native_z_plan(config: dict, plans: dict) -> None:
+    """Reject native Z plans without a defined OPM depth-slab interpretation.
+
+    Parameters
+    ----------
+    config : dict
+        Acquisition configuration containing the OPM depth controls.
+    plans : dict
+        Parsed native MDA plans.
+
+    Raises
+    ------
+    ValueError
+        If native Z conflicts with OPM depth or lacks absolute grid bounds.
+    """
+    z_plan = plans["z"]
+    if z_plan is None:
+        return
+    depth = config["acq_config"]["Positions"]
+    if not (
+        np.isclose(depth["sample_depth_start_um"], 0.0)
+        and np.isclose(depth["sample_depth_end_um"], 0.0)
+    ):
+        raise ValueError(
+            "OPM sample depth cannot be combined with the native MDA Z plan. "
+            "Disable the MDA Z tab and set depth in OPM Settings."
+        )
+    if plans["grid"] is None or not {"top", "bottom"} <= z_plan.keys():
+        raise ValueError(
+            "Native MDA Z requires absolute top/bottom bounds and a top-level grid. "
+            "For positions, exported ROIs or relative depths, use OPM sample-depth settings."
+        )
 
 
 def _resolve_image_positions(
@@ -873,7 +892,6 @@ def _resolve_image_positions(
     mode = acq["opm_mode"]
     kwargs = {
         "opm_mode": "mirror" if mode == "timelapse" else mode,
-        "mda_z_plan": plans["z"],
         "camera_crop_x": camera_crop_x,
         "camera_crop_y": camera_crop_y,
         "scan_range_um": float(acq["DAQ"]["scan_range_um"]),
@@ -890,7 +908,9 @@ def _resolve_image_positions(
         "mmc": mmc,
     }
     if plans["grid"] is not None:
-        stage_positions = stage_positions_from_grid(plans["grid"], **kwargs)
+        stage_positions = stage_positions_from_grid(
+            plans["grid"], mda_z_plan=plans["z"], **kwargs
+        )
     elif current_position is not None:
         stage_positions = [dict(current_position)]
     else:
@@ -902,7 +922,6 @@ def _resolve_image_positions(
         config=config,
         camera_crop_y=camera_crop_y,
         pixel_size_um=pixel_size_um,
-        mda_z_plan=plans["z"],
     )
 
 
@@ -953,29 +972,37 @@ def _resolve_image_spatial_plan(
 
 
 def _timepoint_plan(
-    time_plan: dict | None, fluidics_mode: str, *, default_interval: float = 0
-) -> tuple[int, float]:
-    """Fluidics rounds replace the native time plan when selected.
+    time_plan: AnyTimePlan | None, fluidics_mode: str, *, default_timed: bool = False
+) -> tuple[float | None, ...]:
+    """Resolve native absolute start times and continuous image blocks.
 
     Parameters
     ----------
-    time_plan : dict or None
-        Serialized native useq interval and loop count.
+    time_plan : AnyTimePlan or None
+        Native useq interval, duration, or multiphase plan.
     fluidics_mode : str
         None-equivalent 'none' or number of fluidics rounds.
-    default_interval : float
-        Interval in seconds when the native Time tab is inactive.
+    default_timed : bool
+        Whether a single acquisition without a Time plan has a timer.
 
     Returns
     -------
-    tuple[int, float]
-        Effective loop count and interval in seconds.
+    tuple[float or None, ...]
+        One start time in seconds per timepoint. None denotes a continuation
+        without a timed boundary, or a fluidics round controlled externally.
     """
     if fluidics_mode != "none":
-        return int(fluidics_mode), 0
-    if time_plan is not None:
-        return time_plan["loops"], time_plan["interval"]
-    return 1, default_interval
+        return (None,) * int(fluidics_mode)
+    if time_plan is None:
+        return (0.0 if default_timed else None,)
+    starts = tuple(time_plan)
+    phases = getattr(time_plan, "phases", (time_plan,))
+    if not any(phase.interval.total_seconds() > 0 for phase in phases):
+        return (None,) * len(starts)
+    return tuple(
+        start if index == 0 or start > starts[index - 1] else None
+        for index, start in enumerate(starts)
+    )
 
 
 def _continuous_optimization_modes(ao_mode: str, o2o3_mode: str) -> tuple[str, str]:
@@ -1008,7 +1035,6 @@ def apply_opm_sample_depth_plan(
     config: dict,
     camera_crop_y: int,
     pixel_size_um: float,
-    mda_z_plan: dict | None,
 ) -> tuple[list[dict[str, float]], NDArray[np.float64]]:
     """Expand physical positions over coverslip-relative sample depths.
 
@@ -1026,8 +1052,6 @@ def apply_opm_sample_depth_plan(
         Camera height in pixels determining axial support.
     pixel_size_um : float
         Sample-plane pixel size in micrometers.
-    mda_z_plan : dict or None
-        Native Z plan; mutually exclusive with nonzero OPM depth settings.
 
     Returns
     -------
@@ -1037,7 +1061,7 @@ def apply_opm_sample_depth_plan(
     Raises
     ------
     ValueError
-        If depth settings are invalid or conflict with a native MDA Z plan.
+        If depth settings are invalid.
     """
     positions_config = config["acq_config"]["Positions"]
     depth_start_um = float(positions_config["sample_depth_start_um"])
@@ -1045,12 +1069,6 @@ def apply_opm_sample_depth_plan(
     depth_plan_active = not (
         np.isclose(depth_start_um, 0.0) and np.isclose(depth_end_um, 0.0)
     )
-    if depth_plan_active and mda_z_plan is not None:
-        raise ValueError(
-            "OPM sample depth cannot be combined with the native MDA Z plan. "
-            "Disable the MDA Z tab and set depth in OPM Settings."
-        )
-
     _scan_extent_um, axial_footprint_um = oblique_camera_extents_um(
         int(camera_crop_y), float(pixel_size_um), float(config["OPM"]["angle_deg"])
     )
@@ -1294,6 +1312,7 @@ def _finish_image_plan(
     stage_positions: list[dict],
     config: dict,
     spatial_plan: dict,
+    timepoints: Sequence[float | None],
     pixel_size_um: float,
     acquisition_order: tuple[str, ...] | None = None,
     max_time_chunk_size: int = 1,
@@ -1315,6 +1334,8 @@ def _finish_image_plan(
         Acquisition configuration snapshot.
     spatial_plan : dict
         Resolved spatial-plan metadata saved with the data.
+    timepoints : sequence of float or None
+        Resolved runner timing boundaries in seconds.
     pixel_size_um : float
         Physical camera pixel size in micrometers.
     acquisition_order : tuple[str, ...] or None
@@ -1352,7 +1373,11 @@ def _finish_image_plan(
         acquisition_order=acquisition_order,
         delete_existing=True,
         events=events,
-        acquisition_metadata={**config, "resolved_spatial_plan": spatial_plan},
+        acquisition_metadata={
+            **config,
+            "resolved_spatial_plan": spatial_plan,
+            "planned_timepoint_starts_s": list(timepoints),
+        },
         max_time_chunk_size=max_time_chunk_size,
         time_chunk_concurrency=time_chunk_concurrency,
         live_manifest=manifest,
@@ -1364,8 +1389,7 @@ def _finish_image_plan(
 def apply_timepoint_timing(
     events: list[MDAEvent],
     start_index: int,
-    time_index: int,
-    interval_s: float,
+    start_time: float | None,
     *,
     reset_event_timer: bool = False,
 ) -> None:
@@ -1377,18 +1401,16 @@ def apply_timepoint_timing(
         Event list containing the completed timepoint.
     start_index : int
         Index at which the timepoint's events begin.
-    time_index : int
-        Zero-based timepoint index.
-    interval_s : float
-        Requested interval between timepoints in seconds.
+    start_time : float or None
+        Native absolute start in seconds, or no timed boundary.
     reset_event_timer : bool
         Whether this event starts a new independent timing series.
     """
     if start_index >= len(events):
         return
     update: dict[str, object] = {}
-    if interval_s > 0:
-        update["min_start_time"] = float(time_index) * float(interval_s)
+    if start_time is not None:
+        update["min_start_time"] = start_time
     if reset_event_timer:
         update["reset_event_timer"] = True
     if update:
@@ -1398,7 +1420,7 @@ def apply_timepoint_timing(
 class AOEventScheduler:
     """Schedule AO, focus, and position setup for spatial acquisitions."""
 
-    def __init__(self, config: dict, output: Path) -> None:
+    def __init__(self, config: dict, output: Path, *, pixel_size_um: float) -> None:
         """Initialize the AO schedule and its reusable event template.
 
         Parameters
@@ -1407,6 +1429,8 @@ class AOEventScheduler:
             Acquisition configuration, including AO mode and timepoint cadence.
         output : Path
             Acquisition data path; AO results use a sibling directory.
+        pixel_size_um : float
+            Active camera pixel calibration in micrometers.
         """
         self.ao_mode = config["acq_config"]["AO"]["ao_mode"]
         self._projection = config["acq_config"]["opm_mode"] == "projection"
@@ -1433,7 +1457,7 @@ class AOEventScheduler:
         self.output_dir /= dirname
         self.output_dir.mkdir(exist_ok=True)
         factory = create_ao_grid_event if grid else create_ao_optimize_event
-        self._event = factory(config, self.output_dir)
+        self._event = factory(config, self.output_dir, pixel_size_um=pixel_size_um)
 
     def set_positions(
         self, stage_positions: list[dict], geometry: dict, config: dict
@@ -1513,10 +1537,11 @@ class AOEventScheduler:
         *,
         time_idx: int,
         n_time_steps: int,
-        time_interval: float,
+        start_time: float | None,
+        timepoint_due: bool,
         fluidics_mode: str,
         o2o3_mode: str,
-    ) -> None:
+    ) -> bool:
         """Schedule each timepoint's setup in physical command order.
 
         Parameters
@@ -1527,11 +1552,19 @@ class AOEventScheduler:
             Prepared O2-O3 action when focus is enabled.
         time_idx, n_time_steps : int
             Current zero-based timepoint and total count.
-        time_interval : float
-            Native interval in seconds.
+        start_time : float or None
+            Native timed boundary, in seconds.
+        timepoint_due : bool
+            Whether this timepoint permits new timed AO and focus measurements.
         fluidics_mode, o2o3_mode : str
             Effective fluidics and autofocus schedules.
+
+        Returns
+        -------
+        bool
+            Whether a global AO map was scheduled before the imaging tiles.
         """
+        measured = False
         if fluidics_mode != "none" and time_idx != 0:
             events.append(create_fluidics_event(n_time_steps, time_idx))
         if time_idx == 0:
@@ -1543,32 +1576,41 @@ class AOEventScheduler:
             if self._projection and self.ao_mode == "once at start":
                 middle_position = self._stage_positions[len(self._stage_positions) // 2]
                 events.append(create_stage_event(middle_position))
-            self.append_start(events)
+            measured = self.append_start(events)
             if self._projection:
                 events.append(create_stage_event(first_position))
-        if o2o3_mode == "per timepoint":
-            events.append(autofocus_event)
-        self.append_timepoint_event(events, time_idx)
-        if self.ao_mode == "none" and (self._projection or time_interval > 0):
+        if timepoint_due:
+            if o2o3_mode == "per timepoint":
+                events.append(autofocus_event)
+            measured = self.append_timepoint_event(events, time_idx) or measured
+        if self.ao_mode == "none" and (self._projection or start_time is not None):
             coeffs = (
                 self._starting_coeffs
                 if self._projection
                 else AOMirror.instance().current_coeffs
             )
             events.append(create_ao_mirror_update_event(mirror_coeffs=coeffs.copy()))
+        return "grid" in self.ao_mode and measured
 
-    def append_start(self, events: list[MDAEvent]) -> None:
+    def append_start(self, events: list[MDAEvent]) -> bool:
         """Append a single starting optimization unless mapping per Z level.
 
         Parameters
         ----------
         events : list[MDAEvent]
             Event list extended in place.
+
+        Returns
+        -------
+        bool
+            Whether a measurement was appended.
         """
         if self.ao_mode in ("once at start", "grid at start") and not self._z_groups:
             events.append(self._measurement_event(self._single_grid_plan))
+            return True
+        return False
 
-    def append_timepoint_event(self, events: list[MDAEvent], time_idx: int) -> None:
+    def append_timepoint_event(self, events: list[MDAEvent], time_idx: int) -> bool:
         """Append an optimization at the configured timepoint cadence.
 
         Parameters
@@ -1577,13 +1619,18 @@ class AOEventScheduler:
             Event list extended in place.
         time_idx : int
             Zero-based timepoint used for cadence and result directory.
+
+        Returns
+        -------
+        bool
+            Whether a measurement was appended.
         """
         if (
             self.ao_mode not in ("at timepoints", "grid at timepoints")
             or self._z_groups
             or time_idx % self._interval
         ):
-            return
+            return False
         grid = "grid" in self.ao_mode
         if self._projection:
             suffix = "grid_results" if grid else "results"
@@ -1596,9 +1643,15 @@ class AOEventScheduler:
                 self._single_grid_plan, output_path=directory, time_idx=time_idx
             )
         )
+        return True
 
     def append_grid_for_position(
-        self, events: list[MDAEvent], time_idx: int, pos_idx: int
+        self,
+        events: list[MDAEvent],
+        time_idx: int,
+        pos_idx: int,
+        *,
+        timepoint_due: bool,
     ) -> bool:
         """Map the current Z level at its first position when due.
 
@@ -1608,6 +1661,8 @@ class AOEventScheduler:
             Event list extended in place.
         time_idx, pos_idx : int
             Zero-based timepoint and global physical position index.
+        timepoint_due : bool
+            Whether the timepoint permits a new grid measurement.
 
         Returns
         -------
@@ -1618,7 +1673,9 @@ class AOEventScheduler:
             return False
         if self.ao_mode == "grid at start" and time_idx != 0:
             return False
-        if self.ao_mode == "grid at timepoints" and time_idx % self._interval:
+        if self.ao_mode == "grid at timepoints" and (
+            not timepoint_due or time_idx % self._interval
+        ):
             return False
         z_idx, plan = self._z_groups[pos_idx]
         directory = self.output_dir / f"time_{time_idx}_z_{z_idx}_ao_grid_results"
@@ -1916,6 +1973,8 @@ def _configured_autofocus_event(config: dict) -> MDAEvent:
 
 def setup_optimizenow(
     config: dict,
+    *,
+    pixel_size_um: float,
 ) -> tuple[list[MDAEvent], None]:
     """Build immediate AO optimization or O2/O3 autofocus events.
 
@@ -1923,6 +1982,8 @@ def setup_optimizenow(
     ----------
     config : dict
         OPM configuration snapshot, including the AO output directory.
+    pixel_size_um : float
+        Active camera pixel calibration in micrometers.
 
     Returns
     -------
@@ -1943,7 +2004,9 @@ def setup_optimizenow(
         ao_output_path = create_run_directory(
             Path(acq_config["AO"]["save_dir_path"]), "ao_optimizeNOW"
         )
-        ao_optimize_event = create_ao_optimize_event(config, ao_output_path)
+        ao_optimize_event = create_ao_optimize_event(
+            config, ao_output_path, pixel_size_um=pixel_size_um
+        )
         opm_events.append(ao_optimize_event)
         _annotate_acquisition_start(opm_events, ao_output_path, 1)
 
@@ -1994,6 +2057,7 @@ def setup_timelapse(
 
     camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
+    pixel_size_um = float(mmc.getPixelSizeUm())
 
     # Get channel and camera metadata settings
     channel_plan = get_channel_plan(config, "DAQ")
@@ -2021,15 +2085,16 @@ def setup_timelapse(
     n_scan_steps = mirror_voltages.size
 
     sequence_plans = get_sequence_plans(sequence)
+    _validate_native_z_plan(config, sequence_plans)
     mda_grid_plan = sequence_plans["grid"]
     spatial_items = sequence_plans["positions"]
     mda_time_plan = sequence_plans["time"]
 
     if mda_time_plan is None:
         raise ValueError("Timelapse mode requires an MDA Time plan")
-    n_time_steps = mda_time_plan["loops"]
-    time_interval = float(mda_time_plan["interval"])
-    if time_interval == 0:
+    timepoints = _timepoint_plan(mda_time_plan, "none")
+    n_time_steps = len(timepoints)
+    if all(start is None for start in timepoints):
         ao_mode, o2o3_mode = _continuous_optimization_modes(ao_mode, o2o3_mode)
 
     # Create custom events
@@ -2063,9 +2128,13 @@ def setup_timelapse(
         ao_root_dir.mkdir(exist_ok=True)
 
     # estimate the timeloop duration
-    estimated_loop_duration_s = (
-        (sum(active_channel_exps) / 1000.0) * n_time_steps + 1.0  # daq start/stop
-    )
+    exposure_cycle_s = sum(active_channel_exps) / 1000.0
+    estimated_loop_duration_s = 0.0
+    for start in timepoints:
+        estimated_loop_duration_s = (
+            max(estimated_loop_duration_s, start or 0.0) + exposure_cycle_s
+        )
+    estimated_loop_duration_s += 1.0  # DAQ start/stop
 
     # If the timelapse loop is longer tan 6 hours,
     # include a AO mirror update in the middle of the loop
@@ -2089,7 +2158,7 @@ def setup_timelapse(
         sequence_plans,
         camera_crop_x,
         camera_crop_y,
-        float(mmc.getPixelSizeUm()),
+        pixel_size_um,
         current_position=current_stage_position,
     )
     if not stage_positions:
@@ -2122,7 +2191,9 @@ def setup_timelapse(
     )
     if ao_mode == "once at start":
         current_ao_dir = ao_root_dir / Path("start_ao_optimize")
-        current_ao_event = create_ao_optimize_event(config, current_ao_dir)
+        current_ao_event = create_ao_optimize_event(
+            config, current_ao_dir, pixel_size_um=pixel_size_um
+        )
         opm_events.append(current_ao_event)
         ao_mirror_update = current_ao_event.model_copy(deep=True)
         ao_mirror_update.action.data["AO"]["apply_existing"] = True
@@ -2157,18 +2228,22 @@ def setup_timelapse(
             for time_idx in trange(n_time_steps, desc="Timepoints:", leave=False):
                 timepoint_start_index = len(opm_events)
                 first = time_idx == 0
-                if o2o3_mode == "per timepoint" or (
+                start_time = timepoints[time_idx]
+                timepoint_due = first or start_time is not None
+                if (o2o3_mode == "per timepoint" and timepoint_due) or (
                     first and o2o3_mode == "per xyz position"
                 ):
                     opm_events.append(o2o3_event)
-                if ao_mode == "at timepoints" or (
+                if (ao_mode == "at timepoints" and timepoint_due) or (
                     first and ao_mode == "at xyz position"
                 ):
-                    dirname = f"stage_pos_{pos_idx}_scan_pos_{scan_idx}"
+                    dirname = f"p{pos_idx}_z{scan_idx}"
                     if ao_mode == "at timepoints":
-                        dirname += f"_time_{time_idx}"
+                        dirname += f"_t{time_idx}"
                     current_ao_event = create_ao_optimize_event(
-                        config, ao_root_dir / f"{dirname}_ao_optimize"
+                        config,
+                        ao_root_dir / dirname,
+                        pixel_size_um=pixel_size_um,
                     )
                     current_ao_event.action.data["AO"].update(
                         pos_idx=int(pos_idx),
@@ -2182,7 +2257,7 @@ def setup_timelapse(
                     update_ao_mirror_mid_loop and time_idx == n_time_steps // 2
                 ):
                     opm_events.append(ao_mirror_update.model_copy(deep=True))
-                if first or timed_setup:
+                if first or (timed_setup and timepoint_due):
                     opm_events.append(daq_event)
                 if first and not timed_setup:
                     # Static setup is outside the timed series; start its clock
@@ -2204,8 +2279,7 @@ def setup_timelapse(
                 apply_timepoint_timing(
                     opm_events,
                     timepoint_start_index,
-                    time_idx,
-                    time_interval,
+                    start_time,
                     reset_event_timer=time_idx == 0,
                 )
 
@@ -2224,8 +2298,9 @@ def setup_timelapse(
         stage_positions=stage_positions,
         config=config,
         spatial_plan=spatial_plan,
+        timepoints=timepoints,
         max_time_chunk_size=16,
-        pixel_size_um=float(mmc.getPixelSizeUm()),
+        pixel_size_um=pixel_size_um,
     )
 
 
@@ -2343,6 +2418,7 @@ def _setup_image_scan(
     n_active_channels = channel_plan["active_count"]
     camera_conversion = get_camera_conversion(mmc, config)
     sequence_plans = get_sequence_plans(sequence)
+    _validate_native_z_plan(config, sequence_plans)
     daq_event = _imaging_daq_event(
         scan_mode,
         config,
@@ -2353,12 +2429,17 @@ def _setup_image_scan(
     )
 
     o2o3_event = _configured_autofocus_event(config) if o2o3_mode != "none" else None
-    n_time_steps, time_interval = _timepoint_plan(
+    timepoints = _timepoint_plan(
         sequence_plans["time"],
         fluidics_mode,
-        default_interval=0 if projection else 1,
+        default_timed=not projection,
     )
-    if not projection and time_interval == 0:
+    n_time_steps = len(timepoints)
+    if (
+        not projection
+        and fluidics_mode == "none"
+        and all(start is None for start in timepoints)
+    ):
         ao_mode, o2o3_mode = _continuous_optimization_modes(ao_mode, o2o3_mode)
 
     stage_positions, sample_depths_um, spatial_geometry = _resolve_image_spatial_plan(
@@ -2370,7 +2451,7 @@ def _setup_image_scan(
         pixel_size_um,
     )
     n_stage_positions = len(stage_positions)
-    ao_scheduler = AOEventScheduler(config, output)
+    ao_scheduler = AOEventScheduler(config, output, pixel_size_um=pixel_size_um)
     ao_scheduler.ao_mode = ao_mode
     ao_grid_plans = ao_scheduler.set_positions(
         stage_positions, spatial_geometry, config
@@ -2384,7 +2465,7 @@ def _setup_image_scan(
 
     debug(
         f"{scan_mode.upper()} ACQUISITION SETTINGS",
-        f"timepoints / interval: {n_time_steps} / {time_interval}",
+        f"timepoints: {n_time_steps}",
         f"stage positions: {n_stage_positions}",
         f"sample depth levels (um): {sample_depths_um.tolist()}",
         f"active channels: {n_active_channels}",
@@ -2398,33 +2479,39 @@ def _setup_image_scan(
     opm_events: list[MDAEvent] = []
     for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
         timepoint_start_index = len(opm_events)
-        ao_scheduler.append_timepoint_setup(
+        start_time = timepoints[time_idx]
+        timepoint_due = projection or fluidics_mode != "none" or start_time is not None
+        ran_global_grid = ao_scheduler.append_timepoint_setup(
             opm_events,
             o2o3_event,
             time_idx=time_idx,
             n_time_steps=n_time_steps,
-            time_interval=time_interval,
+            start_time=start_time,
+            timepoint_due=timepoint_due,
             fluidics_mode=fluidics_mode,
             o2o3_mode=o2o3_mode,
         )
         for pos_idx, position in enumerate(stage_positions):
             ran_z_grid = ao_scheduler.append_grid_for_position(
-                opm_events, time_idx, pos_idx
+                opm_events, time_idx, pos_idx, timepoint_due=timepoint_due
             )
             if (
                 projection
                 or (n_stage_positions > 1 and (time_idx > 0 or pos_idx > 0))
                 or ran_z_grid
+                or (pos_idx == 0 and ran_global_grid)
             ):
                 opm_events.append(create_stage_event(position))
+            position_focus = o2o3_event if o2o3_mode == "per xyz position" else None
             ao_scheduler.append_position_setup(
                 opm_events,
                 time_idx,
                 pos_idx,
-                o2o3_event if o2o3_mode == "per xyz position" else None,
+                position_focus,
             )
-            # Projection always re-arms; continuous mirror scans reuse the waveform.
-            if projection or time_idx == 0 or time_interval != 0:
+            # Reuse the waveform only while no timed setup or local focus
+            # operation has stopped or reconfigured it.
+            if time_idx == 0 or timepoint_due or position_focus is not None:
                 opm_events.append(daq_event.model_copy(deep=True))
             index = {"t": time_idx, "p": pos_idx}
             for scan_idx in range(n_scan_steps):
@@ -2441,9 +2528,7 @@ def _setup_image_scan(
                         mirror_step=scan_step_um,
                     )
                 )
-        apply_timepoint_timing(
-            opm_events, timepoint_start_index, time_idx, float(time_interval)
-        )
+        apply_timepoint_timing(opm_events, timepoint_start_index, start_time)
 
     index_sizes = {
         "t": max(1, n_time_steps),
@@ -2463,6 +2548,7 @@ def _setup_image_scan(
         stage_positions=stage_positions,
         config=config,
         spatial_plan=spatial_plan,
+        timepoints=timepoints,
         max_time_chunk_size=16 if use_temporal_chunks else 1,
         time_chunk_concurrency=(
             n_stage_positions * n_active_channels * n_scan_steps
@@ -2544,6 +2630,7 @@ def setup_stagescan(
     camera_conversion = get_camera_conversion(mmc, config)
 
     sequence_plans = get_sequence_plans(sequence)
+    _validate_native_z_plan(config, sequence_plans)
     mda_grid_plan = sequence_plans["grid"]
     spatial_items = sequence_plans["positions"]
     mda_time_plan = sequence_plans["time"]
@@ -2559,7 +2646,8 @@ def setup_stagescan(
     )
 
     # Define the time indexing
-    n_time_steps, time_interval = _timepoint_plan(mda_time_plan, fluidics_mode)
+    timepoints = _timepoint_plan(mda_time_plan, fluidics_mode)
+    n_time_steps = len(timepoints)
 
     region_coverslip_plane: CoverslipPlane | None = None
     region: StageExplorerRegion | None = None
@@ -2594,12 +2682,6 @@ def setup_stagescan(
             "left": region.y_min,
             "right": region.y_max,
         }
-        if mda_z_plan is not None:
-            raise ValueError(
-                "A top-level MDA Z plan cannot be combined with a Stage Explorer ROI "
-                "in stage mode. Export the ROI at the required Z position or disable "
-                "the Z tab."
-            )
         mda_z_plan = {"bottom": region.z, "top": region.z}
 
     # The application maps the camera-oriented grid controls onto this
@@ -2832,7 +2914,6 @@ def setup_stagescan(
         config=config,
         camera_crop_y=camera_crop_y,
         pixel_size_um=pixel_size_um,
-        mda_z_plan=sequence_plans["z"],
     )
     n_stage_positions = len(stage_positions)
     spatial_geometry = resolve_imaging_spatial_geometry(
@@ -2874,7 +2955,7 @@ def setup_stagescan(
         )
     # The stage trajectories and their complete camera footprint are resolved.
     # Derive AO measurements and assignments from that same ROI before scheduling.
-    ao_scheduler = AOEventScheduler(config, output)
+    ao_scheduler = AOEventScheduler(config, output, pixel_size_um=pixel_size_um)
     ao_grid_plans = ao_scheduler.set_positions(
         stage_positions, spatial_geometry, config
     )
@@ -2892,7 +2973,7 @@ def setup_stagescan(
     debug(
         "STAGE SCAN ACQUISITION SHAPE",
         f"sample depth levels (um): {sample_depths_um.tolist()}",
-        f"timepoints / interval: {n_time_steps} / {time_interval}",
+        f"timepoints: {n_time_steps}",
         f"stage positions: {n_stage_positions}",
         f"scan positions: {n_scan_axis_indices}",
         f"active channels: {n_active_channels}",
@@ -2907,19 +2988,23 @@ def setup_stagescan(
 
     for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
         timepoint_start_index = len(opm_events)
+        start_time = timepoints[time_idx]
         ao_scheduler.append_timepoint_setup(
             opm_events,
             o2o3_event,
             time_idx=time_idx,
             n_time_steps=n_time_steps,
-            time_interval=time_interval,
+            start_time=start_time,
+            timepoint_due=True,
             fluidics_mode=fluidics_mode,
             o2o3_mode=o2o3_mode,
         )
 
         for pos_idx, position in enumerate(stage_positions):
             z_idx = pos_idx // positions_per_z
-            ao_scheduler.append_grid_for_position(opm_events, time_idx, pos_idx)
+            ao_scheduler.append_grid_for_position(
+                opm_events, time_idx, pos_idx, timepoint_due=True
+            )
 
             # Move stage to position
             current_stage_event = create_stage_event(position)
@@ -2979,8 +3064,7 @@ def setup_stagescan(
         apply_timepoint_timing(
             opm_events,
             timepoint_start_index,
-            time_idx,
-            float(time_interval),
+            start_time,
         )
 
     indice_sizes = {
@@ -2997,7 +3081,8 @@ def setup_stagescan(
         stage_positions=stage_positions,
         config=config,
         spatial_plan=spatial_plan,
-        pixel_size_um=float(mmc.getPixelSizeUm()),
+        timepoints=timepoints,
+        pixel_size_um=pixel_size_um,
     )
 
 

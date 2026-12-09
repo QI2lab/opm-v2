@@ -296,7 +296,7 @@ class OPMSettingsV2(QWidget):
             "active_channel_power", "Laser power (%):"
         )
         self.spbx_ao_exposure = decimal(
-            "exposure_ms", "Exposure (ms):", min=2, max=1000
+            "exposure_ms", "Exposure (ms):", min=2, max=1000, precision=2
         )
         self.spbx_ao_mirror_range = decimal(
             "image_mirror_range_um",

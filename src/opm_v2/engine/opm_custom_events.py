@@ -61,23 +61,19 @@ def _custom_event(
     )
 
 
-def _ao_camera_payload(config: dict) -> dict:
-    """Resolve the AO exposure and ROI from the camera settings and scan mode."""
-    acq_config = config["acq_config"]
-    ao_config = acq_config["AO"]
-    roi = acq_config["camera_roi"]
-    daq_mode = ao_config["daq_mode"]
+def _ao_camera_payload(config: dict, ao: dict, pixel_size_um: float) -> dict:
+    """Resolve the AO camera ROI using the active microscope calibration."""
+    roi = config["acq_config"]["camera_roi"]
+    daq_mode = ao["daq_mode"]
     if daq_mode == "2d":
         camera_crop_y = int(roi["crop_y"])
     elif daq_mode == "projection":
-        camera_crop_y = int(
-            ao_config["image_mirror_range_um"] / config["OPM"]["pixel_size_um"]
-        )
+        camera_crop_y = int(ao["image_mirror_range_um"] / pixel_size_um)
     else:
         raise ValueError(f"Unknown AO daq mode: {daq_mode}")
 
     return {
-        "exposure_ms": int(ao_config["exposure_ms"]),
+        "exposure_ms": ao["exposure_ms"],
         "camera_crop": camera_roi_from_center(
             [int(roi["center_x"]), int(roi["center_y"])],
             [int(roi["crop_x"]), camera_crop_y],
@@ -128,7 +124,7 @@ def _ao_payload(config: dict, output_dir_path: Path | None = None) -> dict:
         "metric_acceptance": ao_config["metric_acceptance"],
         "daq_mode": ao_config["daq_mode"],
         "alignment_stage_name": config["O2O3-autofocus"]["O3_stage_name"],
-        "exposure_ms": ao_config["exposure_ms"],
+        "exposure_ms": round(float(ao_config["exposure_ms"]), 2),
         "modal_delta": ao_config["mode_delta"],
         "metric_precision": ao_config["metric_precision"],
         "num_averaged_frames": ao_config["num_averaged_frames"],
@@ -182,6 +178,8 @@ def create_fluidics_event(total_rounds: int, current_round: int) -> MDAEvent:
 def create_ao_optimize_event(
     config: dict,
     output_dir_path: Path | None = None,
+    *,
+    pixel_size_um: float,
 ) -> MDAEvent:
     """Create a sensorless AO optimization event.
 
@@ -191,18 +189,20 @@ def create_ao_optimize_event(
         OPM configuration.
     output_dir_path : Path or None
         AO result directory.
+    pixel_size_um : float
+        Active camera pixel calibration in micrometers.
 
     Returns
     -------
     MDAEvent
         AO optimization event.
     """
-    camera = _ao_camera_payload(config)
+    ao = _ao_payload(config, output_dir_path)
     return _custom_event(
         ACTION_AO_OPTIMIZE,
         {
-            "AO": _ao_payload(config, output_dir_path),
-            "Camera": camera,
+            "AO": ao,
+            "Camera": _ao_camera_payload(config, ao, pixel_size_um),
         },
     )
 
@@ -210,6 +210,8 @@ def create_ao_optimize_event(
 def create_ao_grid_event(
     config: dict,
     output_dir_path: Path | None = None,
+    *,
+    pixel_size_um: float,
 ) -> MDAEvent:
     """Create an AO grid-optimization event.
 
@@ -219,6 +221,8 @@ def create_ao_grid_event(
         OPM configuration.
     output_dir_path : Path or None
         AO result directory.
+    pixel_size_um : float
+        Active camera pixel calibration in micrometers.
 
     Returns
     -------
@@ -226,7 +230,6 @@ def create_ao_grid_event(
         AO grid event.
     """
     ao_config = config["acq_config"]["AO"]
-    camera = _ao_camera_payload(config)
     ao_payload = _ao_payload(config, output_dir_path)
     return _custom_event(
         ACTION_AO_GRID,
@@ -242,7 +245,7 @@ def create_ao_grid_event(
                 "time_idx": 0,
                 "ao_dict": ao_payload,
             },
-            "Camera": camera,
+            "Camera": _ao_camera_payload(config, ao_payload, pixel_size_um),
         },
     )
 

@@ -748,9 +748,10 @@ def ao_optimization_kwargs(ao: dict) -> dict:
     -------
     dict
         Shared measurement and correction settings. The caller supplies the
-        exposure, hardware, initialization history, and output destination.
+        hardware, initialization history, and output destination.
     """
     return {
+        "exposure_ms": float(ao["exposure_ms"]),
         "channel_states": ao["channel_states"],
         "metric_to_use": ao["metric"],
         "daq_mode": ao["daq_mode"],
@@ -2353,7 +2354,6 @@ def run_ao_grid_mapping(
             mirror=mirror,
             daq=daq,
             stop_requested=stop_requested,
-            exposure_ms=ao_dict["exposure_ms"],
             **optimization_kwargs,
             **initializer,
             pos_idx=None,

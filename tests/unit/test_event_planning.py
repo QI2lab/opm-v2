@@ -6,10 +6,21 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from useq import AbsolutePosition, GridFromEdges, GridRowsColumns, MDAEvent, MDASequence
+from useq import (
+    AbsolutePosition,
+    GridFromEdges,
+    GridRowsColumns,
+    MDAEvent,
+    MDASequence,
+    MultiPhaseTimePlan,
+    TDurationLoops,
+    TIntervalDuration,
+    TIntervalLoops,
+)
 
 from opm_v2.engine.setup_events import (
     StageExplorerRegion,
+    _timepoint_plan,
     apply_timepoint_timing,
     get_sequence_plans,
     parse_mda_position_plan,
@@ -123,8 +134,10 @@ def test_sequence_plans_preserve_exported_regions_and_native_timing() -> None:
     assert plans["positions"] == [
         StageExplorerRegion(x_min=10, x_max=20, y_min=30, y_max=40, z=7)
     ]
-    assert plans["time"]["interval"] == 2.5
-    assert plans["time"]["loops"] == 3
+    assert plans["time"] is sequence.time_plan
+    assert plans["time"].interval.total_seconds() == 2.5
+    assert plans["time"].loops == 3
+    assert tuple(plans["time"]) == (0.0, 2.5, 5.0)
     assert plans["z"]["range"] == 4
     assert plans["z"]["step"] == 2
 
@@ -139,8 +152,7 @@ def test_apply_timepoint_timing_only_updates_first_timepoint_event() -> None:
     apply_timepoint_timing(
         events,
         start_index=1,
-        time_index=2,
-        interval_s=1.25,
+        start_time=2.5,
         reset_event_timer=True,
     )
 
@@ -148,6 +160,31 @@ def test_apply_timepoint_timing_only_updates_first_timepoint_event() -> None:
     assert events[1].min_start_time == 2.5
     assert events[1].reset_event_timer is True
     assert events[2].min_start_time is None
+
+
+@pytest.mark.parametrize(
+    "plan,expected",
+    [
+        (TIntervalLoops(interval=0, loops=3), (None, None, None)),
+        (TIntervalLoops(interval=2, loops=1), (0.0,)),
+        (TIntervalDuration(interval=2, duration=5), (0.0, 2.0, 4.0)),
+        (TDurationLoops(duration=6, loops=4), (0.0, 2.0, 4.0, 6.0)),
+        (
+            MultiPhaseTimePlan(
+                phases=[
+                    TIntervalLoops(interval=0, loops=3),
+                    TIntervalLoops(interval=0.5, loops=3),
+                    TIntervalLoops(interval=0, loops=2),
+                    TIntervalLoops(interval=1, loops=2),
+                ]
+            ),
+            (0.0, None, None, 0.5, 1.0, None, 2.0),
+        ),
+    ],
+)
+def test_timepoint_plan_uses_native_offsets_and_zero_interval_blocks(plan, expected):
+    assert _timepoint_plan(plan, "none") == expected
+    assert _timepoint_plan(plan, "2") == (None, None)
 
 
 def test_absolute_grid_ignores_native_z_only_position():
