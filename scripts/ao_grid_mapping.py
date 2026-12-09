@@ -14,13 +14,7 @@ if TYPE_CHECKING:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        Configured parser.
-    """
+    """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("positions", type=Path, help="Acquisition-position JSON")
     parser.add_argument("ao_positions", type=Path, help="Measured AO-position JSON")

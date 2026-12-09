@@ -36,13 +36,7 @@ def summarize_array(data: np.ndarray) -> dict[str, object]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        Configured parser.
-    """
+    """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("array", type=Path, help="Zarr v3 array node to inspect")
     parser.add_argument("--positions", type=Path, help="Optional position JSON")

@@ -6,6 +6,8 @@ import argparse
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from opm_v2.utils.script_io import discover_ao_results
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -15,40 +17,8 @@ else:
     from parse_ao_results import plot_results
 
 
-def discover_results(root: Path) -> list[Path]:
-    """Find AO result stores below a directory.
-
-    Parameters
-    ----------
-    root : Path
-        Grid acquisition directory.
-
-    Returns
-    -------
-    list[Path]
-        Sorted ``ao_results.zarr`` paths.
-
-    Raises
-    ------
-    FileNotFoundError
-        If the root does not exist or contains no result stores.
-    """
-    if not root.exists():
-        raise FileNotFoundError(root)
-    paths = sorted(root.rglob("ao_results.zarr"))
-    if not paths:
-        raise FileNotFoundError(f"No ao_results.zarr stores found below {root}")
-    return paths
-
-
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        Configured parser.
-    """
+    """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="AO grid result directory")
     parser.add_argument("--output", type=Path, help="Shared plot output directory")
@@ -70,7 +40,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         Process exit status.
     """
     args = build_parser().parse_args(argv)
-    paths = discover_results(args.root)
+    paths = discover_ao_results(args.root)
     for index, path in enumerate(paths):
         output = args.output / f"grid_{index}" if args.output else path.parent
         plot_results(path, output, args.show)

@@ -22,13 +22,15 @@ from scripts.load_test_acquisition import summarize_array
 from scripts.make_gifs_from_data import main as make_gif
 from scripts.parse_ao_results import plot_results
 from scripts.parse_grid_ao_results import main as plot_ao_grid
+from scripts.parse_grid_ao_results_deprecated import load_deprecated_results
+from scripts.parse_grid_ao_results_deprecated import main as inspect_legacy_grid
 from scripts.stage_positions import main as generate_positions
 from useq import MDAEvent, MDASequence
 
 from opm_v2.handlers.opm_data_handler import OpmDataHandler
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.utils import sensorless_ao
-from opm_v2.utils.script_io import load_tensorstore
+from opm_v2.utils.script_io import discover_ao_results, load_tensorstore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -350,3 +352,58 @@ def test_current_ao_scripts_load_discover_and_plot_results(
     )
     assert (grid_plots / "grid_0" / "ao_metrics.png").is_file()
     assert (grid_plots / "grid_0" / "ao_zernike_coeffs.png").is_file()
+
+
+def test_legacy_ao_grid_reader_uses_shared_result_discovery(workspace_tmp_path):
+    """Read actual legacy stores in sorted order and reject incomplete data."""
+    root = workspace_tmp_path / "legacy"
+    with pytest.raises(FileNotFoundError):
+        discover_ao_results(root)
+    root.mkdir()
+    with pytest.raises(FileNotFoundError, match=r"No ao_results\.zarr stores"):
+        discover_ao_results(root)
+
+    arrays = {
+        "images_per_iteration": np.zeros((2, 4, 4), dtype=np.uint16),
+        "images_per_mode": np.zeros((2, 3, 4, 4), dtype=np.uint16),
+        "metrics_per_iteration": np.array([1.0, 2.0]),
+        "metrics_per_mode": np.arange(6).reshape(2, 3),
+        "coefficients_per_iteration": np.zeros((2, 2)),
+        "modes_to_optimize": np.array([0, 1]),
+    }
+    paths = [root / tile / "ao_results.zarr" for tile in ("b", "a")]
+    for path in paths:
+        group = zarr.open_group(path, mode="w", zarr_format=2)
+        for key, array in arrays.items():
+            group.create_array(key, data=array)
+        group.create_array("zernike_mode_names", data=np.array([b"Tip", b"Tilt"]))
+        group.attrs["num_iterations"] = 2
+
+    assert discover_ao_results(root) == sorted(paths)
+    for path in paths:
+        results = load_deprecated_results(path)
+        for key, array in arrays.items():
+            np.testing.assert_array_equal(results[key], array)
+        assert results["mode_names"] == ["Tip", "Tilt"]
+        assert results["metadata"] == {"num_iterations": 2}
+    assert inspect_legacy_grid([str(root)]) == 0
+
+    group = zarr.open_group(paths[0], mode="a")
+    del group["metrics_per_mode"]
+    with pytest.raises(KeyError, match="metrics_per_mode"):
+        load_deprecated_results(paths[0])
+
+
+def test_daq_documentation_figures_use_production_waveforms(
+    workspace_tmp_path, monkeypatch
+):
+    """Regenerate the diagrams with the real simulated DAQ, not canned waveforms."""
+    import matplotlib as mpl
+    from docs.daq_programs import generate_figures
+
+    monkeypatch.setattr(generate_figures, "OUTPUT_DIR", workspace_tmp_path)
+    with mpl.rc_context():
+        generate_figures.main()
+    assert len(list(workspace_tmp_path.glob("*.svg"))) == 5
+    assert len(list(workspace_tmp_path.glob("*.pdf"))) == 5
+    assert len(list(workspace_tmp_path.glob("*.png"))) == 5

@@ -89,13 +89,7 @@ def run_rounds(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        Configured parser.
-    """
+    """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--rounds", type=int, default=1)

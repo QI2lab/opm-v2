@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import zarr
 
+from opm_v2.utils.script_io import discover_ao_results
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -55,30 +57,8 @@ def load_deprecated_results(results_path: Path) -> dict[str, Any]:
     return results
 
 
-def discover_deprecated_results(root: Path) -> list[Path]:
-    """Find deprecated AO result stores below a directory.
-
-    Parameters
-    ----------
-    root : Path
-        Directory to search.
-
-    Returns
-    -------
-    list[Path]
-        Sorted result-store paths.
-    """
-    return sorted(root.rglob("ao_results.zarr"))
-
-
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        Configured parser.
-    """
+    """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="Legacy AO result directory")
     return parser
@@ -103,9 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         If no legacy result stores exist below the supplied directory.
     """
     args = build_parser().parse_args(argv)
-    paths = discover_deprecated_results(args.root)
-    if not paths:
-        raise FileNotFoundError(f"No ao_results.zarr stores found below {args.root}")
+    paths = discover_ao_results(args.root)
     for path in paths:
         results = load_deprecated_results(path)
         print(path, {key: np.shape(value) for key, value in results.items()})

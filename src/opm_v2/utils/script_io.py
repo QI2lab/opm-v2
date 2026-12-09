@@ -14,6 +14,22 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def discover_ao_results(root: Path) -> list[Path]:
+    """Find sorted AO result stores below a grid acquisition directory.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the directory is missing or contains no ``ao_results.zarr`` stores.
+    """
+    if not root.exists():
+        raise FileNotFoundError(root)
+    paths = sorted(root.rglob("ao_results.zarr"))
+    if not paths:
+        raise FileNotFoundError(f"No ao_results.zarr stores found below {root}")
+    return paths
+
+
 def create_run_directory(parent: Path, name: str) -> Path:
     """Reserve a new timestamped directory without reusing an earlier run.
 

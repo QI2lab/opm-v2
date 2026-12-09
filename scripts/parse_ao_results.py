@@ -51,13 +51,7 @@ def plot_results(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        Configured parser.
-    """
+    """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path, help="AO results.zarr path")
     parser.add_argument("--output", type=Path, help="Plot output directory")

@@ -108,13 +108,7 @@ def run_hardware_calibration(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        Configured parser.
-    """
+    """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wfs-config", type=Path)
     parser.add_argument("--wfc-config", type=Path)
