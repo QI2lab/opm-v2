@@ -681,7 +681,7 @@ def tile_footprints_um(
     numpy.ndarray
         X-min/X-max/Y-min/Y-max rectangles, including reverse trajectories.
     """
-    positions_array(stage_positions)
+    ys = positions_array(stage_positions)[:, 1]
     if not np.isfinite(camera_scan_extent_um) or camera_scan_extent_um < 0:
         raise ValueError("Camera scan extent must be finite and nonnegative")
     if not np.isfinite(tile_width_um) or tile_width_um <= 0:
@@ -693,7 +693,6 @@ def tile_footprints_um(
         raise ValueError("Scan displacements must be finite")
     starts = np.asarray([p.get("lab_scan_um", p["x"]) for p in stage_positions])
     ends = starts + displacements
-    ys = np.asarray([p["y"] for p in stage_positions])
     return np.column_stack(
         (
             np.minimum(starts, ends) - camera_scan_extent_um / 2,

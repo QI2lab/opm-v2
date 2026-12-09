@@ -247,6 +247,20 @@ def test_ao_grid_rejects_invalid_dimensions(counts) -> None:
         ao_grid_cells({"x": [0.0, 10.0], "y": [0.0, 10.0]}, *counts)
 
 
+@pytest.mark.parametrize("bounds", [[0.0], [0.0, np.nan], [10.0, 0.0], [0.0, 0.0]])
+def test_ao_grid_rejects_invalid_bounds(bounds):
+    with pytest.raises(ValueError, match="bounds must be finite increasing"):
+        ao_grid_cells({"x": bounds, "y": [0.0, 10.0]}, 2, 2)
+
+
+@pytest.mark.parametrize("axis", ["x", "y", "z", "lab_scan_um"])
+def test_ao_grid_surface_rejects_nonfinite_coordinates(axis):
+    position = {"x": 0.0, "y": 0.0, "z": 0.0, axis: np.nan}
+    cells = ao_grid_cells({"x": [0, 10], "y": [0, 10]}, 1, 1)
+    with pytest.raises(ValueError, match="AO surface positions must be finite"):
+        ao_grid_positions([position], cells)
+
+
 def test_ao_grid_targets_preserve_three_decimal_micrometer_precision() -> None:
     targets = ao_grid_positions(
         [{"x": 100.0, "y": 200.0, "z": 50.12345}],
@@ -343,6 +357,42 @@ def test_tile_footprints_include_camera_support_for_forward_and_reverse_scans() 
         rtol=0,
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        ({"camera_scan_extent_um": -1}, "Camera scan extent"),
+        ({"camera_scan_extent_um": np.inf}, "Camera scan extent"),
+        ({"tile_width_um": 0}, "Tile width"),
+        ({"tile_width_um": np.nan}, "Tile width"),
+        ({"scan_displacements_um": np.nan}, "Scan displacements"),
+    ],
+)
+def test_tile_footprint_rejects_invalid_calibration(overrides, message):
+    kwargs = {
+        "scan_displacements_um": 1.0,
+        "camera_scan_extent_um": 2.0,
+        "tile_width_um": 3.0,
+        **overrides,
+    }
+    with pytest.raises(ValueError, match=message):
+        tile_footprints_um([{"x": 0, "y": 0, "z": 0}], **kwargs)
+
+
+@pytest.mark.parametrize(
+    "invalid", [[[0, 10, 0]], [[0, np.nan, 0, 10]], [[10, 0, 0, 10]], [[0, 10, 4, 4]]]
+)
+@pytest.mark.parametrize("which", ["cell_bounds_um", "tile_bounds_um"])
+def test_ao_grid_assignment_rejects_invalid_rectangles(invalid, which):
+    positions = [{"x": 5, "y": 5, "z": 0}]
+    kwargs = {
+        "cell_bounds_um": [[0, 10, 0, 10]],
+        "tile_bounds_um": [[0, 10, 0, 10]],
+        which: invalid,
+    }
+    with pytest.raises(ValueError, match="finite nonzero rectangles"):
+        nearest_ao_grid_indices(positions, positions, **kwargs)
 
 
 def test_stage_metadata_separates_commanded_physical_and_normalized_scan() -> None:
