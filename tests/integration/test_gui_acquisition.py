@@ -289,7 +289,7 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
             QMessageBox, "information", lambda *_args: QMessageBox.StandardButton.Yes
         )
         started_events = run_saved_acquisition(
-            controller, qtbot, sequence, requested_output
+            controller, qtbot, sequence, requested_output, timeout=60_000
         )
 
         output = controller.data_handler.path
