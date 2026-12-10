@@ -208,3 +208,65 @@ def test_valve_serial_protocol_discovery_and_motion(monkeypatch):
         valves.waitUntilNotMoving(0, pause_time=0.001)
     valves.close()
     assert transports[0].closed
+
+
+def test_recovery_pauses_remaining_step_time_and_keeps_the_same_valve(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    core = MagicMock()
+    core.hasProperty.return_value = True
+
+    def property_value(_device, name):
+        if name == "ConnectionState":
+            return "Recovering" if 0.2 <= clock.now < 0.7 else "Ready"
+        if name == "RecoveryPauseS":
+            return max(0.0, min(clock.now - 0.2, 0.5))
+        if name == "PressureSetpoint0":
+            return 20
+        return ""
+
+    core.getProperty.side_effect = property_value
+    monkeypatch.setattr("opm_v2.hardware.fluidics.monotonic", lambda: clock.now)
+    monkeypatch.setattr(
+        "opm_v2.hardware.fluidics.sleep",
+        lambda seconds: setattr(clock, "now", clock.now + seconds),
+    )
+    moves = []
+    original_move = HamiltonMVP.changePort
+
+    def move(valve, valve_id, port_id, **kwargs):
+        moves.append((valve_id, port_id))
+        return original_move(valve, valve_id, port_id, **kwargs)
+
+    monkeypatch.setattr(HamiltonMVP, "changePort", move)
+    controller = FluidicsController(
+        core,
+        fluidics_settings({"Fluidics": {"settle_time_s": 0}}),
+        stop_requested=lambda: False,
+    )
+    controller.execute(FluidicsStep(1, "B15", 1 / 60, 20))
+    assert clock.now == pytest.approx(1.5, abs=0.002)
+    assert moves == [(0, 0), (1, 7)]
+    assert controller.pressure_history == [0, 20, 0]
+    assert core.setProperty.call_args_list[-1] == call(
+        "Elveflow", "PressureSetpoint0", 0
+    )
+    controller.close()
+
+
+def test_exhausted_recovery_ends_the_fluidics_step_and_zeros_pressure():
+    core = MagicMock()
+    core.hasProperty.return_value = True
+    core.getProperty.side_effect = lambda _device, prop: {
+        "ConnectionState": "Fault",
+        "RecoveryPauseS": 0,
+        "LastError": "Recovery exhausted",
+    }[prop]
+    controller = FluidicsController(
+        core, fluidics_settings({}), stop_requested=lambda: False
+    )
+    with pytest.raises(RuntimeError, match="Recovery exhausted"):
+        controller.execute(FluidicsStep(1, "B15", 1, 20))
+    assert controller.valves is None
+    assert core.setProperty.call_args_list[-1] == call(
+        "Elveflow", "PressureSetpoint0", 0
+    )

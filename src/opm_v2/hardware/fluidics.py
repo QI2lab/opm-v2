@@ -67,6 +67,7 @@ class FluidicsController:
         self.pressure_mbar = 0
         self.pressure_history: list[int] = []
         self._pump_used = False
+        self._has_recovery_status: bool | None = None
 
     def validate_program(self, program: Sequence[FluidicsStep]) -> None:
         """Check every source and setpoint before the first hardware command."""
@@ -128,16 +129,58 @@ class FluidicsController:
         self.pressure_mbar = int(pressure_mbar)
         self.pressure_history.append(self.pressure_mbar)
 
+    def _pump_health(self, *, probe: bool = False) -> tuple[str, float]:
+        if self.settings["simulate_pump"]:
+            return "Ready", 0.0
+        device = self.settings["pump_device"]
+        if self._has_recovery_status is None:
+            self._has_recovery_status = all(
+                self.mmc.hasProperty(device, prop) is True
+                for prop in ("ConnectionState", "RecoveryPauseS", "CheckConnection")
+            )
+        if not self._has_recovery_status:
+            return "Ready", 0.0
+        if probe:
+            self.mmc.setProperty(device, "CheckConnection", 1)
+        state = self.mmc.getProperty(device, "ConnectionState")
+        pause = float(self.mmc.getProperty(device, "RecoveryPauseS"))
+        if state not in {"Ready", "Recovering"}:
+            reason = self.mmc.getProperty(device, "LastError")
+            raise RuntimeError(f"Fluidics pump is {state}: {reason}")
+        if not math.isfinite(pause) or pause < 0:
+            raise RuntimeError("Invalid fluidics recovery clock")
+        if state == "Ready" and self.pressure_mbar > 0:
+            target = float(
+                self.mmc.getProperty(device, self.settings["pressure_property"])
+            )
+            if target != self.pressure_mbar:
+                raise RuntimeError(
+                    "Fluidics pump did not restore the requested pressure"
+                )
+        return state, pause
+
     def wait(self, seconds: float) -> None:
-        """Wait on the MDA worker, checking STOP and native cancellation."""
+        """Count healthy step time, preserving the remainder across reconnection."""
         deadline = monotonic() + seconds
+        _, last_pause = self._pump_health()
         while True:
             if self.stop_requested():
                 raise ValveOperationCancelled("Fluidics operation cancelled")
+            state, paused = self._pump_health()
+            deadline += max(0.0, paused - last_pause)
+            last_pause = paused
             remaining = deadline - monotonic()
-            if remaining <= 0:
-                return
-            sleep(min(remaining, 0.05))
+            if remaining <= 0 and state == "Ready":
+                # Probe at the boundary so an unobserved worker timeout cannot
+                # finish a reagent step and advance to a different valve.
+                state, paused = self._pump_health(probe=True)
+                deadline += max(0.0, paused - last_pause)
+                last_pause = paused
+                if self.stop_requested():
+                    raise ValveOperationCancelled("Fluidics operation cancelled")
+                if state == "Ready" and monotonic() >= deadline:
+                    return
+            sleep(min(max(deadline - monotonic(), 0.001), 0.05))
 
     def execute(self, step: FluidicsStep) -> None:
         """Execute exactly one event; pressure is zero before valve movement."""

@@ -7,6 +7,7 @@ import csv
 import json
 import math
 import statistics
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
@@ -53,6 +54,7 @@ def run_monitor(config: ElveflowConfig, args: argparse.Namespace) -> dict:
     """Monitor one bounded flow request and acknowledge stopped output at the end."""
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
+    config = replace(config, event_log_path=str(output / "device_events.jsonl"))
     print(f"Measurements: {output}", flush=True)
     print(
         f"Requested {args.flow_ul_min:g} uL/min = {args.flow_ul_min / 1000:g} mL/min; "
@@ -60,7 +62,9 @@ def run_monitor(config: ElveflowConfig, args: argparse.Namespace) -> dict:
         flush=True,
     )
     core = UniMMCore()
-    device = ElveflowOB1(config)
+    device = ElveflowOB1(
+        config, stop_requested=lambda: core.mda.status.cancel_requested
+    )
     rows: list[dict] = []
     errors: list[str] = []
     initialized = False
@@ -109,6 +113,9 @@ def run_monitor(config: ElveflowConfig, args: argparse.Namespace) -> dict:
                 "flow_ul_min",
                 "target_ul_min",
                 "sdk_read_age_ms",
+                "connection_state",
+                "recovery_pause_s",
+                "recovery_count",
                 "fault",
             ]
             writer = csv.DictWriter(stream, fieldnames=columns)
@@ -117,23 +124,21 @@ def run_monitor(config: ElveflowConfig, args: argparse.Namespace) -> dict:
             def record(event: MDAEvent) -> None:
                 nonlocal last_print
                 try:
+                    status = device.status_snapshot()
                     row = {
                         "elapsed_s": monotonic() - started,
                         "phase": event.action.name,
-                        "mode": core.getProperty("Elveflow", "ControlMode0"),
-                        "pressure_mbar": float(
-                            core.getProperty("Elveflow", "RegulatorValue0")
+                        "mode": status["mode"],
+                        "pressure_mbar": status["pressure_mbar"],
+                        "flow_ul_min": status["flow_ul_min"],
+                        "target_ul_min": status["flow_target_ul_min"],
+                        "sdk_read_age_ms": max(
+                            0.0, 1000 * (monotonic() - status["sdk_read_completed_s"])
                         ),
-                        "flow_ul_min": float(
-                            core.getProperty("Elveflow", "SensorValue0")
-                        ),
-                        "target_ul_min": float(
-                            core.getProperty("Elveflow", "FlowRateSetpoint0")
-                        ),
-                        "sdk_read_age_ms": float(
-                            core.getProperty("Elveflow", "LastSDKReadAgeMs")
-                        ),
-                        "fault": core.getProperty("Elveflow", "LastError"),
+                        "fault": status["fault"],
+                        "connection_state": status["connection_state"],
+                        "recovery_pause_s": status["recovery_pause_s"],
+                        "recovery_count": status["recovery_count"],
                     }
                     writer.writerow(row)
                     stream.flush()
@@ -146,11 +151,15 @@ def run_monitor(config: ElveflowConfig, args: argparse.Namespace) -> dict:
                             flush=True,
                         )
                         last_print = row["elapsed_s"]
-                    if row["fault"]:
+                    if row["connection_state"] == "Fault":
                         raise RuntimeError(row["fault"])
-                    if event.action.name in {"flow-start", "flow-monitor"} and (
-                        row["mode"] != "Flow"
-                        or row["target_ul_min"] != args.flow_ul_min
+                    if (
+                        row["connection_state"] == "Ready"
+                        and event.action.name in {"flow-start", "flow-monitor"}
+                        and (
+                            row["mode"] != "Flow"
+                            or row["target_ul_min"] != args.flow_ul_min
+                        )
                     ):
                         raise RuntimeError(
                             "The requested flow property was not acknowledged"
@@ -163,6 +172,36 @@ def run_monitor(config: ElveflowConfig, args: argparse.Namespace) -> dict:
                 for event in monitoring_events(
                     args.flow_ul_min, args.duration_s, args.interval_s, args.warmup_s
                 ):
+                    if event.action.name == "flow-stop":
+                        probe = event.model_copy(
+                            update={
+                                "action": CustomAction(name="flow-probe"),
+                                "properties": [("Elveflow", "CheckConnection", 1)],
+                                "min_start_time": event.min_start_time
+                                + float(core.getProperty("Elveflow", "RecoveryPauseS")),
+                            }
+                        )
+                        yield probe
+                        record(probe)
+                        if errors:
+                            return
+                    while (
+                        core.getProperty("Elveflow", "ConnectionState") == "Recovering"
+                    ):
+                        checkpoint = MDAEvent(
+                            min_start_time=monotonic() - started + args.interval_s,
+                            action=CustomAction(name="flow-recovery-wait"),
+                        )
+                        yield checkpoint
+                        record(checkpoint)
+                        if errors:
+                            return
+                    event = event.model_copy(
+                        update={
+                            "min_start_time": (event.min_start_time or 0.0)
+                            + float(core.getProperty("Elveflow", "RecoveryPauseS")),
+                        }
+                    )
                     yield event
                     # Resumed after upstream setup/exec/teardown, including its
                     # property write; no Qt event loop is needed to collect data.
@@ -171,6 +210,12 @@ def run_monitor(config: ElveflowConfig, args: argparse.Namespace) -> dict:
                         return
 
             core.run_mda(monitored_events(), block=True)
+        summary.update(
+            recovery_count=int(core.getProperty("Elveflow", "RecoveryCount")),
+            active_recovery_pause_s=float(
+                core.getProperty("Elveflow", "RecoveryPauseS")
+            ),
+        )
     except BaseException as error:
         errors.append(f"{type(error).__name__}: {error}")
     finally:
