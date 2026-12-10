@@ -22,7 +22,6 @@ def test_physical_ob1_pin_handshake_and_cleanup(monkeypatch, capsys):
     assert board.input.reporting
     controller.trigger_OB1(0.5)
     assert board.output.writes == [False, True, False]
-    assert controller.trigger_count == 1 and controller.last_pulse_duration == 0.5
     assert board.pending_ack and board.pulses == 1
     controller.wait_for_OB1()
     assert not controller._from_OB1_pin_high and not board.pending_ack

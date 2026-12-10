@@ -12,17 +12,13 @@ from tests._hardware_mocks import WaveKitDriver
 from opm_v2.hardware.AOMirror import AOMirror, DM_voltage_to_map, plotDM
 
 
-@pytest.mark.parametrize("simulate", [True, False])
 @pytest.mark.parametrize("invalid_voltage", [np.nan, np.inf, -np.inf, 0.99, -0.99, 1.1])
-def test_invalid_voltages_never_reach_mirror(
-    simulate: bool, invalid_voltage: float
-) -> None:
+def test_invalid_voltages_never_reach_mirror(invalid_voltage: float) -> None:
     """Reject invalid voltages before hardware access or simulated state changes."""
     mirror = AOMirror(simulate=True)
     before = mirror.current_voltage.copy()
     requested = before.copy()
     requested[0] = invalid_voltage
-    mirror.simulate = simulate
     mirror.wfc = MagicMock()
 
     assert mirror.set_mirror_voltage(requested) is False
@@ -31,17 +27,15 @@ def test_invalid_voltages_never_reach_mirror(
     np.testing.assert_array_equal(mirror.current_voltage, before)
 
 
-@pytest.mark.parametrize("simulate", [True, False])
 @pytest.mark.parametrize("invalid_coefficient", [np.nan, np.inf, -np.inf])
 def test_nonfinite_modal_coefficients_do_not_change_mirror(
-    simulate: bool, invalid_coefficient: float
+    invalid_coefficient: float,
 ) -> None:
     """Reject nonfinite coefficients before WaveKit conversion or state mutation."""
     mirror = AOMirror(simulate=True)
     before = mirror.current_coeffs.copy()
     requested = before.copy()
     requested[0] = invalid_coefficient
-    mirror.simulate = simulate
     mirror.modal_coeff = MagicMock()
     mirror.set_mirror_voltage = MagicMock()
 
@@ -88,6 +82,9 @@ def test_simulated_mirror_saves_controller_state_without_vendor_sdk(tmp_path):
     mirror.output_path = tmp_path
     coefficients = np.full(mirror.current_coeffs.shape, 0.1, dtype=np.float32)
     assert mirror.set_modal_coefficients(coefficients)
+    phase = mirror.get_current_phase()
+    assert phase["rms"] > 0
+    assert phase["pv"] == pytest.approx(np.ptp(phase["phase"]))
     mirror.update_optimized_array()
 
     mirror.save_current_state("optimized")
@@ -99,6 +96,10 @@ def test_simulated_mirror_saves_controller_state_without_vendor_sdk(tmp_path):
     )
     assert saved["optimized_state"]["reference_state"] == "system_flat"
     assert (tmp_path / "optimized_aoMirror_zernike.json").is_file()
+    saved_voltage = mirror.current_voltage.copy()
+    assert mirror.apply_system_flat_voltage()
+    assert mirror.apply_wfc_voltage_file(tmp_path / "optimized_wfc_voltage.wcs")
+    np.testing.assert_array_equal(mirror.current_voltage, saved_voltage)
 
 
 def test_explicit_save_destination_does_not_replace_default(tmp_path):
@@ -328,7 +329,7 @@ def test_physical_mirror_initialization_and_state_save_use_the_sdk(
         mirror_settle_ms=0,
     )
     assert AOMirror.instance() is mirror
-    assert mirror._wfc_connected and not mirror.simulate
+    assert mirror._wfc_connected and mirror._driver is driver
     np.testing.assert_allclose(mirror.current_voltage, 0.1 if flat_file else 0)
     assert len(mirror.mode_names) == 32
     driver.CorrDataManager.return_value.compute_command_matrix.assert_called_once()

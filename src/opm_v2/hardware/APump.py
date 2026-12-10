@@ -82,7 +82,6 @@ class APump:
         self.com_port = parameters.get("pump_com_port", "COM3")
         self.pump_ID = parameters.get("pump_ID", 30)
         self.verbose = parameters.get("verbose", True)
-        self.simulate = parameters.get("simulate_pump", True)
         self.serial_verbose = parameters.get("serial_verbose", False)
         self.flip_flow_direction = parameters.get("flip_flow_direction", False)
 
@@ -91,19 +90,21 @@ class APump:
         self.speed = 0.0
         self.direction = "Forward"
         self.remote_enabled = False
-        self.command_log: list[str] = []
 
-        # The simulated backend deliberately never opens a COM port.
-        self.serial = None
-        if not self.simulate:
-            self.serial = serial.Serial(
-                port=self.com_port,
-                baudrate=19200,
-                parity=serial.PARITY_EVEN,
-                bytesize=serial.EIGHTBITS,
-                stopbits=serial.STOPBITS_TWO,
-                timeout=0.1,
-            )
+        if parameters.get("simulate_pump", True):
+            from opm_v2.simulation.peripherals import PumpSerial
+
+            serial_factory = PumpSerial
+        else:
+            serial_factory = serial.Serial
+        self.serial = serial_factory(
+            port=self.com_port,
+            baudrate=19200,
+            parity=serial.PARITY_EVEN,
+            bytesize=serial.EIGHTBITS,
+            stopbits=serial.STOPBITS_TWO,
+            timeout=0.1,
+        )
 
         self.disconnect()
         self.enableRemoteControl(1)
@@ -246,23 +247,6 @@ class APump:
         str
             Pump response.
         """
-        if self.simulate:
-            self.command_log.append(f"IMMEDIATE:{unitNumber}:{command}")
-            if command == "%":
-                return "SIMULATED APUMP"
-            if command == "R":
-                sign = (
-                    " "
-                    if self.speed == 0
-                    else (
-                        "+"
-                        if (self.direction == "Forward") != self.flip_flow_direction
-                        else "-"
-                    )
-                )
-                control = "R" if self.remote_enabled else "K"
-                return f"{sign}{self.speed:.2f}{control}"
-            return ""
         self.selectUnit(unitNumber)
         self.sendString(command[0])
         newCharacter = self.getResponse()
@@ -287,18 +271,12 @@ class APump:
         command : str
             Buffered command text.
         """
-        if self.simulate:
-            self.command_log.append(f"BUFFERED:{unitNumber}:{command}")
-            return
         self.selectUnit(unitNumber)
         self.sendAndAcknowledge(start + command + stop)
         self.disconnect()
 
     def disconnect(self) -> None:
         """End the current pump command session."""
-        if self.simulate:
-            self.command_log.append("DISCONNECT")
-            return
         self.sendAndAcknowledge("\xff")
 
     def selectUnit(self, unitNumber: int) -> bool:

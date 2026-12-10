@@ -27,7 +27,6 @@ def test_gui_mirror_selection_applies_correction(
     controller, path = ao_app
     settings = controller.opm_settings_widget
     mirror = controller.opm_ao_mirror
-    assert not mirror.simulate
     combo = settings.cmbx_ao_starting_correction
     if selection == "system flat":
         qtbot.keyClick(combo, Qt.Key.Key_End)

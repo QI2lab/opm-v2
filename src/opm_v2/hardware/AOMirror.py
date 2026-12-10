@@ -59,7 +59,7 @@ class AOMirror:
 
     The controller validates actuator-voltage limits, applies modal corrections
     relative to the selected flat reference, and verifies physical readbacks.
-    The in-memory backend follows the same state interface without the SDK.
+    The simulator implements the same SDK command and readback interface.
     """
 
     @classmethod
@@ -142,7 +142,6 @@ class AOMirror:
         global _instance_mirror, wkpy
         if _instance_mirror is not None:
             raise RuntimeError("AOMirror is already initialized; use instance()")
-        self.simulate = simulate
         self._haso_config_file_path = haso_config_file_path
         self._wfc_config_file_path = wfc_config_file_path
         self._system_flat_file_path = system_flat_file_path
@@ -159,63 +158,45 @@ class AOMirror:
         self._wfc_connected = False
         self.optimized_reference_state = "system_flat"
 
-        if self.simulate:
-            self.n_actuators = 52
-            self._reference_state = None
-            self._ref_voltage = np.zeros(self.n_actuators, dtype=np.float32)
-            self.system_flat_voltage = np.zeros(self.n_actuators, dtype=np.float32)
-            self.factory_flat_voltage = np.zeros(self.n_actuators, dtype=np.float32)
-            self.zeros_voltage = np.zeros(self.n_actuators, dtype=np.float32)
-            self._current_coeffs = np.zeros(self._n_modes, dtype=np.float32)
-            self._current_voltage = self.system_flat_voltage.copy()
-            self._deltas = np.zeros(self.n_actuators, dtype=np.float32)
-            self._optimized_modal_coefs = self._current_coeffs.copy()
-            self._optimized_voltage = self._current_voltage.copy()
-            self.positions_voltage_array = np.zeros(
-                (self._n_positions, self.n_actuators), dtype=np.float32
-            )
-            self.positions_modal_array = np.zeros(
-                (self._n_positions, self._n_modes), dtype=np.float32
-            )
-            self.mode_names = [f"Zernike {index + 1}" for index in range(self._n_modes)]
-            self.apply_system_flat_voltage()
-            self.update_optimized_array()
-            _instance_mirror = self
-            return
+        if simulate:
+            from opm_v2.simulation.wavekit import WaveKitDriver
 
-        if wkpy is None:
-            try:
-                import wavekit_py as wkpy
-            except ImportError as exc:
-                raise RuntimeError(
-                    "wavekit_py is unavailable. Install the Imagine Optic SDK or "
-                    "construct AOMirror with simulate=True."
-                ) from exc
-        if any(
-            path is None
-            for path in (
-                wfc_config_file_path,
-                haso_config_file_path,
-                interaction_matrix_file_path,
-            )
-        ):
-            raise ValueError("Physical AOMirror configuration paths are required")
+            self._driver = WaveKitDriver()
+        else:
+            if wkpy is None:
+                try:
+                    import wavekit_py as wkpy
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "wavekit_py is unavailable. Install the Imagine Optic SDK or "
+                        "construct AOMirror with simulate=True."
+                    ) from exc
+            if any(
+                path is None
+                for path in (
+                    wfc_config_file_path,
+                    haso_config_file_path,
+                    interaction_matrix_file_path,
+                )
+            ):
+                raise ValueError("Physical AOMirror configuration paths are required")
+            self._driver = wkpy
 
         # ---------------------------------------------#
         # Start wfc and modal / corr_data_manager / modal_coef objects
         # ---------------------------------------------#
 
-        self.wfc = wkpy.WavefrontCorrector(
+        self.wfc = self._driver.WavefrontCorrector(
             config_file_path=str(self._wfc_config_file_path)
         )
-        self.wfc_set = wkpy.WavefrontCorrectorSet(wavefrontcorrector=self.wfc)
+        self.wfc_set = self._driver.WavefrontCorrectorSet(wavefrontcorrector=self.wfc)
         self.wfc.connect(True)
         self._wfc_connected = True
         self.wfc.set_temporization(self._mirror_settle_ms)
         self.n_actuators = self.wfc.nb_actuators
 
         # Create corrdata manager object and compute command matrix
-        self.corr_data_manager = wkpy.CorrDataManager(
+        self.corr_data_manager = self._driver.CorrDataManager(
             haso_config_file_path=str(haso_config_file_path),
             interaction_matrix_file_path=str(interaction_matrix_file_path),
         )
@@ -225,31 +206,33 @@ class AOMirror:
         self.corr_data_manager.compute_command_matrix()
 
         # Create the Haso configuration object
-        self.haso_config, self.haso_specs, _ = wkpy.HasoConfig.get_config(
+        self.haso_config, self.haso_specs, _ = self._driver.HasoConfig.get_config(
             config_file_path=str(self._haso_config_file_path)
         )
 
         # Initiate pupil
-        pupil_dimensions = wkpy.dimensions(
+        pupil_dimensions = self._driver.dimensions(
             self.haso_specs.nb_subapertures, self.haso_specs.ulens_step
         )
-        self.pupil = wkpy.Pupil(dimensions=pupil_dimensions, value=False)
+        self.pupil = self._driver.Pupil(dimensions=pupil_dimensions, value=False)
         pupil_buffer = self.corr_data_manager.get_greatest_common_pupil()
         self.pupil.set_data(pupil_buffer)
-        center, radius = wkpy.ComputePupil.fit_zernike_pupil(
+        center, radius = self._driver.ComputePupil.fit_zernike_pupil(
             self.pupil,
-            wkpy.E_PUPIL_DETECTION.AUTOMATIC,
-            wkpy.E_PUPIL_COVERING.CIRCUMSCRIBED,
+            self._driver.E_PUPIL_DETECTION.AUTOMATIC,
+            self._driver.E_PUPIL_COVERING.CIRCUMSCRIBED,
             False,
         )
 
         # Create modal coeff object with Zernike
-        self.modal_coeff = wkpy.ModalCoef(modal_type=wkpy.E_MODAL.ZERNIKE)
+        self.modal_coeff = self._driver.ModalCoef(
+            modal_type=self._driver.E_MODAL.ZERNIKE
+        )
         self.modal_coeff.set_zernike_prefs(
-            zernike_normalisation=wkpy.E_ZERNIKE_NORM.RMS,
+            zernike_normalisation=self._driver.E_ZERNIKE_NORM.RMS,
             nb_zernike_coefs_total=self._n_modes,
             coefs_to_filter=self._ignored_modes,
-            projection_pupil=wkpy.ZernikePupil_t(center, radius),
+            projection_pupil=self._driver.ZernikePupil_t(center, radius),
         )
         self.modal_coeff.set_data(
             coef_array=np.zeros(n_modes),
@@ -466,7 +449,7 @@ class AOMirror:
 
     def disconnect(self) -> None:
         """Disconnect the physical mirror interface exactly once."""
-        if self.simulate or not self._wfc_connected:
+        if not self._wfc_connected:
             return
         self.wfc.disconnect()
         self._wfc_connected = False
@@ -572,9 +555,6 @@ class AOMirror:
 
     def _update_current_state(self) -> None:
         """Read tracked voltages from the WFC and coefficients from the modal model."""
-        if self.simulate:
-            return
-
         self.current_coeffs = np.array(
             self.modal_coeff.get_coefs_values()[0], dtype=np.float32, copy=True
         )
@@ -825,9 +805,6 @@ class AOMirror:
 
     def _restore_modal_model(self, coefficients: NDArray) -> None:
         """Restore the retained modal model without commanding actuator motion."""
-        if self.simulate:
-            self.current_coeffs = coefficients
-            return
         reported = np.asarray(self.modal_coeff.get_coefs_values()[0], dtype=np.float32)
         if not np.array_equal(reported, coefficients):
             self.modal_coeff.set_coefs_values(
@@ -851,9 +828,6 @@ class AOMirror:
         positions = np.asarray(positions, dtype=np.float32)
         if self._validate_voltage(positions):
             self.last_requested_voltage = positions.copy()
-            if self.simulate:
-                self.current_voltage = positions.copy()
-                return True
             try:
                 # Apply mirror voltages
                 self.wfc.move_to_absolute_positions(positions)
@@ -898,14 +872,6 @@ class AOMirror:
             print("Modal coefficient validation: Coefficients must be finite.")
             return False
 
-        if self.simulate:
-            deltas = np.zeros(self.n_actuators, dtype=np.float32)
-            deltas[: self._n_modes] = amps * 0.01
-            success = self.set_mirror_voltage(self._ref_voltage + deltas)
-            if success:
-                self.current_coeffs = amps.copy()
-            return success
-
         # Snapshot before set_mirror_voltage reads the trial modal model.
         previous_coefficients = self.current_coeffs.copy()
         success = False
@@ -913,7 +879,7 @@ class AOMirror:
             self.modal_coeff.set_coefs_values(
                 coef_array=amps, index_array=self._mode_indices
             )
-            haso_slopes = wkpy.HasoSlopes(
+            haso_slopes = self._driver.HasoSlopes(
                 modalcoef=self.modal_coeff,
                 config_file_path=str(self._haso_config_file_path),
             )
@@ -940,7 +906,7 @@ class AOMirror:
         dict
             RMS, peak-to-valley, extrema, and phase image.
         """
-        phase_object = wkpy.Phase(modalcoeff=self.modal_coeff, filter=[])
+        phase_object = self._driver.Phase(modalcoeff=self.modal_coeff, filter=[])
         phase_stats = phase_object.get_statistics()
         phase = {
             "rms": phase_stats[0],
@@ -958,7 +924,7 @@ class AOMirror:
     ) -> None:
         """Refresh mirror readback and write the current and last optimized states.
 
-        Physical hardware also writes a WaveKit-compatible voltage file. Output
+        Also write the backend-specific voltage file. Output
         failures, including a missing destination, are reported without raising.
 
         Parameters
@@ -975,10 +941,9 @@ class AOMirror:
             if directory is None:
                 raise ValueError("Cannot save current state, missing output path")
             directory.mkdir(parents=True, exist_ok=True)
-            if not self.simulate:
-                self.wfc.save_current_positions_to_file(
-                    str(directory / f"{prefix}_wfc_voltage.wcs")
-                )
+            self.wfc.save_current_positions_to_file(
+                str(directory / f"{prefix}_wfc_voltage.wcs")
+            )
             metadata = {
                 "mode_names": self.mode_names,
                 "optimized_state": {

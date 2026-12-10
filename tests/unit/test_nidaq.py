@@ -63,7 +63,7 @@ def test_demo_playback_requires_generated_and_programmed_waveforms():
     daq.start_waveform_playback()
     daq.reset()
     assert not daq.programmed() and not daq.running()
-    assert not daq.digital_waveform.any()
+    assert not daq._driver.digital.any()
 
 
 def test_simulated_projection_waveform_runs_through_singleton() -> None:

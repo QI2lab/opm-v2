@@ -105,7 +105,6 @@ class SimulatedOPMDevices:
         self.mirror = controller.opm_ao_mirror
         self.daq = controller.opm_nidaq
         assert not controller.opm_engine.simulate_hardware
-        assert not self.mirror.simulate and not self.daq.simulate
         self.commands = []
         self.measurements = []
         self.frames = []

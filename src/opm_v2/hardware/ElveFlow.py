@@ -67,28 +67,24 @@ class OB1Controller:
         _instance_ob1 = self
 
         self.port = port
-        self.simulate = simulate
+        if simulate:
+            from opm_v2.simulation.peripherals import FirmataBoard
+
+            self._board_factory = FirmataBoard
+        else:
+            self._board_factory = pyfirmata2.Arduino
         self.to_OB1_pin_location = f"d:{to_OB1_pin}:o"
         self.from_OB1_pin_location = f"d:{from_OB1_pin}:i"
         self._from_OB1_pin_high = False
         self.board = None
         self.from_OB1_pin = None
         self.to_OB1_pin = None
-        self.trigger_count = 0
-        self.last_pulse_duration = None
         self.polling_rate_ms = 1000
-
-        # SJS: Should we not init board in the _init_? This way we can init and close in the fluidics loop?
-        # self.init_board()
 
     def init_board(self) -> None:
         """Initialize the Arduino connection and configure OB1 pins."""
-        if self.simulate:
-            self.board = True
-            self._from_OB1_pin_high = False
-            return
-
-        self.board = pyfirmata2.Arduino(self.port)
+        self._from_OB1_pin_high = False
+        self.board = self._board_factory(self.port)
 
         # start polling
         self.set_polling_rate()
@@ -104,17 +100,12 @@ class OB1Controller:
 
     def close_board(self) -> None:
         """Close the Arduino connection and reset pin state."""
-        if self.simulate:
-            self.board = None
-            self.from_OB1_pin = None
-            self.to_OB1_pin = None
-            self._from_OB1_pin_high = False
-            return
         self.to_OB1_pin.write(False)
         self.board.exit()
         self.board = None
         self.from_OB1_pin = None
         self.to_OB1_pin = None
+        self._from_OB1_pin_high = False
 
     def set_polling_rate(self, polling_rate_ms: int = 1000) -> None:
         """Set the Arduino sampling interval.
@@ -127,8 +118,7 @@ class OB1Controller:
             Sampling interval in milliseconds.
         """
         self.polling_rate_ms = polling_rate_ms
-        if not self.simulate:
-            self.board.setSamplingInterval(polling_rate_ms)
+        self.board.setSamplingInterval(polling_rate_ms)
 
     def _input_callback(self, data: float | None = None, verbose: bool = False) -> None:
         """Record an OB1 input-state transition.
@@ -148,16 +138,8 @@ class OB1Controller:
             self._from_OB1_pin_high = False
 
     def wait_for_OB1(self) -> None:
-        """Wait until the OB1 acknowledgement input goes high.
-
-        Raises
-        ------
-        RuntimeError
-            If called in simulation before a trigger has been issued.
-        """
+        """Wait until the OB1 acknowledgement input goes high."""
         while not self._from_OB1_pin_high:
-            if self.simulate:
-                raise RuntimeError("Simulated OB1 has not been triggered")
             self.board.iterate()
 
         # reset the input to false
@@ -171,12 +153,6 @@ class OB1Controller:
         pulse_duration : float
             Pulse duration in seconds.
         """
-        self.trigger_count += 1
-        self.last_pulse_duration = float(pulse_duration)
-        if self.simulate:
-            self._from_OB1_pin_high = True
-            return
-
         timer_start = perf_counter()
         self.to_OB1_pin.write(True)
         while perf_counter() - timer_start < pulse_duration:

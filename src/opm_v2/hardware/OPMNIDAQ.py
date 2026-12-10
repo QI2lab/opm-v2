@@ -22,7 +22,7 @@ from __future__ import annotations
 import ctypes as ct
 import warnings
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -142,9 +142,13 @@ class OPMNIDAQ:
         global _instance_daq
         if _instance_daq is not None:
             raise RuntimeError("OPMNIDAQ is already initialized; use instance()")
-        if not simulate:
+        if simulate:
+            from opm_v2.simulation.daq import DAQDriver
+
+            self._driver = DAQDriver(name)
+        else:
             _load_daqmx()
-        self.simulate = simulate
+            self._driver = daqmx
         _instance_daq = self
 
         self.scan_type = scan_type
@@ -400,8 +404,7 @@ class OPMNIDAQ:
 
     def reset(self) -> None:
         """Reset the device."""
-        if not self.simulate:
-            daqmx.DAQmxResetDevice(self._dev_name)
+        self._driver.DAQmxResetDevice(self._dev_name)
         self.reset_ao_channels()
         self.reset_do_channels()
 
@@ -412,17 +415,17 @@ class OPMNIDAQ:
         finally:
             self.reset_ao_channels()
 
-    def _create_ao_channels(self, task: daqmx.Task, names: tuple[str, str]) -> None:
+    def _create_ao_channels(self, task: Any, names: tuple[str, str]) -> None:
         """Create the named galvo channels on task in image/projection order."""
         for address, name, limit in zip(
             self._address_ao_mirrors, names, (6.0, 1.0), strict=True
         ):
             task.CreateAOVoltageChan(
-                address, name, -limit, limit, daqmx.DAQmx_Val_Volts, None
+                address, name, -limit, limit, self._driver.DAQmx_Val_Volts, None
             )
 
     def _write_static_galvos(
-        self, task: daqmx.Task, position: Sequence[float], names: tuple[str, str]
+        self, task: Any, position: Sequence[float], names: tuple[str, str]
     ) -> None:
         """Write position (image, projection volts) to the task's named channels."""
         self._create_ao_channels(task, names)
@@ -430,7 +433,7 @@ class OPMNIDAQ:
             1,
             True,
             1,
-            daqmx.DAQmx_Val_GroupByScanNumber,
+            self._driver.DAQmx_Val_GroupByScanNumber,
             np.tile(np.asarray(position, dtype=float), (2, 1)),
             ct.byref(ct.c_int32()),
             None,
@@ -440,47 +443,39 @@ class OPMNIDAQ:
         """Stop tasks and reset analog outputs to neutral mirror positions."""
         self.clear_tasks()
 
-        if self.simulate:
-            self._ao_waveform = np.asarray([self._ao_neutral_positions], dtype=float)
-            return
-
         try:
-            with daqmx.Task("ResetAO") as _task:
+            with self._driver.Task("ResetAO") as _task:
                 self._write_static_galvos(
                     _task, self._ao_neutral_positions, ("reset_ao0", "reset_ao1")
                 )
                 _task.StopTask()
                 _task.ClearTask()
-        except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
+        except (self._driver.DAQmxFunctions.InvalidTaskError, AttributeError):
             pass
 
     def reset_do_channels(self) -> None:
         """Stop tasks, remove handlers, and reset digital outputs to zero."""
         self.clear_tasks()
 
-        if self.simulate:
-            self._do_waveform = np.zeros((1, self._num_do_channels), dtype=np.uint8)
-            return
-
         try:
-            with daqmx.Task("ResetDO") as _task:
+            with self._driver.Task("ResetDO") as _task:
                 _task.CreateDOChan(
                     self._address_channel_do,
                     "reset_do",
-                    daqmx.DAQmx_Val_ChanForAllLines,
+                    self._driver.DAQmx_Val_ChanForAllLines,
                 )
                 _task.WriteDigitalLines(
                     1,
                     True,
                     1.0,
-                    daqmx.DAQmx_Val_GroupByChannel,
+                    self._driver.DAQmx_Val_GroupByChannel,
                     np.zeros((1, self._num_do_channels), dtype=np.uint8),
                     None,
                     None,
                 )
                 _task.StopTask()
                 _task.ClearTask()
-        except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
+        except (self._driver.DAQmxFunctions.InvalidTaskError, AttributeError):
             pass
 
     # -----------------------------------------------------#
@@ -556,27 +551,21 @@ class OPMNIDAQ:
 
     def program_daq_waveforms(self) -> None:
         """Program the camera-clocked waveforms or raise if task creation fails."""
-        if self.simulate:
-            if any(
-                np.asarray(waveform).ndim != 2
-                for waveform in (self._do_waveform, self._ao_waveform)
-            ):
-                raise RuntimeError("Generate waveforms before programming the DAQ")
-            self.clear_tasks()
-            self._programmed = True
-            self._programmed_signature = self._acquisition_signature()
-            return
-
+        if any(
+            np.asarray(waveform).ndim != 2
+            for waveform in (self._do_waveform, self._ao_waveform)
+        ):
+            raise RuntimeError("Generate waveforms before programming the DAQ")
         try:
             # -------------------------------------------------#
             # Create DI trigger from camera task
             # This should only be done at startup or after a reset occurs
             if self._task_di is None:
-                self._task_di = daqmx.Task("TaskDI")
+                self._task_di = self._driver.Task("TaskDI")
                 self._task_di.CreateDIChan(
                     self._channel_di_trigger_from_camera,
                     "DI_CameraTrigger",
-                    daqmx.DAQmx_Val_ChanForAllLines,
+                    self._driver.DAQmx_Val_ChanForAllLines,
                 )
 
                 # Configure change detection timing (from wave generator)
@@ -586,40 +575,40 @@ class OPMNIDAQ:
                 self._task_di.CfgChangeDetectionTiming(
                     self._channel_di_trigger_from_camera,
                     self._channel_di_trigger_from_camera,
-                    daqmx.DAQmx_Val_ContSamps,
+                    self._driver.DAQmx_Val_ContSamps,
                     0,
                 )
 
                 # Set where the starting trigger
                 self._task_di.CfgDigEdgeStartTrig(
-                    self._channel_di_trigger_from_camera, daqmx.DAQmx_Val_Rising
+                    self._channel_di_trigger_from_camera, self._driver.DAQmx_Val_Rising
                 )
 
                 # Export DI signal to unused PFI pins, for clock and start
                 self._task_di.ExportSignal(
-                    daqmx.DAQmx_Val_ChangeDetectionEvent,
+                    self._driver.DAQmx_Val_ChangeDetectionEvent,
                     self._channel_di_change_trigger,
                 )
                 self._task_di.ExportSignal(
-                    daqmx.DAQmx_Val_StartTrigger, self._channel_di_start_trigger
+                    self._driver.DAQmx_Val_StartTrigger, self._channel_di_start_trigger
                 )
 
             # -------------------------------------------------#
             # Create DO laser control tasks
             if self._task_do is None:
-                self._task_do = daqmx.Task("TaskDO")
+                self._task_do = self._driver.Task("TaskDO")
                 self._task_do.CreateDOChan(
                     self._address_channel_do,
                     "DO_LaserControl",
-                    daqmx.DAQmx_Val_ChanForAllLines,
+                    self._driver.DAQmx_Val_ChanForAllLines,
                 )
 
                 # Configure change timing from camera trigger task
                 self._task_do.CfgSampClkTiming(
                     self._channel_di_change_trigger,
                     self._daq_sample_rate_hz,
-                    daqmx.DAQmx_Val_Rising,
-                    daqmx.DAQmx_Val_ContSamps,
+                    self._driver.DAQmx_Val_Rising,
+                    self._driver.DAQmx_Val_ContSamps,
                     self.samples_per_do_ch,
                 )
 
@@ -629,7 +618,7 @@ class OPMNIDAQ:
                 self.samples_per_do_ch,
                 False,
                 10.0,
-                daqmx.DAQmx_Val_GroupByChannel,
+                self._driver.DAQmx_Val_GroupByChannel,
                 self._do_waveform.astype(np.uint8),
                 ct.byref(samples_per_ch_ct_digital),
                 None,
@@ -638,7 +627,7 @@ class OPMNIDAQ:
             # -------------------------------------------------#
             # Create AO tasks, dependent on acquisition scan mode
             # first, set the scan and projection galvo to the initial point if it is not already
-            with daqmx.Task("TaskInitAO") as _task:
+            with self._driver.Task("TaskInitAO") as _task:
                 self._write_static_galvos(
                     _task, self._ao_waveform[0], ("initialize_ao0", "initialize_ao1")
                 )
@@ -648,7 +637,7 @@ class OPMNIDAQ:
 
             # Create and configure timing for AO tasks
             if self._task_ao is None:
-                self._task_ao = daqmx.Task("TaskAO")
+                self._task_ao = self._driver.Task("TaskAO")
                 self._create_ao_channels(
                     self._task_ao, ("AO_ImageScanning", "AO_ProjectionScanning")
                 )
@@ -658,8 +647,8 @@ class OPMNIDAQ:
                     self._task_ao.CfgSampClkTiming(
                         self._channel_di_change_trigger,
                         self._daq_sample_rate_hz,
-                        daqmx.DAQmx_Val_Rising,
-                        daqmx.DAQmx_Val_ContSamps,
+                        self._driver.DAQmx_Val_Rising,
+                        self._driver.DAQmx_Val_ContSamps,
                         self.samples_per_do_ch,
                     )
                 elif self.scan_type == "projection":
@@ -670,14 +659,15 @@ class OPMNIDAQ:
                     self._task_ao.CfgSampClkTiming(
                         "",
                         self._daq_sample_rate_hz,  # Define how fast the samples are output
-                        daqmx.DAQmx_Val_Rising,
-                        daqmx.DAQmx_Val_FiniteSamps,  # Output finite number of samples
+                        self._driver.DAQmx_Val_Rising,
+                        self._driver.DAQmx_Val_FiniteSamps,  # Output finite number of samples
                         self._ao_waveform.shape[0],  # Total samples
                     )
 
                     # Configure AO to start on the rising edge of DI signal
                     self._task_ao.CfgDigEdgeStartTrig(
-                        self._channel_di_trigger_from_camera, daqmx.DAQmx_Val_Rising
+                        self._channel_di_trigger_from_camera,
+                        self._driver.DAQmx_Val_Rising,
                     )
 
                     # Make the task retriggerable, for every exposure
@@ -688,12 +678,12 @@ class OPMNIDAQ:
                     self._ao_waveform.shape[0],
                     False,
                     10.0,
-                    daqmx.DAQmx_Val_GroupByScanNumber,
+                    self._driver.DAQmx_Val_GroupByScanNumber,
                     self._ao_waveform,
                     ct.byref(ct.c_int32()),
                     None,
                 )
-        except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError) as exc:
+        except (self._driver.DAQmxFunctions.InvalidTaskError, AttributeError) as exc:
             self.clear_tasks()
             raise RuntimeError("Could not program DAQ waveforms") from exc
         else:
@@ -713,29 +703,26 @@ class OPMNIDAQ:
             self.stop_waveform_playback()
         if not self.programmed():
             raise RuntimeError("DAQ waveforms must be programmed before start")
-        if self.simulate:
-            self._running = True
-            return
         try:
             for _task in (self._task_di, self._task_do, self._task_ao):
                 _task.StartTask()
             # set running flag
             self._running = True
-        except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError) as exc:
+        except (self._driver.DAQmxFunctions.InvalidTaskError, AttributeError) as exc:
             self.clear_tasks()
             raise RuntimeError("Could not start DAQ waveform playback") from exc
 
     def stop_waveform_playback(self) -> None:
         """Stop any tasks that exist."""
-        if self.simulate:
-            self._running = False
-            return
         if self._running:
             for _task in [self._task_di, self._task_do, self._task_ao]:
                 if _task:
                     try:
                         _task.StopTask()
-                    except (daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
+                    except (
+                        self._driver.DAQmxFunctions.InvalidTaskError,
+                        AttributeError,
+                    ):
                         self._programmed = False
                         self._programmed_signature = None
             self._running = False
@@ -747,8 +734,10 @@ class OPMNIDAQ:
             self.stop_waveform_playback()
         for task_name in ("_task_di", "_task_do", "_task_ao"):
             task = getattr(self, task_name, None)
-            if task is not None and not self.simulate:
-                with suppress(daqmx.DAQmxFunctions.InvalidTaskError, AttributeError):
+            if task is not None:
+                with suppress(
+                    self._driver.DAQmxFunctions.InvalidTaskError, AttributeError
+                ):
                     task.ClearTask()
             setattr(self, task_name, None)
         self._running = False
@@ -757,5 +746,5 @@ class OPMNIDAQ:
 
     def __del__(self) -> None:
         """Set DO to 0s, AO to neutral positions, clear tasks."""
-        if hasattr(self, "simulate"):
+        if hasattr(self, "_running"):
             self.reset()

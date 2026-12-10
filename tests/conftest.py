@@ -117,7 +117,6 @@ def physical_daq(monkeypatch):
     driver.hold_reset = False
     driver.reset_in_progress = False
     daq.reset()
-    daq.simulate = True
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

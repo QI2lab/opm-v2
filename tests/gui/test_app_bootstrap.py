@@ -250,13 +250,8 @@ def test_registered_extension_composes_gui_engine_and_hardware_instances(
         assert controller.mda_widget.control_btns.isHidden()
         assert controller.opm_ao_mirror is AOMirror.instance()
         assert controller.opm_nidaq is OPMNIDAQ.instance()
-        assert (
-            isinstance(controller.opm_nidaq, OPMNIDAQ) and controller.opm_nidaq.simulate
-        )
+        assert isinstance(controller.opm_nidaq, OPMNIDAQ)
         assert controller.opm_picard_shutter is PicardShutter.instance()
-        assert controller.opm_ao_mirror.simulate
-        assert controller.opm_nidaq.simulate
-        assert controller.opm_picard_shutter.simulate
 
         # The starting correction also applies to the mirror immediately.
         settings = controller.opm_settings_widget
