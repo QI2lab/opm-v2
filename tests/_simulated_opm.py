@@ -41,6 +41,9 @@ class MockDeviceDrivers:
 
     def configure(self, config, directory):
         """Bind a temporary configuration to the simulated SDK instances."""
+        config.setdefault("Fluidics", {}).setdefault("elveflow", {})["backend"] = (
+            "Simulator"
+        )
         config["OPM"].update(
             simulate_hardware=False,
             circular_buffer_mb=64,

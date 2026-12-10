@@ -4,8 +4,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from pymmcore_plus import CMMCorePlus
 
+from opm_v2.hardware.core import OPMCore
 from opm_v2.simulation.daq import CameraExposure as CameraExposure
 from opm_v2.simulation.daq import DAQDriver as SimulatedDAQDriver
 from opm_v2.simulation.daq import DAQTask as SimulatedDAQTask
@@ -57,7 +57,7 @@ def make_mock_engine(*, core=None, mirror=None, config=None):
     return engine
 
 
-class DemoCore(CMMCorePlus):
+class DemoCore(OPMCore):
     """Run native demo adapters while rejecting instrument configurations."""
 
     def loadSystemConfiguration(self, fileName="MMConfig_demo.cfg"):
