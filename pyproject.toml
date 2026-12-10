@@ -73,7 +73,7 @@ lint = ["prek==0.6.1", "ruff==0.17.6"]
 [tool.uv.sources]
 localize-psf = { git = "https://github.com/QI2lab/localize-psf", rev = "b771a3ffcfe583750544d8c372bdc812f81dde7d" }
 ndv = { git = "https://github.com/pyapp-kit/ndv", rev = "7cfb38bdb4bc2ca61cdcf14363bd9740cdc8d529" }
-pymmcore-plus = { git = "https://github.com/pymmcore-plus/pymmcore-plus", rev = "430dda178cb39d13f9a7a8172c89e55b42145070" }
+pymmcore-plus = { git = "https://github.com/pymmcore-plus/pymmcore-plus", rev = "d811ae9f53daf5cb495b6b94a6815d201d7adfd0" }
 pymmcore-gui = { git = "https://github.com/pymmcore-plus/pymmcore-gui", rev = "6729b9a08dc0d1ae9ac5a5d2e462552334f74c8b" }
 pymmcore-widgets = { git = "https://github.com/pymmcore-plus/pymmcore-widgets", rev = "7081a593f3431594448f1a5e9f0f9dd4b7477c22" }
 ome-writers = { git = "https://github.com/pymmcore-plus/ome-writers", rev = "3f4e14332a44b6970d69c5fb555325dfbb35ceb6" }
