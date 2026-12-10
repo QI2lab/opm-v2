@@ -1,0 +1,177 @@
+"""Check SDK units, PI parameters, and pressure/feedback ordering without hardware."""
+
+from dataclasses import replace
+
+import pytest
+
+from opm_v2.hardware.elveflow_sdk import (
+    SENSOR_FULL_SCALE_UL_MIN,
+    ElveflowConfig,
+    ElveflowError,
+    SDKSession,
+    SimulatedSession,
+    _sample,
+    bounded,
+)
+
+
+class Function:
+    def __init__(self, sdk, name):
+        self.sdk, self.name = sdk, name
+
+    def __call__(self, *args):
+        self.sdk.calls.append((self.name, args))
+        if self.name == "OB1_Initialization":
+            args[-1]._obj.value = 0
+        if self.name == "OB1_Get_Data":
+            args[-2]._obj.value = self.sdk.pressure
+            args[-1]._obj.value = self.sdk.flow
+        return self.sdk.failures.get(self.name, 0)
+
+
+class FakeSDK:
+    def __init__(self):
+        self.calls, self.failures = [], {}
+        self.pressure, self.flow = 0.8, 49.9
+
+    def __getattr__(self, name):
+        function = Function(self, name)
+        setattr(self, name, function)
+        return function
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+@pytest.fixture
+def session():
+    sdk = FakeSDK()
+    clock = Clock()
+    session = SDKSession(
+        ElveflowConfig(), library=sdk, clock=clock, sleeper=clock.sleep
+    )
+    session.initialize()
+    sdk.calls.clear()
+    yield session, sdk
+    sdk.failures.clear()
+    session.close()
+
+
+def test_50_ul_min_is_not_converted_to_ml_or_sensor_full_scale(session):
+    device, sdk = session
+    device.set_flow(50.0)
+    flow_calls = [args for name, args in sdk.calls if name == "OB1_Set_Sens"]
+    assert flow_calls[-1][1:] == (1, 50.0)
+    assert 50 / SENSOR_FULL_SCALE_UL_MIN == 0.01
+    assert device.read() == (0.8, 49.9)
+
+
+def test_feedback_enabled_before_setting_sensor_target(session):
+    device, sdk = session
+    device.set_flow(50)
+    calls = [(name, args[-1]) for name, args in sdk.calls]
+    enable = calls.index(("PID_Set_Running_Remote", 1))
+    target = calls.index(("OB1_Set_Sens", 50.0))
+    assert enable < target
+    params = [args for name, args in sdk.calls if name == "PID_Set_Params_Remote"]
+    assert params[-1][1:] == (1, 1, 0.01, 0.01)
+
+
+def test_zero_pressure_disables_flow_feedback_first(session):
+    device, sdk = session
+    device.set_flow(50)
+    sdk.calls.clear()
+    device.set_pressure(0)
+    assert [name for name, _ in sdk.calls[:2]] == [
+        "PID_Set_Running_Remote",
+        "OB1_Set_Press",
+    ]
+    assert all(name == "OB1_Get_Data" for name, _ in sdk.calls[2:])
+    assert sdk.calls[0][1][-1] == 0
+    assert sdk.calls[1][1][-1] == 0.0
+    assert device.mode == "Off" and device.flow_target == 0
+
+
+def test_stop_attempts_zero_even_if_feedback_disable_fails(session):
+    device, sdk = session
+    sdk.failures["PID_Set_Running_Remote"] = 8007
+    with pytest.raises(ElveflowError, match="8007"):
+        device.stop()
+    assert sdk.calls[-1][0] == "OB1_Set_Press"
+
+
+def test_zero_acknowledgement_does_not_skip_pressure_settling(session):
+    device, sdk = session
+    sdk.pressure = 24.0
+    try:
+        with pytest.raises(ElveflowError, match="readback not confirmed"):
+            device.stop()
+    finally:
+        sdk.pressure = 0.8
+    device.stop()
+    assert device.mode == "Off"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1, 50000])
+def test_invalid_flow_never_reaches_sdk(session, value):
+    device, sdk = session
+    with pytest.raises(ValueError):
+        device.set_flow(value)
+    assert sdk.calls == []
+
+
+def test_pressure_limit_rejected_before_sdk_call(session):
+    device, sdk = session
+    with pytest.raises(ValueError):
+        device.set_pressure(101)
+    assert sdk.calls == []
+
+
+def test_live_gains_rejected(session):
+    device, _ = session
+    device.set_flow(50)
+    with pytest.raises(ElveflowError, match="Stop"):
+        device.set_gains(0.1, 0.1)
+
+
+def test_software_pressure_and_flow_guards(session):
+    device, sdk = session
+    config = replace(device.config, flow_limit_ul_min=250)
+    device.set_flow(50)
+    sdk.pressure = 101
+    with pytest.raises(ElveflowError, match="threshold"):
+        _sample(device, config, "")
+    sdk.pressure, sdk.flow = 1, 251
+    with pytest.raises(ElveflowError, match="threshold"):
+        _sample(device, config, "")
+
+
+def test_simulator_requires_no_sdk_and_stops_from_flow():
+    simulator = SimulatedSession(ElveflowConfig())
+    simulator.initialize()
+    simulator.set_flow(50)
+    assert simulator.flow_target == 50
+    simulator.stop()
+    assert simulator.read() == (0, 0)
+
+
+def test_nonfinite_gains_and_zero_deadline_rejected():
+    with pytest.raises(ValueError):
+        ElveflowConfig(gain_p=float("nan"))
+    with pytest.raises(ValueError):
+        ElveflowConfig(command_timeout_s=0)
+    assert bounded(50, 5000, "Flow") == 50
+
+
+def test_real_sdk_is_blocked_during_pytest():
+    device = SDKSession(ElveflowConfig(backend="SDK"))
+    with pytest.raises(ElveflowError, match="forbidden in pytest"):
+        device.initialize()

@@ -1,8 +1,9 @@
 # Elveflow OB1 MK4 Python adapter design
 
-Status: proposed design, with initial bench observations from 2026-12-10.
-This document specifies the adapter and its qualification tests. Production
-adapter code and microscope configuration changes are a subsequent step.
+Status: initial adapter and standalone MDA commissioning runner implemented,
+with bench observations from 2026-12-10. This document also specifies remaining
+application integration and qualification work. See the
+[implemented interface and flow results](elveflow_adapter.md).
 
 ## Objective and existing integration
 
