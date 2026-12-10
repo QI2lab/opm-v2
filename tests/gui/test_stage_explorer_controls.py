@@ -3,8 +3,7 @@
 import numpy as np
 import pytest
 from pymmcore_gui import WidgetAction
-from pymmcore_gui._qt.QtCore import Qt, QTimer
-from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox, QWidget
+from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_widgets.control._rois.roi_model import RectangleROI
 from pymmcore_widgets.control._stage_explorer._stage_explorer import (
     StageExplorerToolbar,
@@ -254,30 +253,3 @@ def test_projection_mosaic_recovers_specimen_landmarks(
         )
         >= 2
     )
-
-
-@pytest.mark.parametrize(
-    "answer", [QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel]
-)
-def test_fluidics_readiness_requires_the_selected_dialog_answer(
-    qtbot, answer, app_controller
-):
-    controller = app_controller
-    controller.mda_widget = QWidget()
-    qtbot.addWidget(controller.mda_widget)
-    clicked = []
-    timer = QTimer(controller.mda_widget)
-
-    def choose_answer():
-        dialog = QApplication.activeModalWidget()
-        if isinstance(dialog, QMessageBox):
-            clicked.append(dialog.windowTitle())
-            qtbot.mouseClick(dialog.button(answer), Qt.MouseButton.LeftButton)
-            timer.stop()
-
-    timer.timeout.connect(choose_answer)
-    timer.start(5)
-    assert controller.confirm_fluidics_ready() is (
-        answer is QMessageBox.StandardButton.Yes
-    )
-    assert clicked == ["!WARNING! ESI MUST BE RUNNING!"]

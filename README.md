@@ -7,8 +7,7 @@
 Control software for qi2lab's adaptive optics oblique plane microscope, built on
 [pymmcore-plus](https://github.com/pymmcore-plus/pymmcore-plus) and
 [pymmcore-gui](https://github.com/pymmcore-plus/pymmcore-gui). Supports 2D,
-projection, mirror, stage, and timelapse imaging; sensorless AO; autofocus;
-and fluidics.
+projection, mirror, stage, and timelapse imaging; sensorless AO; and autofocus.
 *ome-writers* saves OME-Zarr data for [opm-processing-v2](https://github.com/QI2lab/opm-processing-v2).
 
 ## Installation
@@ -93,7 +92,7 @@ Native Time plans retain their start times. Mirror and timelapse run per-timepoi
 AO and O2–O3 autofocus at timed boundaries. Wholly zero-interval series perform
 this setup at the start only.
 Timelapse acquires the full time series at each mirror plane; grid AO becomes
-per-position AO. Fluidics rounds require projection, mirror, or stage mode.
+per-position AO.
 
 ## Stage Explorer regions
 
@@ -137,10 +136,9 @@ uv run python scripts/ao_grid_mapping.py --help
 Acquisition inspection and GIF tools accept a TensorStore Zarr v3 array node,
 such as `acquisition.ome.zarr/0`. AO inspection tools accept `ao_results.zarr`.
 
-Hardware utility simulation examples:
+Hardware utility simulation example:
 
 ```bash
-uv run python scripts/fluidics_triggering.py --simulate --rounds 1
 uv run python scripts/push_pull.py --simulate-actuators 52
 ```
 

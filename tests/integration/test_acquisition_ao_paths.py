@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 import zarr
 from pymmcore_gui._qt.QtCore import Qt
-from pymmcore_gui._qt.QtWidgets import QMessageBox
 from tests._fixtures import run_saved_acquisition, wait_for_acquisition
 from useq import (
     CustomAction,
@@ -21,7 +20,6 @@ from opm_v2.engine.opm_custom_events import (
     ACTION_AO_GRID,
     ACTION_AO_MIRROR_UPDATE,
     ACTION_AO_OPTIMIZE,
-    ACTION_FLUIDICS,
     ACTION_O2O3_AUTOFOCUS,
     ACTION_STAGE_MOVE,
 )
@@ -468,7 +466,7 @@ def test_mixed_native_time_plan_optimizes_only_at_timed_boundaries(
     )
 
 
-def test_mirror_fluidics_rounds_are_independent_optimization_boundaries(
+def test_mirror_single_tile_runs_ao_grid_and_focus_at_each_timepoint(
     mock_app,
     mock_microscope,
     opm_config_factory,
@@ -476,7 +474,6 @@ def test_mirror_fluidics_rounds_are_independent_optimization_boundaries(
     workspace_tmp_path,
     camera_frame_recorder,
     read_tensorstore_array,
-    monkeypatch,
 ):
     controller, _ = mock_app(
         opm_config_factory(
@@ -487,21 +484,19 @@ def test_mirror_fluidics_rounds_are_independent_optimization_boundaries(
                 "acq_config": {
                     "AO": _ao_settings("grid at timepoints", "previous AO result"),
                     "o2o3_mode": "per timepoint",
-                    "fluidics": "2",
                 }
             },
         )
     )
     devices = mock_microscope(controller)
     _install_spatial_aberration(devices)
-    monkeypatch.setattr(
-        QMessageBox, "information", lambda *_: QMessageBox.StandardButton.Yes
-    )
     started = run_saved_acquisition(
         controller,
         qtbot,
-        MDASequence(stage_positions=[(0, 0, 0)], time_plan={"interval": 0, "loops": 5}),
-        workspace_tmp_path / "fluidics-grid.ome.zarr",
+        MDASequence(
+            stage_positions=[(0, 0, 0)], time_plan={"interval": 0.025, "loops": 2}
+        ),
+        workspace_tmp_path / "timed-grid.ome.zarr",
     )
     actions = [
         event.action for event in started if isinstance(event.action, CustomAction)
@@ -511,9 +506,11 @@ def test_mirror_fluidics_rounds_are_independent_optimization_boundaries(
         for a in actions
         if a.name == ACTION_AO_GRID and not a.data["AO"]["apply_ao_map"]
     ] == [0, 1]
-    assert sum(a.name == ACTION_FLUIDICS for a in actions) == 1
+    assert [
+        event.min_start_time for event in started if event.min_start_time is not None
+    ] == [0.0, 0.025]
     assert devices.drivers.shutter.device.requests.count("Open") == 2
-    assert len(devices.drivers.boards) == 1 and devices.drivers.boards[0].pulses == 1
+    assert controller.data_handler.index_sizes["t"] == 2
     assert len(devices.frames) == 8
     for frame in devices.frames:
         assert frame.xyz_um == pytest.approx((0, 0, 0), abs=0.1)

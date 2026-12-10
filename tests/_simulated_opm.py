@@ -2,17 +2,15 @@
 
 from dataclasses import asdict, dataclass
 from importlib import import_module
-from itertools import count
 from types import SimpleNamespace
 
 import numpy as np
 
 from opm_v2.simulation.microscope import FrameState as FrameState
 from opm_v2.simulation.microscope import SimulatedMicroscope
-from opm_v2.utils import elveflow_control, sensorless_ao
+from opm_v2.utils import sensorless_ao
 from tests._hardware_mocks import (
     DAQDriver,
-    FirmataBoard,
     PicardDriver,
     WaveKitDriver,
 )
@@ -25,14 +23,11 @@ class MockDeviceDrivers:
     daq: DAQDriver
     mirror: WaveKitDriver
     shutter: PicardDriver
-    boards: list[FirmataBoard]
 
     @classmethod
     def install(cls, monkeypatch):
         """Replace vendor SDK I/O before constructing the production controllers."""
-        drivers = cls(
-            DAQDriver("MockDev"), WaveKitDriver(0.001, 0.002), PicardDriver(), []
-        )
+        drivers = cls(DAQDriver("MockDev"), WaveKitDriver(0.001, 0.002), PicardDriver())
         for module, attribute, driver in (
             ("OPMNIDAQ", "daqmx", drivers.daq),
             ("AOMirror", "wkpy", drivers.mirror),
@@ -42,22 +37,12 @@ class MockDeviceDrivers:
                 import_module(f"opm_v2.hardware.{module}"), attribute, driver
             )
 
-        def connect_board(_port):
-            """Create and retain a board for each mocked serial connection."""
-            board = FirmataBoard()
-            drivers.boards.append(board)
-            return board
-
-        ob1 = import_module("opm_v2.hardware.ElveFlow")
-        monkeypatch.setattr(ob1.pyfirmata2, "Arduino", connect_board)
-        monkeypatch.setattr(ob1, "perf_counter", count(step=0.25).__next__)
         return drivers
 
     def configure(self, config, directory):
         """Bind a temporary configuration to the simulated SDK instances."""
         config["OPM"].update(
             simulate_hardware=False,
-            fluidics_enabled=config["acq_config"]["fluidics"] != "none",
             circular_buffer_mb=64,
         )
         config["AOMirror"].update(
@@ -67,7 +52,6 @@ class MockDeviceDrivers:
             wfc_flat_path=str(directory / "flat.wcs"),
         )
         config["NIDAQ"]["name"] = self.daq.name
-        config["OB1"]["port"] = "mock"
 
 
 class SimulatedOPMDevices(SimulatedMicroscope):
@@ -103,9 +87,6 @@ class SimulatedOPMDevices(SimulatedMicroscope):
             SimpleNamespace(
                 time=sensorless_ao.time.time, sleep=self.settling_delays.append
             ),
-        )
-        monkeypatch.setattr(
-            elveflow_control, "time", SimpleNamespace(sleep=self.settling_delays.append)
         )
         self.core.mda.events.frameReady.connect(self.record_frame)
 

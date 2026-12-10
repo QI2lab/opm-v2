@@ -1,6 +1,7 @@
 """Test launcher arguments and logging with application creation mocked."""
 
 import logging
+from importlib import import_module
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -76,10 +77,7 @@ def test_instrument_launch_fails_before_gui_or_hardware_creation(monkeypatch):
     create_gui.assert_not_called()
 
 
-def test_unmocked_serial_and_firmata_connections_are_blocked():
-    import pyfirmata2
-    import serial
-
-    for transport in (serial.Serial, pyfirmata2.Arduino):
-        with pytest.raises(AssertionError, match="Hardware I/O"):
-            transport(port="COM1")
+@pytest.mark.parametrize("sdk", ["PyDAQmx", "PiUsbNet", "clr", "wavekit_py"])
+def test_unmocked_vendor_sdks_are_blocked(sdk):
+    with pytest.raises(ModuleNotFoundError):
+        import_module(sdk)

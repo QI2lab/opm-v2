@@ -21,7 +21,7 @@ Windows CI runs each category separately and combines coverage.
 
 - [simulation](../src/opm_v2/simulation/): shared demo/test device drivers,
   camera, stage, and fluorescent specimen. The production engine executes
-  waveform playback, AO, autofocus, and fluidics in both modes.
+  waveform playback, AO, and autofocus in both modes.
 - [_hardware_mocks.py](_hardware_mocks.py) and [_simulated_opm.py](_simulated_opm.py):
   test-only command traces and faults at the device boundaries.
 - [_specimen.py](_specimen.py): landmark checks for saved OME-Zarr tiles and

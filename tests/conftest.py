@@ -26,18 +26,9 @@ def hardware_io_boundary(monkeypatch) -> None:
     """Reject instrument configuration and real device transports in every test."""
     import importlib
 
-    import pyfirmata2
-    import serial
-
     from opm_v2 import _app
     from opm_v2._update_config_widget import OPMSettingsV2
 
-    def unmocked_transport(*_args, **_kwargs):
-        """Fail any attempted direct serial hardware access."""
-        raise AssertionError("Hardware I/O must use a test mock")
-
-    monkeypatch.setattr(serial, "Serial", unmocked_transport)
-    monkeypatch.setattr(pyfirmata2, "Arduino", unmocked_transport)
     # Real loaders remain testable, but can only load an explicitly installed fake.
     for module in ("PyDAQmx", "PiUsbNet", "clr", "wavekit_py"):
         monkeypatch.setitem(sys.modules, module, None)
@@ -87,12 +78,10 @@ def hardware_io_boundary(monkeypatch) -> None:
 def reset_acquisition_singletons(hardware_io_boundary):
     """Give each test a fresh set of hardware controller instances."""
     from opm_v2.hardware.AOMirror import AOMirror
-    from opm_v2.hardware.APump import APump
-    from opm_v2.hardware.ElveFlow import OB1Controller
     from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
     from opm_v2.hardware.PicardShutter import PicardShutter
 
-    controllers = (AOMirror, APump, OB1Controller, OPMNIDAQ, PicardShutter)
+    controllers = (AOMirror, OPMNIDAQ, PicardShutter)
     for controller in controllers:
         controller.reset_instance()
     yield

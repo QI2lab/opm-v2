@@ -2045,11 +2045,9 @@ dependencies = [
     { name = "ome-writers", extra = ["tensorstore"] },
     { name = "pycparser" },
     { name = "pydaqmx", marker = "sys_platform == 'win32'" },
-    { name = "pyfirmata2" },
     { name = "pymmcore-gui" },
     { name = "pymmcore-plus", extra = ["cli", "simulate"] },
     { name = "pymmcore-widgets" },
-    { name = "pyserial" },
     { name = "pythonnet", marker = "sys_platform == 'win32'" },
     { name = "scipy" },
     { name = "shapely" },
@@ -2098,11 +2096,9 @@ requires-dist = [
     { name = "prek", marker = "extra == 'dev'", specifier = "==0.6.1" },
     { name = "pycparser", specifier = ">=2.21" },
     { name = "pydaqmx", marker = "sys_platform == 'win32'" },
-    { name = "pyfirmata2" },
     { name = "pymmcore-gui", git = "https://github.com/pymmcore-plus/pymmcore-gui?rev=6729b9a08dc0d1ae9ac5a5d2e462552334f74c8b" },
     { name = "pymmcore-plus", extras = ["cli", "simulate"], git = "https://github.com/pymmcore-plus/pymmcore-plus?rev=430dda178cb39d13f9a7a8172c89e55b42145070" },
     { name = "pymmcore-widgets", git = "https://github.com/pymmcore-plus/pymmcore-widgets?rev=7081a593f3431594448f1a5e9f0f9dd4b7477c22" },
-    { name = "pyserial" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=7" },
@@ -2674,18 +2670,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/15/44/b3a8f63576513e88ad7b072389c48f5ec17b55ea48234f9d9cbcf3bdfe2a/pydaqmx-1.4.7.tar.gz", hash = "sha256:95b0c065bc14f27ea12f8415cd400b870972e659a0d72120627ce5250ac5d161", size = 18191, upload-time = "2025-03-12T17:18:53.021Z" }
 
 [[package]]
-name = "pyfirmata2"
-version = "2.5.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pyserial" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/e2/16/60f33d9b37dccffeeabdc46c4ea751ddeb585fc72ac47243eecfdf718079/pyFirmata2-2.5.1.tar.gz", hash = "sha256:5ef8fc5caec084e72c6b7f199362a743854c9bd63a93cacbaa0c7bbb99efef75", size = 15523, upload-time = "2024-11-27T08:15:25.179Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/2b/3b/fca22decea624feffb82f5feb3e898a167b0b0e9f93614faec86a2a13e66/pyFirmata2-2.5.1-py3-none-any.whl", hash = "sha256:0b5479b152afb6902b5c7c458d4fd496957776db98287e4b317c21269ebe908e", size = 14640, upload-time = "2024-11-27T08:15:09.752Z" },
-]
-
-[[package]]
 name = "pygments"
 version = "2.21.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2889,15 +2873,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/fd/af/7d1d9fb380a05566a330626198d0336a7f7c0153f1470e9e58b3a5484360/pyrepl-0.11.5.tar.gz", hash = "sha256:ca5ac139835636005bed2bb0b6e2168de31a093e03a5b95edccbdbb7ca69b6fc", size = 51871, upload-time = "2026-08-02T11:52:24.539Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cc/38/79b886bbee79d35063e1fff2c370b46e9ecc2c4c39acef583bc8c2f07d3d/pyrepl-0.11.5-py3-none-any.whl", hash = "sha256:ee3aeb23427c7e8e2abbecf003e59ebc7af331e61e3f6b65c10f6b3962ad1ae7", size = 55573, upload-time = "2026-08-02T11:52:23.327Z" },
-]
-
-[[package]]
-name = "pyserial"
-version = "3.5"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/1e/7d/ae3f0a63f41e4d2f6cb66a5b57197850f919f59e558159a4dd3a818f5082/pyserial-3.5.tar.gz", hash = "sha256:3c77e014170dfffbd816e6ffc205e9842efb10be9f58ec16d3e8675b4925cddb", size = 159125, upload-time = "2020-11-23T03:59:15.045Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/bc/587a445451b253b285629263eb51c2d8e9bcea4fc97826266d186f96f558/pyserial-3.5-py2.py3-none-any.whl", hash = "sha256:c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0", size = 90585, upload-time = "2020-11-23T03:59:13.41Z" },
 ]
 
 [[package]]

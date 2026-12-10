@@ -1,4 +1,4 @@
-"""Device-boundary fakes for the serial pump, Picard SDK, and NI tasks."""
+"""Device-boundary fakes for Picard, WaveKit, and NI SDKs."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,19 +11,10 @@ from opm_v2.simulation.daq import CameraExposure as CameraExposure
 from opm_v2.simulation.daq import DAQDriver as SimulatedDAQDriver
 from opm_v2.simulation.daq import DAQTask as SimulatedDAQTask
 from opm_v2.simulation.peripherals import (
-    FirmataBoard as SimulatedFirmataBoard,
-)
-from opm_v2.simulation.peripherals import (
-    FirmataPin as SimulatedFirmataPin,
-)
-from opm_v2.simulation.peripherals import (
     PicardDevice as SimulatedPicardDevice,
 )
 from opm_v2.simulation.peripherals import (
     PicardDriver as SimulatedPicardDriver,
-)
-from opm_v2.simulation.peripherals import (
-    PumpSerial as SimulatedPumpSerial,
 )
 from opm_v2.simulation.peripherals import (
     UsbError as UsbError,
@@ -85,26 +76,6 @@ class DemoCore(CMMCorePlus):
         return super().loadDevice(label, moduleName, deviceName)
 
 
-class PumpSerial(SimulatedPumpSerial):
-    """Trace the simulated pump's actual byte protocol."""
-
-    identification = "MOCK PUMP"
-
-    def __init__(self, **settings):
-        super().__init__(**settings)
-        self.settings = settings
-        self.writes = []
-        self.commands = []
-
-    def write(self, data):
-        self.writes.append(data)
-        super().write(data)
-
-    def _command(self, command):
-        self.commands.append(command)
-        super()._command(command)
-
-
 class PicardDevice(SimulatedPicardDevice):
     """Trace shutter requests and inject acknowledgement failures."""
 
@@ -131,38 +102,6 @@ class PicardDevice(SimulatedPicardDevice):
 class PicardDriver(SimulatedPicardDriver):
     def __init__(self, device=None):
         super().__init__(device if device is not None else PicardDevice())
-
-
-class FirmataPin(SimulatedFirmataPin):
-    def __init__(self, board):
-        super().__init__(board)
-        self.writes = []
-
-    def write(self, value):
-        if self.value and not value:
-            self.board.pulses += 1
-        self.writes.append(bool(value))
-        super().write(value)
-
-
-class FirmataBoard(SimulatedFirmataBoard):
-    """Record actual simulated board commands for handshake assertions."""
-
-    pin_type = FirmataPin
-
-    def __init__(self):
-        super().__init__()
-        self.pin_requests = []
-        self.intervals_ms = []
-        self.pulses = 0
-
-    def get_pin(self, location):
-        self.pin_requests.append(location)
-        return super().get_pin(location)
-
-    def setSamplingInterval(self, interval):
-        self.intervals_ms.append(interval)
-        super().setSamplingInterval(interval)
 
 
 class DAQTask(SimulatedDAQTask):

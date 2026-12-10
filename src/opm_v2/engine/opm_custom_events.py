@@ -13,7 +13,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
-ACTION_FLUIDICS = "Fluidics"
 ACTION_AO_OPTIMIZE = "AO-optimize"
 ACTION_AO_GRID = "AO-grid"
 ACTION_AO_MIRROR_UPDATE = "AO-mirrorUpdate"
@@ -167,32 +166,6 @@ def _ao_payload(config: dict, output_dir_path: Path | None = None) -> dict:
         "time_idx": 0,
         "output_path": output_dir_path,
     }
-
-
-def create_fluidics_event(total_rounds: int, current_round: int) -> MDAEvent:
-    """Create an event that runs a fluidics round.
-
-    Parameters
-    ----------
-    total_rounds : int
-        Total fluidics rounds.
-    current_round : int
-        Current fluidics round index.
-
-    Returns
-    -------
-    MDAEvent
-        Fluidics custom-action event.
-    """
-    return _custom_event(
-        ACTION_FLUIDICS,
-        {
-            "Fluidics": {
-                "total_rounds": int(total_rounds),
-                "current_round": int(current_round),
-            }
-        },
-    )
 
 
 def create_ao_optimize_event(

@@ -32,7 +32,6 @@ from opm_v2.engine.opm_custom_events import (
     ACTION_AO_OPTIMIZE,
     ACTION_ASI_SETUP_SCAN,
     ACTION_DAQ,
-    ACTION_FLUIDICS,
     ACTION_MIRROR_MOVE,
     ACTION_O2O3_AUTOFOCUS,
     ACTION_STAGE_MOVE,
@@ -49,7 +48,6 @@ from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
 from opm_v2.utils.ao_policy import AOCorrectionHistory
 from opm_v2.utils.autofocus_remote_unit import manage_O3_focus
-from opm_v2.utils.elveflow_control import run_fluidic_program
 from opm_v2.utils.laser_modes import (
     is_simultaneous,
     laser_power_properties,
@@ -1325,13 +1323,6 @@ class OPMEngineV2(MDAEngine):
 
             elif action_name == ACTION_DAQ:
                 self.opmDAQ.start_waveform_playback()
-
-            elif action_name == ACTION_FLUIDICS:
-                info(
-                    "FLUIDICS",
-                    "Sending TTL pulse to OB1 to CLEAVE and apply READOUTS.",
-                )
-                run_fluidic_program(True)
 
             elif action_name == ACTION_AO_MIRROR_UPDATE:
                 coeffs = data_dict["AOmirror"]["modal_coeffs"]

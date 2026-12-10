@@ -53,7 +53,6 @@ from opm_v2.engine.opm_custom_events import (
     create_asi_scan_setup_event,
     create_daq_event,
     create_daq_move_event,
-    create_fluidics_event,
     create_o2o3_autofocus_event,
     create_stage_event,
 )
@@ -986,7 +985,7 @@ def _resolve_image_spatial_plan(
 
 
 def _timepoint_plan(
-    time_plan: AnyTimePlan | None, fluidics_mode: str, *, default_timed: bool = False
+    time_plan: AnyTimePlan | None, *, default_timed: bool = False
 ) -> tuple[float | None, ...]:
     """Resolve native absolute start times and continuous image blocks.
 
@@ -994,8 +993,6 @@ def _timepoint_plan(
     ----------
     time_plan : AnyTimePlan or None
         Native useq interval, duration, or multiphase plan.
-    fluidics_mode : str
-        None-equivalent 'none' or number of fluidics rounds.
     default_timed : bool
         Whether a single acquisition without a Time plan has a timer.
 
@@ -1003,10 +1000,8 @@ def _timepoint_plan(
     -------
     tuple[float or None, ...]
         One start time in seconds per timepoint. None denotes a continuation
-        without a timed boundary, or a fluidics round controlled externally.
+        without a timed boundary.
     """
-    if fluidics_mode != "none":
-        return (None,) * int(fluidics_mode)
     if time_plan is None:
         return (0.0 if default_timed else None,)
     starts = tuple(time_plan)
@@ -1545,10 +1540,8 @@ class AOEventScheduler:
         autofocus_event: MDAEvent | None,
         *,
         time_idx: int,
-        n_time_steps: int,
         start_time: float | None,
         timepoint_due: bool,
-        fluidics_mode: str,
         o2o3_mode: str,
     ) -> bool:
         """Schedule each timepoint's setup in physical command order.
@@ -1559,14 +1552,14 @@ class AOEventScheduler:
             Event list extended in place.
         autofocus_event : MDAEvent or None
             Prepared O2-O3 action when focus is enabled.
-        time_idx, n_time_steps : int
-            Current zero-based timepoint and total count.
+        time_idx : int
+            Current zero-based timepoint.
         start_time : float or None
             Native timed boundary, in seconds.
         timepoint_due : bool
             Whether this timepoint permits new timed AO and focus measurements.
-        fluidics_mode, o2o3_mode : str
-            Effective fluidics and autofocus schedules.
+        o2o3_mode : str
+            Effective autofocus schedule.
 
         Returns
         -------
@@ -1574,8 +1567,6 @@ class AOEventScheduler:
             Whether a global AO map was scheduled before the imaging tiles.
         """
         measured = False
-        if fluidics_mode != "none" and time_idx != 0:
-            events.append(create_fluidics_event(n_time_steps, time_idx))
         if time_idx == 0:
             first_position = self._stage_positions[0]
             if not self._projection:
@@ -2048,8 +2039,7 @@ def setup_timelapse(
     Raises
     ------
     ValueError
-        If fluidics rounds are enabled, the time plan is missing, or spatial
-        planning yields no positions.
+        If the time plan is missing or spatial planning yields no positions.
     """
     debug("SETUP TIMELAPSE", "Setting up a timelapse acquisition.")
 
@@ -2057,11 +2047,6 @@ def setup_timelapse(
     daq_config = acq_config["DAQ"]
     ao_mode = acq_config["AO"]["ao_mode"]
     o2o3_mode = acq_config["o2o3_mode"]
-    if acq_config["fluidics"] != "none":
-        raise ValueError(
-            "Timelapse acquires each mirror plane's time series before moving to "
-            "the next plane. Fluidics rounds require projection, mirror, or stage mode."
-        )
 
     camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
@@ -2100,7 +2085,7 @@ def setup_timelapse(
 
     if mda_time_plan is None:
         raise ValueError("Timelapse mode requires an MDA Time plan")
-    timepoints = _timepoint_plan(mda_time_plan, "none")
+    timepoints = _timepoint_plan(mda_time_plan)
     n_time_steps = len(timepoints)
     if all(start is None for start in timepoints):
         ao_mode, o2o3_mode = _continuous_optimization_modes(ao_mode, o2o3_mode)
@@ -2397,7 +2382,6 @@ def _setup_image_scan(
     daq_config = acq["DAQ"]
     ao_mode = acq["AO"]["ao_mode"]
     o2o3_mode = acq["o2o3_mode"]
-    fluidics_mode = acq["fluidics"]
     pixel_size_um = float(mmc.getPixelSizeUm())
     scan_range_um = float(daq_config["scan_range_um"])
     camera_crop_x = int(acq["camera_roi"]["crop_x"])
@@ -2438,15 +2422,10 @@ def _setup_image_scan(
     o2o3_event = _configured_autofocus_event(config) if o2o3_mode != "none" else None
     timepoints = _timepoint_plan(
         sequence_plans["time"],
-        fluidics_mode,
         default_timed=not projection,
     )
     n_time_steps = len(timepoints)
-    if (
-        not projection
-        and fluidics_mode == "none"
-        and all(start is None for start in timepoints)
-    ):
+    if not projection and all(start is None for start in timepoints):
         ao_mode, o2o3_mode = _continuous_optimization_modes(ao_mode, o2o3_mode)
 
     stage_positions, sample_depths_um, spatial_geometry = _resolve_image_spatial_plan(
@@ -2488,15 +2467,13 @@ def _setup_image_scan(
     for time_idx in trange(n_time_steps, desc="Timepoints:", leave=True):
         timepoint_start_index = len(opm_events)
         start_time = timepoints[time_idx]
-        timepoint_due = projection or fluidics_mode != "none" or start_time is not None
+        timepoint_due = projection or start_time is not None
         ran_global_grid = ao_scheduler.append_timepoint_setup(
             opm_events,
             o2o3_event,
             time_idx=time_idx,
-            n_time_steps=n_time_steps,
             start_time=start_time,
             timepoint_due=timepoint_due,
-            fluidics_mode=fluidics_mode,
             o2o3_mode=o2o3_mode,
         )
         for pos_idx, position in enumerate(stage_positions):
@@ -2603,7 +2580,6 @@ def setup_stagescan(
     stage_config = acq_config["stage_scan"]
     ao_mode = acq_config["AO"]["ao_mode"]
     o2o3_mode = acq_config["o2o3_mode"]
-    fluidics_mode = acq_config["fluidics"]
 
     camera_crop_y = int(acq_config["camera_roi"]["crop_y"])
     camera_crop_x = int(acq_config["camera_roi"]["crop_x"])
@@ -2651,7 +2627,7 @@ def setup_stagescan(
     )
 
     # Define the time indexing
-    timepoints = _timepoint_plan(mda_time_plan, fluidics_mode)
+    timepoints = _timepoint_plan(mda_time_plan)
     n_time_steps = len(timepoints)
 
     region_coverslip_plane: CoverslipPlane | None = None
@@ -2910,10 +2886,8 @@ def setup_stagescan(
             opm_events,
             o2o3_event,
             time_idx=time_idx,
-            n_time_steps=n_time_steps,
             start_time=start_time,
             timepoint_due=True,
-            fluidics_mode=fluidics_mode,
             o2o3_mode=o2o3_mode,
         )
 

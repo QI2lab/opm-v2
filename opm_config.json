@@ -26,14 +26,6 @@
             "637nm",
             "730nm"
         ],
-        "fluidics_modes": [
-            "none",
-            "1",
-            "2",
-            "8",
-            "11",
-            "16"
-        ],
         "ao_metrics": [
             "DCT",
             "localize_gauss_2d",
@@ -81,7 +73,6 @@
         "stage_explorer_scratch_dir": "F:/temp",
         "pixel_size_um": 0.115,
         "circular_buffer_mb": 32000,
-        "fluidics_enabled": false,
         "simulate_hardware": false
     },
     "AOMirror": {
@@ -120,11 +111,6 @@
             "Laser 730-30C"
         ]
     },
-    "OB1": {
-        "port": "COM9",
-        "to_OB1_pin": 7,
-        "from_OB1_pin": 8
-    },
     "O2O3-autofocus": {
         "shutter_id": 712,
         "O3_stage_name": "MCL NanoDrive Z Stage",
@@ -144,7 +130,6 @@
     "acq_config": {
         "opm_mode": "mirror",
         "o2o3_mode": "once at start",
-        "fluidics": "none",
         "camera_roi": {
             "center_x": 1050.0,
             "center_y": 1151.0,

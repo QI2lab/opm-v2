@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 import zarr
 from pymmcore_gui._qt.QtCore import Qt
-from pymmcore_gui._qt.QtWidgets import QMessageBox
 from pymmcore_plus.core import SequencedEvent
 from tests._fixtures import channel_widgets, run_saved_acquisition, wait_for_acquisition
 
@@ -16,7 +15,6 @@ from opm_v2.engine.opm_custom_events import (
     ACTION_AO_GRID,
     ACTION_AO_OPTIMIZE,
     ACTION_ASI_SETUP_SCAN,
-    ACTION_FLUIDICS,
     ACTION_O2O3_AUTOFOCUS,
 )
 from opm_v2.engine.opm_engine import OPMEngineV2
@@ -29,7 +27,7 @@ def assert_physical_frames(devices, recorder, scenario, powers):
     assert len(devices.frames) == len(recorder.events)
     active = scenario["active_channels"]
     simultaneous = is_simultaneous(scenario.get("laser_mode"))
-    blanking = scenario["laser_blanking"] or scenario["fluidics"] != "none"
+    blanking = scenario["laser_blanking"]
     camera_channels = 1 if simultaneous else len(active)
     step = scenario["scan_axis_step_um"]
     scan_range = scenario["scan_range_um"]
@@ -163,7 +161,6 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
     mock_app,
     mock_microscope,
     mock_device_drivers,
-    monkeypatch,
 ) -> None:
     """Run one configured OPM mode and its options through persisted pixels."""
     scenario = gui_integration_scenario
@@ -185,7 +182,6 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
         combo_values = {
             settings.cmbx_laser_mode: scenario.get("laser_mode", "interleaved"),
             settings.cmbx_o2o3_mode: scenario["o2o3_mode"],
-            settings.cmbx_fluidics_mode: scenario["fluidics"],
             settings.cmbx_ao_mode: scenario["ao_mode"],
             settings.cmbx_ao_starting_correction: ao_options["starting_correction"],
             settings.cmbx_ao_sequential_correction: ao_options["sequential_correction"],
@@ -274,7 +270,6 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
             == scenario["camera_shape"][1]
         )
         assert persisted["acq_config"]["o2o3_mode"] == scenario["o2o3_mode"]
-        assert persisted["acq_config"]["fluidics"] == scenario["fluidics"]
         for option, value in {
             "ao_mode": scenario["ao_mode"],
             **ao_options,
@@ -283,9 +278,6 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
 
         sequence = sequence_for_scenario(scenario)
         requested_output = workspace_tmp_path / "data.ome.zarr"
-        monkeypatch.setattr(
-            QMessageBox, "information", lambda *_args: QMessageBox.StandardButton.Yes
-        )
         started_events = run_saved_acquisition(
             controller, qtbot, sequence, requested_output, timeout=60_000
         )
@@ -400,7 +392,7 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
         )
         assert {
             frame["event_metadata"]["DAQ"]["blanking"] for frame in stored_frames
-        } == {scenario["laser_blanking"] or scenario["fluidics"] != "none"}
+        } == {scenario["laser_blanking"]}
         assert {
             frame["event_metadata"]["DAQ"]["current_channel"] for frame in stored_frames
         } == (
@@ -458,13 +450,6 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
         else:
             assert ACTION_ASI_SETUP_SCAN not in actions
             assert not devices.scan_starts
-        if scenario["fluidics"] not in {"none", "1"}:
-            assert ACTION_FLUIDICS in actions
-            assert len(mock_device_drivers.boards) == int(scenario["fluidics"]) - 1
-            assert all(
-                board.pulses == 1 and board.closed and not board.pending_ack
-                for board in mock_device_drivers.boards
-            )
         if scenario["o2o3_mode"] != "none":
             assert ACTION_O2O3_AUTOFOCUS in actions
             alignment_frames = [m for m in devices.measurements if m.alignment_open]

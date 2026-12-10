@@ -89,7 +89,7 @@ def prepare_demo_config(core: CMMCorePlus, config: dict, directory: Path) -> dic
     """Adapt physical camera settings and paths to an isolated demo configuration."""
     result = deepcopy(config)
     opm = result["OPM"]
-    opm.update(simulate_hardware=True, circular_buffer_mb=64, fluidics_enabled=True)
+    opm.update(simulate_hardware=True, circular_buffer_mb=64)
     camera = result["Camera"]
     acquisition = result["acq_config"]
     camera_id = core.getCameraDevice()

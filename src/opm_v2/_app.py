@@ -37,7 +37,6 @@ from pymmcore_gui._qt.QtCore import QEvent, QObject, Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import (
     QApplication,
     QHeaderView,
-    QMessageBox,
     QTabBar,
 )
 from pymmcore_gui.actions import ActionInfo, CoreAction, QCoreAction, WidgetActionInfo
@@ -57,7 +56,6 @@ from opm_v2.engine.setup_events import (
 )
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.camera import apply_camera_settings, camera_roi_from_center
-from opm_v2.hardware.ElveFlow import OB1Controller
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.PicardShutter import PicardShutter
 from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
@@ -1117,7 +1115,6 @@ class OPMAppController:
         self.opm_ao_mirror = None
         self.opm_nidaq = None
         self.opm_picard_shutter = None
-        self.ob1_controller = None
         self.opm_engine = None
         self.data_handler = None
         self._picard_state_timer = None
@@ -1391,11 +1388,6 @@ class OPMAppController:
                     "close Picard shutter",
                     self.opm_picard_shutter.shutDown,
                 )
-            if (
-                self.ob1_controller is not None
-                and self.ob1_controller.board is not None
-            ):
-                self._cleanup("close OB1 controller", self.ob1_controller.close_board)
             if self.opm_ao_mirror is not None:
                 self._cleanup("disconnect AO mirror", self.opm_ao_mirror.disconnect)
             if self._simulation is not None:
@@ -1421,7 +1413,6 @@ class OPMAppController:
             AOMirror.reset_instance()
             OPMNIDAQ.reset_instance()
             PicardShutter.reset_instance()
-            OB1Controller.reset_instance()
             self._opm_mda_thread = None
             self.info("OPM SHUTDOWN COMPLETE", "Application resources released.")
         finally:
@@ -1647,21 +1638,6 @@ class OPMAppController:
             f"Shutter id: {self.config['O2O3-autofocus']['shutter_id']}",
             "Startup state: closed",
         )
-
-        # ------------------------------------------------------------------------------#
-        # Fluidics
-        # ------------------------------------------------------------------------------#
-
-        if bool(self.config["OPM"].get("fluidics_enabled", False)):
-            self.ob1_controller = OB1Controller(
-                port=str(self.config["OB1"]["port"]),
-                to_OB1_pin=int(self.config["OB1"]["to_OB1_pin"]),
-                from_OB1_pin=int(self.config["OB1"]["from_OB1_pin"]),
-                simulate=self.simulate_hardware,
-            )
-            self.debug("FLUIDICS INITIALIZED", "OB1 controller enabled")
-        else:
-            self.debug("FLUIDICS SKIPPED", "config['OPM']['fluidics_enabled'] is false")
 
     def connect_signals(self) -> None:
         """Connect Micro-Manager and OPM widget signals to controller methods."""
@@ -2493,7 +2469,6 @@ class OPMAppController:
         opm_mode = self.config["acq_config"]["opm_mode"]
         ao_mode = self.config["acq_config"]["AO"]["ao_mode"]
         o2o3_mode = self.config["acq_config"]["o2o3_mode"]
-        fluidics_mode = self.config["acq_config"]["fluidics"]
         optimize_now = ("now" in ao_mode) or ("now" in o2o3_mode)
 
         if optimize_now:
@@ -2525,11 +2500,6 @@ class OPMAppController:
             )
             return
 
-        if ("none" not in fluidics_mode) and not optimize_now:
-            if not self.confirm_fluidics_ready():
-                return
-            self.info("FLUIDICS ACCEPTED", "ESI sequence confirmed by user")
-
         try:
             if output and not optimize_now:
                 output = self.timestamped_output_path(output)
@@ -2538,7 +2508,6 @@ class OPMAppController:
                 f"OPM mode: {opm_mode}",
                 f"AO mode: {ao_mode}",
                 f"O2O3 mode: {o2o3_mode}",
-                f"Fluidics mode: {fluidics_mode}",
                 f"Output path: {output}",
             )
             opm_events, handler = self.create_opm_events(optimize_now, opm_mode, output)
@@ -2581,22 +2550,6 @@ class OPMAppController:
         else:
             parent_stem = output.stem
         return create_run_directory(output.parent, parent_stem) / output.name
-
-    def confirm_fluidics_ready(self) -> bool:
-        """Ask whether the external ESI/fluidics sequence is ready.
-
-        Returns
-        -------
-        bool
-            ``True`` when the user confirms readiness.
-        """
-        response = QMessageBox.information(
-            self.mda_widget,
-            "!WARNING! ESI MUST BE RUNNING!",
-            "IS ESI SEQUENCE LOADED AND STARTED?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-        )
-        return response is QMessageBox.StandardButton.Yes
 
     def create_opm_events(
         self,

@@ -375,7 +375,6 @@ def test_every_custom_combo_box_option_persists(
         (settings.cmbx_opm_mode, ("acq_config", "opm_mode"), str),
         (settings.cmbx_laser_mode, ("acq_config", "DAQ", "laser_mode"), str),
         (settings.cmbx_o2o3_mode, ("acq_config", "o2o3_mode"), str),
-        (settings.cmbx_fluidics_mode, ("acq_config", "fluidics"), str),
         (settings.cmbx_ao_mode, ("acq_config", "AO", "ao_mode"), str),
         (
             settings.cmbx_ao_starting_correction,
@@ -417,7 +416,6 @@ def test_every_custom_combo_box_option_persists(
     } == {
         "cmbx_opm_mode",
         "cmbx_o2o3_mode",
-        "cmbx_fluidics_mode",
         "cmbx_laser_blanking",
         "cmbx_laser_mode",
         "cmbx_ao_active_channel",
@@ -437,7 +435,6 @@ def test_every_custom_combo_box_option_persists(
                 option
             )
 
-    settings.cmbx_fluidics_mode.setCurrentText("none")
     for index, option in enumerate(_combo_items(settings.cmbx_laser_blanking)):
         _select_combo(qtbot, settings.cmbx_laser_blanking, index)
         persisted = _read_config(config_path)

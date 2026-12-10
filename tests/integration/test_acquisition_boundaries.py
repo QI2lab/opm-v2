@@ -7,11 +7,9 @@ from threading import Event
 import numpy as np
 import pytest
 from pymmcore_gui._qt.QtCore import Qt
-from pymmcore_gui._qt.QtWidgets import QMessageBox
 from pymmcore_plus import FocusDirection
 from pymmcore_plus.mda._thread_relay import MDARelayThread
 from tests._fixtures import hold_exposure, run_saved_acquisition, wait_for_acquisition
-from tests._hardware_mocks import FirmataBoard
 from useq import GridFromEdges, MDASequence
 
 
@@ -390,7 +388,6 @@ def test_unequal_exposures_are_rejected_before_hardware(
         ("no channels", "equal, positive exposure"),
         ("zero power", "All lasers set to 0"),
         ("no time plan", "requires an MDA Time plan"),
-        ("timelapse fluidics", "Fluidics rounds require"),
         ("zero stage span", "Stage scan range is zero"),
         ("relative grid Z", "Native MDA Z requires absolute top/bottom"),
         ("relative stage Z", "Native MDA Z requires absolute top/bottom"),
@@ -407,11 +404,10 @@ def test_invalid_acquisition_refused_from_run_button(
     qtbot,
     workspace_tmp_path,
     caplog,
-    monkeypatch,
 ):
     mode = (
         "timelapse"
-        if case in {"no time plan", "timelapse fluidics"}
+        if case == "no time plan"
         else "stage"
         if case in {"zero stage span", "relative stage Z"}
         else "mirror"
@@ -424,7 +420,6 @@ def test_invalid_acquisition_refused_from_run_button(
         channel_exposures_ms=(10,) * len(active),
         updates={
             "acq_config": {
-                "fluidics": "2" if case == "timelapse fluidics" else "none",
                 "Positions": {
                     "sample_depth_end_um": 5 if case == "competing depth" else 0
                 },
@@ -454,9 +449,6 @@ def test_invalid_acquisition_refused_from_run_button(
         MDASequence(**spatial, time_plan=time_plan, z_plan=z_plan)
     )
     controller.mda_widget.save_info.setValue(workspace_tmp_path / "invalid.ome.zarr")
-    monkeypatch.setattr(
-        QMessageBox, "information", lambda *_: QMessageBox.StandardButton.Yes
-    )
     qtbot.mouseClick(
         controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
     )
@@ -467,7 +459,7 @@ def test_invalid_acquisition_refused_from_run_button(
         and not devices.measurements
         and not devices.sequence_attempts
     )
-    assert not devices.daq.running() and not devices.drivers.boards
+    assert not devices.daq.running()
 
 
 @pytest.mark.parametrize("grid", [False, True], ids=["single", "grid"])
@@ -535,68 +527,4 @@ def test_rejected_stored_ao_correction_aborts_before_imaging(
         and "correction" in str(thread_errors[0])
     )
     assert devices.measurements and not devices.frames and not devices.sequence_attempts
-    assert not devices.daq.running() and not devices.drivers.daq.digital.any()
-
-
-@pytest.mark.parametrize(
-    "reject_round", [False, True], ids=["cancel-confirmation", "transport-error"]
-)
-def test_fluidics_boundary_does_not_acquire_the_next_round(
-    reject_round,
-    mock_app,
-    mock_microscope,
-    opm_config_factory,
-    qtbot,
-    workspace_tmp_path,
-    monkeypatch,
-    thread_errors,
-):
-    config = opm_config_factory(
-        mode="projection",
-        active_channels=(1,),
-        channel_powers=(25,),
-        channel_exposures_ms=(10,),
-        scan_range_um=8,
-        updates={"acq_config": {"fluidics": "2"}},
-    )
-    controller, _ = mock_app(config)
-    devices = mock_microscope(controller)
-    core = controller.mmc
-    controller.mda_widget.setValue(MDASequence(stage_positions=[(0, 0, 0)]))
-    controller.mda_widget.save_info.setValue(workspace_tmp_path / "fluid.ome.zarr")
-    monkeypatch.setattr(
-        QMessageBox,
-        "information",
-        lambda *_: (
-            QMessageBox.StandardButton.Yes
-            if reject_round
-            else QMessageBox.StandardButton.Cancel
-        ),
-    )
-    if reject_round:
-
-        def disconnect(_self):
-            raise OSError("mock OB1 input transport disconnected")
-
-        monkeypatch.setattr(FirmataBoard, "iterate", disconnect)
-        with wait_for_acquisition(controller, qtbot):
-            qtbot.mouseClick(
-                controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
-            )
-        assert core.mda.status.finish_reason.name == "ERRORED"
-        assert len(thread_errors) == 1 and isinstance(thread_errors[0], OSError)
-        assert len(devices.frames) == 1
-        assert len(devices.drivers.boards) == 1
-        assert (
-            devices.drivers.boards[0].pulses == 1 and devices.drivers.boards[0].closed
-        )
-    else:
-        qtbot.mouseClick(
-            controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
-        )
-        assert (
-            not controller._acquisition_is_running() and controller.data_handler is None
-        )
-        assert not devices.frames and not devices.drivers.boards
-        assert not thread_errors
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()

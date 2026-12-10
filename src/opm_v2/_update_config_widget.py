@@ -358,7 +358,7 @@ class OPMSettingsV2(QWidget):
         )
 
     def _create_mode_settings(self) -> None:
-        """Build acquisition mode, autofocus, shutter, and fluidics controls."""
+        """Build acquisition mode, autofocus, and shutter controls."""
         self.cmbx_opm_mode = self.create_combobox(
             items=self.config["OPM"]["imaging_modes"],
             width=125,
@@ -427,16 +427,6 @@ class OPMSettingsV2(QWidget):
         self.layout_picard_shutter.addWidget(QLabel("O2O3 Picard shutter:"))
         self.layout_picard_shutter.addWidget(self.picard_shutter_button)
 
-        self.cmbx_fluidics_mode = self.create_combobox(
-            items=self.config["OPM"]["fluidics_modes"],
-            width=125,
-            value=self.config["acq_config"]["fluidics"],
-            connect_to_fn=self.update_config,
-        )
-        self.layout_fluidics_mode = QHBoxLayout()
-        self.layout_fluidics_mode.addWidget(QLabel("Fluidics rounds:"))
-        self.layout_fluidics_mode.addWidget(self.cmbx_fluidics_mode)
-
         self.cmbx_laser_blanking = self.create_combobox(
             items=["on", "off"],
             value=(
@@ -453,7 +443,6 @@ class OPMSettingsV2(QWidget):
         self.layout_opm_settings.addLayout(self.layout_laser_mode)
         self.layout_opm_settings.addLayout(self.layout_o2o3_mode)
         self.layout_opm_settings.addLayout(self.layout_picard_shutter)
-        self.layout_opm_settings.addLayout(self.layout_fluidics_mode)
         self.layout_opm_settings.addLayout(self.layout_laser_blanking)
         self.group_opm_settings = QGroupBox("OPM modes/settings")
         self.group_opm_settings.setLayout(self.layout_opm_settings)
@@ -919,14 +908,12 @@ class OPMSettingsV2(QWidget):
 
         config["acq_config"]["opm_mode"] = self.cmbx_opm_mode.currentText()
         config["acq_config"]["o2o3_mode"] = self.cmbx_o2o3_mode.currentText()
-        config["acq_config"]["fluidics"] = self.cmbx_fluidics_mode.currentText()
         self.spbx_alignment_refocus.setEnabled(
             self.cmbx_ao_mode.currentText() == "optimize now"
             and self.cmbx_ao_daq_mode.currentText() == "2d"
         )
         config["acq_config"]["DAQ"]["laser_blanking"] = (
             self.cmbx_laser_blanking.currentText() == "on"
-            or self.cmbx_fluidics_mode.currentText() != "none"
         )
         laser_mode = self.cmbx_laser_mode.currentText()
         simultaneous = is_simultaneous(laser_mode)

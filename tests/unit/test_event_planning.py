@@ -248,8 +248,14 @@ def test_apply_timepoint_timing_only_updates_first_timepoint_event() -> None:
     ],
 )
 def test_timepoint_plan_uses_native_offsets_and_zero_interval_blocks(plan, expected):
-    assert _timepoint_plan(plan, "none") == expected
-    assert _timepoint_plan(plan, "2") == (None, None)
+    assert _timepoint_plan(plan) == expected
+
+
+@pytest.mark.parametrize("default_timed", [False, True])
+def test_timepoint_plan_without_native_plan_is_one_timepoint(default_timed):
+    assert _timepoint_plan(None, default_timed=default_timed) == (
+        0.0 if default_timed else None,
+    )
 
 
 def test_absolute_grid_ignores_native_z_only_position():

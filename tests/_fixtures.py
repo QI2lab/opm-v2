@@ -170,14 +170,12 @@ class OpmConfigFactory:
             {
                 "OPM": {
                     "simulate_hardware": True,
-                    "fluidics_enabled": False,
                     "circular_buffer_mb": 64,
                 },
                 "Camera": {"camera_id": self.camera_id},
                 "acq_config": {
                     "opm_mode": mode,
                     "o2o3_mode": "none",
-                    "fluidics": "none",
                     "camera_roi": {
                         "center_x": self.camera_width // 2,
                         "center_y": self.camera_height // 2,
@@ -912,7 +910,6 @@ def opm_config_from_scenario(
             updates={
                 "acq_config": {
                     "o2o3_mode": scenario["o2o3_mode"],
-                    "fluidics": scenario["fluidics"],
                     "AO": {
                         "ao_mode": scenario["ao_mode"],
                         **scenario.get("ao_options", {}),
