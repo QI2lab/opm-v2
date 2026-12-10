@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from pymmcore_widgets import MDAWidget
     from pymmcore_widgets.control._rois.roi_model import ROI
 
+    from opm_v2.handlers.iterative_data_handler import IterativeDataHandler
     from opm_v2.handlers.opm_data_handler import OpmDataHandler
     from opm_v2.simulation.microscope import SimulatedMicroscope
 
@@ -48,6 +49,7 @@ from pymmcore_plus.core import DeviceProperty
 from opm_v2._update_config_widget import OPMSettingsV2
 from opm_v2._viewer_cleanup import install_acquisition_viewer_cleanup
 from opm_v2.engine.debug_printing import debug, info, warning
+from opm_v2.engine.iterative_events import build_iterative_events, segment_end
 from opm_v2.engine.opm_custom_events import STAGE_MOVE_SPEED_METADATA_KEY
 from opm_v2.engine.opm_engine import OPMEngineV2
 from opm_v2.engine.setup_events import (
@@ -56,6 +58,7 @@ from opm_v2.engine.setup_events import (
 )
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.camera import apply_camera_settings, camera_roi_from_center
+from opm_v2.hardware.fluidics import FluidicsController, fluidics_settings
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.PicardShutter import PicardShutter
 from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
@@ -64,9 +67,11 @@ from opm_v2.utils.coverslip import (
     CoverslipPlane,
     fit_coverslip_plane,
 )
+from opm_v2.utils.fluidics_program import first_image_index
 from opm_v2.utils.laser_modes import COMBINED_CHANNELS
 from opm_v2.utils.script_io import create_run_directory
 from opm_v2.widgets._calibration_controls import StageExplorerCalibrationControls
+from opm_v2.widgets._iterative_experiments import IterativeExperimentsWidget
 from opm_v2.widgets._stage_explorer import StageExplorer
 
 DEBUGGING = True
@@ -74,6 +79,7 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "opm_config.json"
 MIN_PROJECTION_EXPOSURE = 50  # ms
 DEFAULT_PROJECTION_EXPOSURE = 150
 OPM_WIDGET_KEY = "opm.settings"
+ITERATIVE_WIDGET_KEY = "opm.iterative"
 OPM_PREVIEW_INTERVAL_MS = 250
 LIVE_DISPLAY_INTERVAL_MS = 33
 MAX_LIVE_FRAMES_PER_TICK = 64
@@ -933,6 +939,20 @@ def _ensure_opm_widget_registered() -> None:
             create_widget=_create_opm_settings_widget,
             dock_area=DockWidgetArea.LeftDockWidgetArea,
         )
+    try:
+        WidgetActionInfo.for_key(ITERATIVE_WIDGET_KEY)
+    except KeyError:
+        WidgetActionInfo(
+            key=ITERATIVE_WIDGET_KEY,
+            text="Iterative Experiments",
+            create_widget=_create_iterative_widget,
+            dock_area=DockWidgetArea.LeftDockWidgetArea,
+        )
+
+
+def _create_iterative_widget(parent: MicroManagerGUI) -> IterativeExperimentsWidget:
+    """Build the iterative tab through the standard GUI widget registry."""
+    return IterativeExperimentsWidget(parent.opm_controller.config, parent)
 
 
 def _create_opm_stage_explorer(parent: QWidget | None) -> StageExplorer:
@@ -976,6 +996,12 @@ def enhance_main_window(main_window: MicroManagerGUI) -> OPMSettingsV2:
                 opm_dock, mda_dock.dockAreaWidget()
             )
         mda_dock.raise_()
+    main_window.get_widget(ITERATIVE_WIDGET_KEY)
+    iterative_dock = main_window.get_dock_widget(ITERATIVE_WIDGET_KEY)
+    if iterative_dock.dockAreaWidget() is not opm_dock.dockAreaWidget():
+        main_window.dock_manager.addDockWidgetTabToArea(
+            iterative_dock, opm_dock.dockAreaWidget()
+        )
     return widget
 
 
@@ -1112,6 +1138,7 @@ class OPMAppController:
         self.mmc = None
         self.mda_widget = None
         self.opm_settings_widget = None
+        self.iterative_widget = None
         self.opm_ao_mirror = None
         self.opm_nidaq = None
         self.opm_picard_shutter = None
@@ -1121,6 +1148,9 @@ class OPMAppController:
         self._mda_preview_timer = None
         self._mda_state_timer = None
         self._opm_preview_last_frame = -1
+        self._opm_preview_path: Path | None = None
+        self._iterative_end: int | None = None
+        self._iterative_output_path: Path | None = None
         self._stage_explorer_polling_was_enabled: bool | None = None
         self._stage_explorer_scratch_dirs: list[TemporaryDirectory] = []
         self._opm_mda_thread = None
@@ -1175,6 +1205,7 @@ class OPMAppController:
             )
             self._simulation.configure_live_powers()
         self.opm_settings_widget = enhance_main_window(self.win)
+        self.iterative_widget = self.win.get_widget(ITERATIVE_WIDGET_KEY)
         self.opm_engine = OPMEngineV2(
             self.mmc,
             self.config_path,
@@ -1633,6 +1664,9 @@ class OPMAppController:
         self.opm_settings_widget.settings_changed.connect(self.update_config_snapshot)
         self.opm_settings_widget.run_requested.connect(self.run_opm_acquisition)
         self.opm_settings_widget.stop_requested.connect(self.request_opm_stop)
+        self.iterative_widget.label_requested.connect(self.run_initial_fluidics)
+        self.iterative_widget.run_requested.connect(self.run_iterative_experiment)
+        self.iterative_widget.stop_requested.connect(self.request_opm_stop)
         self.opm_settings_widget.picard_shutter_requested.connect(
             self.set_picard_shutter_open
         )
@@ -1659,6 +1693,7 @@ class OPMAppController:
         self._mda_state_timer.timeout.connect(
             self.sync_stage_explorer_acquisition_footprint
         )
+        self._mda_state_timer.timeout.connect(self._poll_iterative_state)
         self._mda_state_timer.start()
 
         viewers_manager = getattr(self.win, "_viewers_manager", None)
@@ -1679,6 +1714,7 @@ class OPMAppController:
         self._core_signal_connections = [
             (mda_events.sequenceFinished, self._on_mda_sequence_finished),
             (mda_events.sequenceStarted, self._on_mda_sequence_started),
+            (mda_events.eventStarted, self.iterative_widget.on_event_started),
             (
                 mda_events.sequenceFinished,
                 self.opm_settings_widget.set_acquisition_idle,
@@ -1749,12 +1785,13 @@ class OPMAppController:
         if viewer is None:
             return
 
-        if viewer.data_wrapper is None:
+        if viewer.data_wrapper is None or self._opm_preview_path != handler.path:
             view = handler.get_view()
             if view is None:
                 return
 
             viewer.data = view
+            self._opm_preview_path = handler.path
             self.info(
                 "OPM MDA PREVIEW READY",
                 "Displaying the complete dimensional OPM acquisition",
@@ -1987,7 +2024,10 @@ class OPMAppController:
 
     @contextmanager
     def _mda_handoff(
-        self, handler: OpmDataHandler | None, *, opm_acquisition: bool
+        self,
+        handler: OpmDataHandler | IterativeDataHandler | None,
+        *,
+        opm_acquisition: bool,
     ) -> Iterator[None]:
         """Transfer hardware ownership to one MDA, rolling back a failed dispatch.
 
@@ -2009,6 +2049,7 @@ class OPMAppController:
         # Finalize its writer before replacing it with the next acquisition's.
         self.restore_live_preview_after_mda()
         self.data_handler = handler
+        self._opm_preview_path = None
         try:
             self.opm_engine.set_config(self.config)
             self.opm_engine.set_tile_retry_prepare(
@@ -2050,6 +2091,7 @@ class OPMAppController:
         self._opm_scan_footprint_active = False
         self.opm_engine.clear_safe_stop()
         self.opm_engine.set_tile_retry_prepare(None)
+        self.opm_engine.set_iterative_output(None)
         if opm_acquisition:
             self._cleanup(
                 "restore acquisition viewers",
@@ -2376,6 +2418,133 @@ class OPMAppController:
             "LIVE PREVIEW DAQ PREPARED",
             "Waveform is stopped and ready for the next Live request.",
         )
+
+    def run_initial_fluidics(self) -> None:
+        """Label the sample before imaging geometry or AO has been configured."""
+        self._run_iterative_segment(initial_labeling=True)
+
+    def run_iterative_experiment(self) -> None:
+        """Continue at the current CSV row until SETUP or program completion."""
+        self._run_iterative_segment(initial_labeling=False)
+
+    def _run_iterative_segment(self, *, initial_labeling: bool) -> None:
+        """Compile a checkpoint segment and dispatch it through the existing MDA."""
+        if self._acquisition_is_running() or self._opm_acquisition_active:
+            return
+        widget = self.iterative_widget
+        if widget is None or not widget.program or widget.cursor >= len(widget.program):
+            return
+        start = widget.cursor
+        if initial_labeling and start != 0:
+            return
+        end = segment_end(widget.program, start)
+        if initial_labeling:
+            end = min(end, first_image_index(widget.program))
+        if end == start:
+            widget.status_label.setText(
+                "The next row is IMAGE; configure imaging and run the experiment."
+            )
+            return
+        handler = None
+        try:
+            config = self.opm_settings_widget.acquisition_snapshot()
+            config["Fluidics"] = widget.hardware_snapshot()
+            validator = FluidicsController(
+                self.mmc, fluidics_settings(config), stop_requested=lambda: False
+            )
+            # Validate all later rows before the first labeling reagent is used.
+            validator.validate_program(widget.program)
+            imaging = any(step.command == "IMAGE" for step in widget.program[start:end])
+            sequence = None
+            output = None
+            if start == 0:
+                self._iterative_output_path = None
+            if imaging:
+                acquisition = config["acq_config"]
+                if (
+                    "now" in acquisition["AO"]["ao_mode"]
+                    or "now" in acquisition["o2o3_mode"]
+                ):
+                    raise ValueError(
+                        "Choose an acquisition AO/autofocus policy before IMAGE; run Optimize now separately."
+                    )
+                requested = self.mda_widget.prepare_mda()
+                if requested is False:
+                    return
+                if not requested or str(requested) == "memory":
+                    raise ValueError(
+                        "Set a saved OME-Zarr output path in the MDA widget before IMAGE"
+                    )
+                output = self._iterative_output_path
+                if output is None:
+                    output = self.timestamped_output_path(Path(requested))
+                sequence = self.mda_widget.value()
+                positions = self.mda_widget.tab_wdg.isChecked(
+                    self.mda_widget.stage_positions
+                )
+                grid = self.mda_widget.tab_wdg.isChecked(self.mda_widget.grid_plan)
+                if (
+                    "timelapse" in acquisition["opm_mode"]
+                    and not positions
+                    and not grid
+                ):
+                    sequence = sequence.replace(stage_positions=())
+            events, handler = build_iterative_events(
+                self.mmc,
+                config,
+                sequence,
+                widget.program,
+                start=start,
+                end=end,
+                output=output,
+            )
+            if output is not None:
+                self._iterative_output_path = output
+                (output.parent / "iterative_program.json").write_text(
+                    json.dumps(
+                        {
+                            "format": "merfish3d-wfacq",
+                            "time_units": "minutes",
+                            "pump_units": "mbar",
+                            "program": [step.to_dict() for step in widget.program],
+                            "fluidics": config["Fluidics"],
+                            "last_segment_start": start,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            self.update_config_snapshot(config)
+            self._iterative_end = end
+            widget.set_busy(True, own_run=True)
+            widget.status_label.setText(
+                f"Running program rows {start + 1}-{end} through MDA."
+            )
+            with self._mda_handoff(handler, opm_acquisition=True):
+                self.opm_engine.set_iterative_output(handler)
+                self._opm_mda_thread = self.mmc.run_mda(events, output=handler)
+        except Exception as exc:
+            if handler is not None:
+                self._cleanup(
+                    "finalize iterative dispatch", partial(handler.abort_dispatch, exc)
+                )
+            self._iterative_end = None
+            widget.set_busy(False)
+            widget.status_label.setText(f"Experiment could not start: {exc}")
+            self.warning("ITERATIVE EXPERIMENT NOT STARTED", str(exc))
+
+    def _poll_iterative_state(self) -> None:
+        """Update Qt controls after the MDA worker and writer relay both exit."""
+        widget = self.iterative_widget
+        if widget is None:
+            return
+        running = self._acquisition_is_running() or self._opm_acquisition_active
+        if self._iterative_end is not None and not running:
+            end = self._iterative_end
+            self._iterative_end = None
+            widget.finish_segment(end, str(self.mmc.mda.status.finish_reason))
+        else:
+            widget.set_busy(running, own_run=self._iterative_end is not None)
 
     def run_opm_acquisition(self) -> None:
         """Prepare the standard MDA plan and dispatch it through OPM controls."""
