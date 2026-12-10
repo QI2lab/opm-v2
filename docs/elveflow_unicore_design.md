@@ -9,7 +9,7 @@ adapter code and microscope configuration changes are a subsequent step.
 Expose pressure control, SDK flow feedback, and device status as properties of
 one Python `GenericDevice` in the repository's existing `UniMMCore` dependency.
 Keep the current device label, `Elveflow`, and `PressureSetpoint0` interface.
-The OB1 and its attached sensor share one SDK session and one COM4 owner.
+The OB1 and its attached sensor share one SDK session and one COM3 owner.
 The other microscope devices continue using their native Micro-Manager adapters.
 
 ```mermaid
@@ -19,7 +19,7 @@ flowchart LR
     Core --> Device[Elveflow Python GenericDevice]
     Device --> Worker[Single SDK worker process]
     Worker --> SDK[Elveflow64.dll]
-    SDK --> OB1[COM4 / OB1 MK4 / attached flow sensor]
+    SDK --> OB1[COM3 / OB1 MK4 / attached flow sensor]
 ```
 
 Fluidics actions remain useq/MDA events. The adapter owns communication and
@@ -39,7 +39,7 @@ DLL can still contain VIs whose dependencies failed to load.
 
 | Operation | SDK call |
 | --- | --- |
-| Open MK4 | `OB1_Initialization("COM4", 0, 0, 0, 0, ...)` |
+| Open MK4 | `OB1_Initialization("COM3", 0, 0, 0, 0, ...)` |
 | Configure attached sensor | `OB1_Add_Sens(...)` |
 | Configure SDK feedback | `PID_Add_Remote(...)` |
 | Set flow target | `OB1_Set_Sens(...)` |
@@ -60,6 +60,15 @@ Saved ESI files describe a channel-1 flow sensor with model value 6, a range of
 connected sensor, its communication type, or acceptable sample pressure.
 Confirm those details before enabling flow. Do not reuse saved ESI gains until
 their SDK meaning and performance have been checked.
+
+The attached OB1 has ESI name `Kenobi` and serial `48V200000096049`. Windows
+identifies its serial interface as COM3 with **Bus reported device description**
+`OB1 MK4 96049`. COM4 is a separate FTDI serial device. Use the Windows resource
+name for SDK initialization; neither the ESI nickname nor the instrument serial
+number is automatically a valid SDK resource name. Match the expected USB device
+description when selecting a port and fail on ambiguity. Avoid discovering an
+instrument by sending its protocol to unrelated serial devices. Keep the port
+configurable because Windows can renumber it.
 
 The wrapper documents two behaviors that affect the design:
 
@@ -107,7 +116,7 @@ channel `1`. Register additional channel properties only for configured pairs.
 
 | Property | Access | Meaning |
 | --- | --- | --- |
-| `SDKPath`, `Port`, `Backend` | Pre-init | Absolute DLL path; COM4; `SDK` or `Simulator` |
+| `SDKPath`, `Port`, `Backend` | Pre-init | Absolute DLL path; COM3; `SDK` or `Simulator` |
 | Sensor type, communication, calibration, resolution, channel | Pre-init | Explicit sensor configuration checked during initialization |
 | Regulator channel and operating limits | Pre-init | Owned channel, pressure limits, and allowed flow range |
 | `PollIntervalMs`, `CommandTimeoutMs`, `InitializationTimeoutMs` | Pre-init | Bounded communication/supervision settings |
@@ -255,7 +264,7 @@ and number of transitions rather than claiming a failure rate from a brief run.
 Construct/inject one UniMMCore before GUI configuration loading. The current
 application already accepts a provided `CMMCorePlus` subclass. The SDK variant
 of the microscope configuration must omit both the native Elveflow device and
-the SerialManager COM4 device, including references in startup groups. Load
+the SerialManager COM3 device, including references in startup groups. Load
 the Python device under label `Elveflow`; retain the other native devices.
 Keep the current configuration usable until the SDK path is qualified.
 
@@ -323,16 +332,41 @@ Follow-up after the user installed the additional runtime:
   instrument ID `-1`, both inside and outside the sandbox. The canonical VISA
   resource `ASRL4::INSTR` also failed. COM4 remained available for exclusive
   serial opening. No other serial device was probed.
-- Initialization failed before pressure or sensor commands could be executed.
-  No nonzero setpoint was requested. A current ESI connection check and the
-  device's current port/identity are needed before proceeding to hardware tests.
+- Those COM4 attempts failed before pressure or sensor commands could be
+  executed. No nonzero setpoint was requested.
+
+Device identification and successful zero-pressure check:
+
+- The user supplied serial `48V200000096049`, which matches the saved ESI
+  instrument `Kenobi`. Passing that serial directly as the SDK device name also
+  returned 8007; the ESI serial is distinct from the Windows resource name.
+- A read-only Windows device query identified COM3 as `OB1 MK4 96049`. This resolves
+  the earlier connection failures: COM4 belongs to another FTDI device. Its
+  timeouts provide no evidence about the OB1 idle-timeout issue.
+- SDK initialization on COM3 returned 0 with instrument ID 0 in approximately
+  0.19 seconds. Channel-1 zero-pressure commands, digital flow sensor setup
+  (type 6, digital, water calibration, resolution enum 0), five measurement reads,
+  the final zero-pressure command, and SDK destruction all returned 0.
+- The first cached measurements were zero; varying measurements appeared after
+  approximately two seconds. Later values were about 0.8–0.9 mbar and −5 to
+  +0.4 µL/min at a zero-pressure target. Startup needs an acquisition warmup;
+  successful initialization and initial cached zero readings alone must not be
+  treated as proof of fresh physical measurements.
+- `OPM_mmgr.cfg` and its user documentation now use the identified COM3 resource.
+  No nonzero pressure or flow target has been tested. Full feedback and
+  stochastic idle-timeout qualification remain outstanding.
+- A subsequent zero-pressure session passed consecutive 30-second and
+  60-second gaps without application SDK calls, while SDK acquisition remained
+  initialized. The first zero commands and measurement reads after both gaps,
+  final zero command, and destruction all returned 0. Sensor readback changed
+  from −4.8 to +5.4 µL/min across the session. This is an API/idle smoke check,
+  not a completed stochastic-timeout or continuous-freshness qualification.
 
 Implement and qualify in this order:
 
-1. Use the verified worker-local loader setup above, resolve the device
-   initialization failure, and establish instrument identity and zero-pressure
-   SDK communication. Confirm sensor type/channel and any vendor simulator
-   entry point.
+1. Use the verified worker-local loader setup and COM3 device identity above.
+   Preserve the successful zero-pressure communication check, qualify startup
+   freshness, and confirm any vendor simulator entry point.
 2. Build the binding/session, worker, deterministic backend, and UniMMCore
    property adapter with the focused unit/integration checks above.
 3. Qualify safe feedback startup, feedback disable, SDK error visibility,
@@ -346,6 +380,7 @@ Implement and qualify in this order:
 - [Official OB1 SDK example](https://github.com/Elveflow/SDK/blob/d53e5342d48aa11e946c73d5ba2a1920fa502245/DLL/Python/Python_64/Examples/_OB1_EX_.py).
 - [Official SDK binding source](https://github.com/Elveflow/SDK/blob/d53e5342d48aa11e946c73d5ba2a1920fa502245/DLL/Python/Python_64/Elveflow64.py).
 - [Vendor SDK documentation entry point](https://support.elveflow.com/support/solutions/articles/48001031831-user-guide-of-the-software-development-kit-sdk-).
+- [Vendor Python quick start and instrument resource identification](https://support.elveflow.com/support/solutions/articles/48001250589-quick-start-python-sdk).
 - [Vendor ESI and separate x64 runtime setup instructions](https://support.elveflow.com/support/solutions/articles/48001079889-how-to-get-the-esi-software-or-elveflow-sdk-latest-version-).
 - [NI analysis-library workaround for older runtimes on AMD CPUs](https://knowledge.ni.com/KnowledgeArticleDetails?id=kA00Z000000PA60SAG&l=en-US).
 - [Current iterative experiment behavior](iterative_experiments.md).

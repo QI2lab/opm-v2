@@ -70,8 +70,12 @@ replaced by the two-valve mapping below. Use `SETUP` for manual intervention.
 
 ## Hardware and simulation
 
-`OPM_mmgr.cfg` loads **Elveflow / OB1_MK4** on **COM4 at 115200 baud**. The
-default pump label is `Elveflow`, with regulator property `PressureSetpoint0`.
+`OPM_mmgr.cfg` loads **Elveflow / OB1_MK4** on **COM3 at 115200 baud**. Windows
+identifies this device as **OB1 MK4 96049**, matching serial **48V200000096049**;
+COM4 is a different FTDI serial device. If Windows renumbers the ports, identify
+the OB1 using the **Bus reported device description** in Device Manager before
+updating the configuration. The default pump label is `Elveflow`, with regulator
+property `PressureSetpoint0`.
 The iterative tab can select a different loaded device label or regulator.
 All pump communication uses the Micro-Manager adapter.
 
