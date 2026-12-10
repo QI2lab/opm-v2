@@ -52,7 +52,7 @@ def test_projection_time_plan_keeps_both_mirror_sweeps(
         controller, qtbot, sequence, workspace_tmp_path / "projection-time.ome.zarr"
     )
     images = camera_frame_recorder.events
-    assert controller.data_handler.index_sizes["t"] == 3
+    assert controller.data_handler._index_sizes["t"] == 3
     assert {e.index["t"] for e in images} == {0, 1, 2}
     assert all(e.metadata["DAQ"]["mode"] == "projection" for e in images)
     assert all(e.metadata["DAQ"]["image_mirror_range_um"] == 100 for e in images)
@@ -138,7 +138,7 @@ def test_projection_events_support_channels_without_asi(
     assert_standard_image_fields(image_events)
     assert custom_actions.count(ACTION_DAQ) == len(positions)
     assert ACTION_ASI_SETUP_SCAN not in custom_actions
-    assert handler.index_sizes == {"t": 1, "p": len(positions), "c": channel_count}
+    assert handler._index_sizes == {"t": 1, "p": len(positions), "c": channel_count}
 
 
 def test_projection_retiles_stage_explorer_region_in_physical_stage_axes(
@@ -185,7 +185,7 @@ def test_projection_retiles_stage_explorer_region_in_physical_stage_axes(
     assert {event.metadata["Stage"]["y_pos"] for event in image_events} == {200.0}
     assert {event.metadata["Stage"]["z_pos"] for event in image_events} == {7.0}
     assert custom_actions.count(ACTION_DAQ) == 3
-    assert handler.index_sizes == {"t": 1, "p": 3, "c": 1}
+    assert handler._index_sizes == {"t": 1, "p": 3, "c": 1}
 
 
 def test_projection_applies_exported_coverslip_plane(

@@ -26,7 +26,7 @@ def _only_chunk(updates: dict) -> np.ndarray:
 def test_single_tile_is_not_attenuated_by_feather_weights() -> None:
     """Validate single tile is not attenuated by feather weights."""
     compositor = MosaicCompositor(chunk_size=32, overlap=(50, 50))
-    assert compositor.overlap == (50, 50)
+    assert compositor._overlap == (50, 50)
     image = np.arange(24, dtype=np.uint16).reshape(4, 6)
 
     result = _only_chunk(compositor.add_image(image, _transform()))
@@ -76,8 +76,8 @@ def test_repeated_spatial_tile_replaces_previous_frame() -> None:
             np.full((4, 6), value, dtype=np.uint16), transform
         )
 
-    assert compositor.tile_count == 1
-    assert compositor.chunk_count == 1
+    assert len(compositor._tiles) == 1
+    assert len(compositor._chunks) == 1
     np.testing.assert_allclose(_only_chunk(updates), 999)
 
 
@@ -118,8 +118,8 @@ def test_chunks_remain_sparse_across_negative_and_positive_offsets() -> None:
     compositor.add_image(image, _transform(x=-6, y=-6))
     compositor.add_image(image, _transform(x=8, y=8))
 
-    assert compositor.tile_count == 3
-    assert compositor.chunk_count == 3
+    assert len(compositor._tiles) == 3
+    assert len(compositor._chunks) == 3
 
 
 def test_uncovered_pixels_inside_a_chunk_are_transparent_nan() -> None:
@@ -189,7 +189,7 @@ def test_chunked_updates_match_full_weighted_mosaic(rgb):
         tiles[xy] = image + offset
         chunks.update(compositor.add_image(tiles[xy], _transform(*xy)))
         assert_mosaic()
-    assert compositor.tile_count == 3
+    assert len(compositor._tiles) == 3
     weights = np.ones_like(weights)
     chunks.update(compositor.set_overlap((0, 0)))
     assert_mosaic()
@@ -242,10 +242,10 @@ def test_clear_resets_tiles_chunks_and_session_geometry() -> None:
 
     compositor.clear()
 
-    assert compositor.tile_count == 0
-    assert compositor.chunk_count == 0
+    assert len(compositor._tiles) == 0
+    assert len(compositor._chunks) == 0
     compositor.add_image(np.ones((3, 3), dtype=np.uint8), _transform(x=20))
-    assert compositor.tile_count == 1
+    assert len(compositor._tiles) == 1
 
 
 @pytest.mark.parametrize("transpose", [False, True])
@@ -270,4 +270,4 @@ def test_mosaic_rejects_invalid_spatial_transforms(matrix, message):
     compositor = MosaicCompositor()
     with pytest.raises(ValueError, match=message):
         compositor.add_image(np.ones((2, 4)), matrix)
-    assert compositor.tile_count == compositor.chunk_count == 0
+    assert len(compositor._tiles) == len(compositor._chunks) == 0

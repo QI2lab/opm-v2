@@ -62,12 +62,12 @@ def test_native_time_plan_preserves_absolute_boundaries(
         demo_core, config, MDASequence(**spatial, time_plan=plan)
     ).build(workspace_tmp_path / "native-time.ome.zarr")
     try:
-        assert handler.index_sizes["t"] == len(starts)
-        assert handler.acquisition_metadata["planned_timepoint_starts_s"] == list(
+        assert handler._index_sizes["t"] == len(starts)
+        assert handler._acquisition_metadata["planned_timepoint_starts_s"] == list(
             starts
         )
         assert handler._axis_scale("t") == (starts[1] if len(starts) == 3 else None)
-        repeats = handler.index_sizes["z"] if mode == "timelapse" else 1
+        repeats = handler._index_sizes["z"] if mode == "timelapse" else 1
         boundaries = [event for event in events if event.min_start_time is not None]
         assert [event.min_start_time for event in boundaries] == [
             start for start in starts if start is not None
@@ -118,7 +118,7 @@ def test_duration_plan_from_native_qt_widget_runs_to_completion(
         ),
         workspace_tmp_path / "duration.ome.zarr",
     )
-    assert controller.data_handler.index_sizes["t"] == 3
+    assert controller.data_handler._index_sizes["t"] == 3
     assert len(devices.frames) == 6
     assert [
         event.min_start_time for event in started if event.min_start_time is not None

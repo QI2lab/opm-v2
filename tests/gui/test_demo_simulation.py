@@ -166,7 +166,7 @@ def test_demo_acquires_a_specimen_with_focus_and_ao_at_multiple_timepoints(
         assert moves.call_count > 3
         assert abs(demo_core.getPosition(simulation.o3) - simulation.focus_um) < 0.2
         assert names.count(ACTION_ASI_SETUP_SCAN) == 2
-        assert controller.data_handler.index_sizes["t"] == 2
+        assert controller.data_handler._index_sizes["t"] == 2
         assert [
             event.min_start_time for event in events if event.min_start_time is not None
         ] == [0.0, 0.025]

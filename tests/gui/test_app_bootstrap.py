@@ -141,7 +141,7 @@ def test_timelapse_planning_preserves_positions_tab_intent(
     expected = target if positions_selected else current
     images = [event for event in events if "c" in event.index]
     assert images
-    assert handler.index_sizes["p"] == 1
+    assert handler._index_sizes["p"] == 1
     for event in images:
         stage = event.metadata["Stage"]["physical_stage_command_um"]
         assert tuple(stage[axis] for axis in "xyz") == pytest.approx(
@@ -614,7 +614,7 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
             )
             assert events
             assert handler is not None
-            assert handler.index_sizes["p"] >= 1
+            assert handler._index_sizes["p"] >= 1
             if polygon:
                 (grid,) = [
                     e.action.data["AO"]
@@ -961,7 +961,7 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
         assert ACTION_DAQ not in actions
         assert ACTION_STAGE_MOVE not in actions
         assert explorer.blending_enabled is True
-        assert explorer.mosaic_tile_count > 0
+        assert len(explorer._mosaic_renderer._mosaic._tiles) > 0
         assert (
             controller.config["acq_config"]["DAQ"]
             == preview_config["acq_config"]["DAQ"]
@@ -1149,7 +1149,9 @@ def test_stage_explorer_canvas_double_click_moves_and_snaps_demo_hardware(
             )
             prepare_preview.assert_called_once_with()
 
-        qtbot.waitUntil(lambda: explorer.mosaic_tile_count == 1, timeout=2000)
+        qtbot.waitUntil(
+            lambda: len(explorer._mosaic_renderer._mosaic._tiles) == 1, timeout=2000
+        )
         start_preview.assert_called_once_with()
         assert explorer.blending_enabled is True
         assert controller.opm_nidaq.scan_type == scan_type

@@ -31,16 +31,6 @@ class MosaicRenderer:
         self._mosaic = MosaicCompositor()
         self._mosaic_visuals = {}
 
-    @property
-    def tile_count(self) -> int:
-        """The number of unique spatial tiles in the blended mosaic."""
-        return self._mosaic.tile_count
-
-    @property
-    def chunk_count(self) -> int:
-        """The number of rendered chunks in the blended mosaic."""
-        return self._mosaic.chunk_count
-
     def set_overlap(self, overlap: Overlap) -> None:
         """Set world-X and world-Y overlap percentages for feather blending.
 

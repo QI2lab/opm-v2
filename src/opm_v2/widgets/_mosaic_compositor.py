@@ -89,21 +89,6 @@ class MosaicCompositor:
         self._chunks: dict[ChunkKey, _ChunkAccumulator] = {}
         self._weight_cache: dict[tuple[int, int], np.ndarray] = {}
 
-    @property
-    def tile_count(self) -> int:
-        """The number of unique spatial tiles in the mosaic."""
-        return len(self._tiles)
-
-    @property
-    def chunk_count(self) -> int:
-        """The number of occupied mosaic chunks."""
-        return len(self._chunks)
-
-    @property
-    def overlap(self) -> tuple[float, float]:
-        """World-X and world-Y feather overlap percentages."""
-        return self._overlap
-
     def clear(self) -> None:
         """Remove every tile and reset the session geometry."""
         self._base_transform = None

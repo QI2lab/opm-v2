@@ -73,10 +73,7 @@ def test_opm_data_handler_round_trips_pixels_and_all_extra_metadata(
             "output": Path("configured/output"),
         },
     )
-    shape = handler.index_sizes
-    assert shape == index_sizes
-    shape["p"] = 99
-    assert handler.index_sizes == index_sizes
+    assert handler._index_sizes == index_sizes
     sequence = MDASequence()
     summary_metadata = {
         "image_infos": [
@@ -275,7 +272,7 @@ def test_opm_data_handler_validates_order_and_sequence_lifecycle(
     incomplete.sequenceStarted(sequence, {})
     with pytest.raises(RuntimeError, match="0 of 2 expected frames"):
         incomplete.sequenceFinished(sequence)
-    assert not incomplete.is_finalized
+    assert not incomplete._is_finalized
 
     errored = OpmDataHandler(
         path=workspace_tmp_path / "errored.zarr",
@@ -285,7 +282,7 @@ def test_opm_data_handler_validates_order_and_sequence_lifecycle(
     errored.sequenceStarted(sequence, {})
     errored.set_finish_reason_getter(lambda: "errored")
     errored.sequenceFinished(sequence)
-    assert not errored.is_finalized
+    assert not errored._is_finalized
 
     canceled = OpmDataHandler(
         path=workspace_tmp_path / "canceled.zarr",
@@ -300,8 +297,40 @@ def test_opm_data_handler_validates_order_and_sequence_lifecycle(
     )
     canceled.sequenceCanceled(sequence)
     canceled.sequenceFinished(sequence)
-    assert canceled.was_canceled
-    assert not canceled.is_finalized
+    assert canceled._was_canceled
+    assert not canceled._is_finalized
+
+
+@pytest.mark.parametrize("missing", [0, 1], ids=["first-frame", "middle-frame"])
+def test_dense_acquisition_rejects_a_missing_frame(workspace_tmp_path, missing):
+    """A skipped index must not count as a saved OPM image."""
+    handler = OpmDataHandler(
+        path=workspace_tmp_path / "missing.ome.zarr", index_sizes={"t": 3}
+    )
+    image = np.ones((2, 2), dtype=np.uint16)
+    handler.sequenceStarted(MDASequence(), {})
+    for index in range(missing):
+        handler.frameReady(image, MDAEvent(index={"t": index}), {})
+    with pytest.raises(ValueError, match="Missing OPM frame"):
+        handler.frameReady(image, MDAEvent(index={"t": missing + 1}), {})
+    assert handler.get_preview_state()[0] == missing
+    handler.sequenceFinished(None)
+    assert not handler._is_finalized and handler._stream is None
+
+
+def test_write_error_after_last_frame_cannot_finalize_successfully(workspace_tmp_path):
+    """Reject a duplicate even when all expected indices have been written."""
+    handler = OpmDataHandler(
+        path=workspace_tmp_path / "duplicate.ome.zarr", index_sizes={"t": 1}
+    )
+    handler.sequenceStarted(MDASequence(), {})
+    image = np.ones((2, 2), dtype=np.uint16)
+    event = MDAEvent(index={"t": 0})
+    handler.frameReady(image, event, {})
+    with pytest.raises(ValueError, match="arrived after its output position"):
+        handler.frameReady(image, event, {})
+    handler.sequenceFinished(None)
+    assert not handler._is_finalized and handler._stream is None
 
 
 def test_tile_retry_rewrites_every_pixel_and_metadata_entry(

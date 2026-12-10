@@ -550,6 +550,8 @@ def run_saved_acquisition(controller, qtbot, sequence, output: Path, *, timeout=
     """Dispatch from the real Run button and wait for completed hardware and storage."""
     from pymmcore_gui._qt.QtCore import Qt
 
+    from opm_v2.handlers.live_acquisition import acquisition_sidecar_paths
+
     core = controller.mmc
     settings = controller.opm_settings_widget
     controller.mda_widget.setValue(sequence)
@@ -560,7 +562,13 @@ def run_saved_acquisition(controller, qtbot, sequence, output: Path, *, timeout=
         with wait_for_acquisition(controller, qtbot, timeout=timeout):
             qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
         assert core.mda.status.finish_reason.name == "COMPLETED"
-        assert controller.data_handler.is_finalized
+        handler = controller.data_handler
+        assert handler._is_finalized and handler._stream is None
+        _, log_path = acquisition_sidecar_paths(handler.path)
+        terminal = json.loads(log_path.read_text().splitlines()[-1])
+        assert terminal["event"] == "completed"
+        assert terminal["frames_saved"] == terminal["frames_expected"]
+        assert terminal["frames_saved"] == handler.get_preview_state()[0]
         assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
     finally:
         core.mda.events.eventStarted.disconnect(started.append)

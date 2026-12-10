@@ -137,13 +137,14 @@ def test_every_mode_spatial_plan_combination(
         )
         assert state.clocked and list(np.flatnonzero(state.clock.rising)) == [0]
     assert image_events
-    assert handler.index_sizes["p"] >= 1
+    assert handler._index_sizes["p"] >= 1
     assert sorted({event.index["p"] for event in image_events}) == list(
-        range(handler.index_sizes["p"])
+        range(handler._index_sizes["p"])
     )
-    spatial_summary = handler.acquisition_metadata["resolved_spatial_plan"]
+    spatial_summary = handler._acquisition_metadata["resolved_spatial_plan"]
     assert (
-        spatial_summary["resolved_stage_positions"]["count"] == handler.index_sizes["p"]
+        spatial_summary["resolved_stage_positions"]["count"]
+        == handler._index_sizes["p"]
     )
     if strategy.kind == "stage_explorer":
         expected_source = (
@@ -156,7 +157,7 @@ def test_every_mode_spatial_plan_combination(
                 for region in spatial_summary["regions"]
             )
     if strategy.kind == "literal":
-        assert handler.index_sizes["p"] == strategy.position_count
+        assert handler._index_sizes["p"] == strategy.position_count
     elif strategy.kind == "stage_explorer":
         represented_regions: set[int] = set()
         first_event_by_position = {}
@@ -180,7 +181,7 @@ def test_every_mode_spatial_plan_combination(
             strategy.name == "native_grid"
             or strategy.name in _STAGE_SINGLE_REGION_STRATEGIES
         )
-        assert len(devices.scan_starts) == handler.index_sizes["p"]
+        assert len(devices.scan_starts) == handler._index_sizes["p"]
     else:
         assert not devices.scan_starts
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()

@@ -158,7 +158,7 @@ def test_ao_schedule_applies_the_saved_optical_correction(
     )
     layers = 2 if depth else 1
     positions = 2 * layers
-    assert controller.data_handler.index_sizes["p"] == positions
+    assert controller.data_handler._index_sizes["p"] == positions
     if grid:
         for action in actions:
             if action.name == ACTION_AO_GRID and action.data["AO"]["apply_ao_map"]:
@@ -491,7 +491,7 @@ def test_mirror_single_tile_runs_ao_grid_and_focus_at_each_timepoint(
         event.min_start_time for event in started if event.min_start_time is not None
     ] == [0.0, 0.025]
     assert devices.drivers.shutter.device.requests.count("Open") == 2
-    assert controller.data_handler.index_sizes["t"] == 2
+    assert controller.data_handler._index_sizes["t"] == 2
     assert len(devices.frames) == 8
     for frame in devices.frames:
         assert frame.xyz_um == pytest.approx((0, 0, 0), abs=0.1)

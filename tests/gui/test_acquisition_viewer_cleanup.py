@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from pymmcore_gui._qt.QtCore import QAbstractEventDispatcher
+from pymmcore_gui._qt.QtCore import QAbstractEventDispatcher, Qt
 from tests._fixtures import run_saved_acquisition, wait_for_worker_cleanup
 from useq import GridFromEdges, MDASequence
 
@@ -78,11 +78,14 @@ def test_repeated_acquisitions_release_closed_viewers(
                 }
             ],
         )
-        controller.mda_widget.value = lambda: sequence
+        controller.mda_widget.setValue(sequence)
         baseline = len(window.dock_manager.dockWidgetsMap())
         for run in range(3):
-            controller.custom_execute_mda(
+            controller.mda_widget.save_info.setValue(
                 workspace_tmp_path / f"acquisition_{run}.ome.zarr"
+            )
+            qtbot.mouseClick(
+                controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
             )
             qtbot.waitUntil(lambda: manager._active_mda_viewer is not None)
             handler = controller.data_handler
@@ -109,7 +112,7 @@ def test_repeated_acquisitions_release_closed_viewers(
             assert manager._active_mda_viewer is None
             wait_for_worker_cleanup(controller, timeout=15)
             assert manager._follow_acquisition
-            assert handler.is_finalized
+            assert handler._is_finalized
             assert handler.get_preview_state()[0] == handler._frame_count
 
             demo_core.startContinuousSequenceAcquisition()

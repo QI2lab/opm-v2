@@ -277,7 +277,7 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
                         )[0]
                     )
                 corrections[p] = voltages[assignment]
-        assert set(corrections) == set(range(controller.data_handler.index_sizes["p"]))
+        assert set(corrections) == set(range(controller.data_handler._index_sizes["p"]))
         for frame, event in zip(
             devices.frames, camera_frame_recorder.events, strict=True
         ):

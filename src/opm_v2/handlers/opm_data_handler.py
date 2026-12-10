@@ -125,36 +125,6 @@ class OpmDataHandler:
             else None
         )
 
-    @property
-    def index_sizes(self) -> dict[str, int]:
-        """Copy of the planned acquisition axis sizes."""
-        return dict(self._index_sizes)
-
-    @property
-    def acquisition_metadata(self) -> dict[str, Any]:
-        """A copy of the metadata that will be stored at the Zarr root."""
-        return dict(self._acquisition_metadata)
-
-    @property
-    def is_finalized(self) -> bool:
-        """Whether the active ome-writers stream completed finalization."""
-        return self._is_finalized
-
-    @property
-    def was_canceled(self) -> bool:
-        """Whether the most recent sequence ended by cancellation."""
-        return self._was_canceled
-
-    @property
-    def max_time_chunk_size(self) -> int:
-        """Configured upper bound for temporal Zarr batching."""
-        return self._max_time_chunk_size
-
-    @property
-    def time_chunk_concurrency(self) -> int:
-        """Number of temporal chunk buffers included in the memory budget."""
-        return self._time_chunk_concurrency
-
     def set_finish_reason_getter(self, getter: Callable[[], object]) -> None:
         """Provide access to the active MDA runner's completion reason.
 
@@ -247,17 +217,11 @@ class OpmDataHandler:
         image = np.asarray(frame)
         if image.ndim != 2:
             raise ValueError(f"OPM frames must be 2D; received shape {image.shape}")
-        if self._stream is None:
-            self._stream = self._create_stream(image)
-            # The acquisition dimensions are known before the first frame.  A
-            # fixed-shape view gives NDV its sliders immediately and avoids a
-            # coordinate-expansion callback for every newly reached plane.
-            self._view = self._stream.view(dynamic_shape=False, strict=False)
-
         target_frame = self._flat_event_index(event)
-        if target_frame >= self._frame_count:
-            raise IndexError(
-                f"Event index {dict(event.index)} exceeds configured frame count"
+        if target_frame > self._next_frame:
+            raise ValueError(
+                f"Missing OPM frame: expected frame {self._next_frame}, "
+                f"received frame {target_frame} at {dict(event.index)}"
             )
         retry_attempt = int(event.metadata.get(TILE_RETRY_ATTEMPT_METADATA_KEY, 0))
         if target_frame < self._next_frame:
@@ -272,8 +236,11 @@ class OpmDataHandler:
                 target_frame,
             )
         else:
-            if target_frame > self._next_frame:
-                self._stream.skip(frames=target_frame - self._next_frame)
+            if self._stream is None:
+                self._stream = self._create_stream(image)
+                # The planned shape is known before the first frame; expose it
+                # immediately instead of expanding NDV coordinates per frame.
+                self._view = self._stream.view(dynamic_shape=False, strict=False)
             self._stream.append(image, frame_metadata=self._frame_metadata(event, meta))
             self._next_frame = target_frame + 1
         self._latest_event_index = {
@@ -336,7 +303,7 @@ class OpmDataHandler:
         self._tile_retry_range = (first, last)
         self._tile_retry_metadata_slots = {}
         if self._stream is None:
-            if self._next_frame > first:  # pragma: no cover - invalid lifecycle
+            if self._next_frame > first:
                 raise RuntimeError(
                     "OME stream is unavailable after frames were already saved"
                 )
@@ -450,7 +417,7 @@ class OpmDataHandler:
             If no OME stream is active.
         """
         settings = self._settings
-        if settings is None:  # pragma: no cover - guarded by caller
+        if settings is None:
             raise RuntimeError("OME stream is not active")
         position_axis = settings.position_dimension_index
         position_index = (
@@ -489,7 +456,7 @@ class OpmDataHandler:
         RuntimeError
             If the stream is inactive or no original metadata slot exists.
         """
-        if self._stream is None:  # pragma: no cover - guarded by frameReady
+        if self._stream is None:
             raise RuntimeError("OME stream is not active")
         position_index, storage_index = self._storage_route(event)
         backend = self._stream._backend
@@ -572,7 +539,9 @@ class OpmDataHandler:
             raise
         # A frame-write error may already have published a terminal record,
         # but the stream still needs to be closed.
-        if self._publisher is not None and self._publisher.terminal_event is not None:
+        if self._write_error is not None or (
+            self._publisher is not None and self._publisher.terminal_event is not None
+        ):
             return
         if reason is None:
             reason = str(

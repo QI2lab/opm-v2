@@ -181,8 +181,8 @@ def test_fast_single_channel_mirror_series_uses_bounded_temporal_chunks(
         workspace_tmp_path / "fast-mirror.ome.zarr",
     )
 
-    assert handler.max_time_chunk_size == 16
-    assert handler.time_chunk_concurrency == scan_steps
+    assert handler._max_time_chunk_size == 16
+    assert handler._time_chunk_concurrency == scan_steps
     frame = np.empty((128, 1900), dtype=np.uint16)
     assert handler._time_chunk_size(frame) == expected_time_chunk
 
@@ -238,7 +238,7 @@ def test_mirror_retiles_stage_explorer_region_in_physical_stage_axes(
     assert np.max(strides_um) <= maximum_stride_um + 0.01
     assert {event.metadata["Stage"]["y_pos"] for event in image_events} == {200.0}
     assert {event.metadata["Stage"]["z_pos"] for event in image_events} == {9.0}
-    assert handler.index_sizes == {"t": 1, "p": 3, "c": 1, "z": 2}
+    assert handler._index_sizes == {"t": 1, "p": 3, "c": 1, "z": 2}
 
 
 def test_mirror_applies_exported_coverslip_plane(
@@ -458,7 +458,7 @@ def test_timelapse_without_spatial_plan_uses_current_stage_without_command(
     image_events, custom_actions = split_events(events)
 
     assert ACTION_STAGE_MOVE not in custom_actions
-    assert handler.index_sizes["p"] == 1
+    assert handler._index_sizes["p"] == 1
     assert image_events
     assert all(
         event.x_pos is None and event.y_pos is None and event.z_pos is None
@@ -510,7 +510,7 @@ def test_timelapse_explicit_positions_move_only_at_position_boundaries(
     assert [
         (event.x_pos, event.y_pos, event.z_pos) for event in stage_events
     ] == positions
-    assert handler.index_sizes["p"] == len(positions)
+    assert handler._index_sizes["p"] == len(positions)
     assert all(
         event.x_pos is None and event.y_pos is None and event.z_pos is None
         for event in image_events

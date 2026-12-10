@@ -56,11 +56,11 @@ def test_ao_schedule_and_camera_order(
     events, handler = OPMEventBuilder(demo_core, config, sequence).build(
         workspace_tmp_path / "schedule.ome.zarr", mode=mode
     )
-    n_positions = handler.index_sizes["p"]
-    n_planes = handler.index_sizes.get("z", 1)
+    n_positions = handler._index_sizes["p"]
+    n_planes = handler._index_sizes.get("z", 1)
     assert n_positions > 1
-    assert handler.index_sizes["c"] == 2
-    assert handler.index_sizes["t"] == 7
+    assert handler._index_sizes["c"] == 2
+    assert handler._index_sizes["t"] == 7
 
     is_grid = "grid" in ao_mode
     action_name = ACTION_AO_GRID if is_grid else ACTION_AO_OPTIMIZE

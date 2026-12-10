@@ -77,7 +77,7 @@ def test_stop_finishes_the_active_image_block_only(
     assert core.mda.status.finish_reason.name == "CANCELED"
     assert len(devices.frames) == len(camera_frame_recorder.events) == frames_in_tile
     assert all(event.index["p"] == 0 for event in camera_frame_recorder.events)
-    assert not controller.data_handler.is_finalized
+    assert not controller.data_handler._is_finalized
     output = controller.data_handler.path.parent
     records = [
         json.loads(line)
@@ -142,15 +142,15 @@ def test_writer_finalizes_when_upstream_relay_stops_before_terminal_callback(
         worker.join(timeout=10)
         assert not worker.is_alive()
         handler = controller.data_handler
-        assert not handler.is_finalized
+        assert not handler._is_finalized
         first_frames = deepcopy(camera_frame_recorder)
         controller.mda_widget.save_info.setValue(workspace_tmp_path / "next.ome.zarr")
         with wait_for_acquisition(controller, qtbot):
             qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
-            assert handler.is_finalized
+            assert handler._is_finalized
             assert controller.data_handler is not handler
             controller._mda_state_timer.start()
-        assert controller.data_handler.is_finalized
+        assert controller.data_handler._is_finalized
         first_frames.assert_matches_dataset(handler.path, read_tensorstore_array)
         assert len(devices.frames) == 8
     else:
@@ -261,7 +261,7 @@ def test_stage_trigger_refusal_stops_before_camera_sequence(
     assert devices.properties[(devices.xy, "ScanState")] == "Idle"
     assert devices.properties[(devices.camera, "TRIGGER SOURCE")] == "INTERNAL"
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()
-    assert not controller.data_handler.is_finalized
+    assert not controller.data_handler._is_finalized
 
 
 @pytest.mark.parametrize("stop", [False, True], ids=["position-error", "stop"])
@@ -324,7 +324,7 @@ def test_ao_grid_does_not_measure_after_failed_or_stopped_stage_move(
         assert len(thread_errors) == 1
         assert "Stage stopped outside the target tolerance" in str(thread_errors[0])
     assert not devices.measurements and not devices.sequence_attempts
-    assert not controller.data_handler.is_finalized
+    assert not controller.data_handler._is_finalized
     np.testing.assert_allclose(devices.drivers.mirror.voltage, retained, atol=1e-8)
     assert not list(workspace_tmp_path.rglob("ao_results.zarr"))
     assert devices.properties[(devices.xy, "ScanState")] == "Idle"

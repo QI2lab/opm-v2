@@ -58,13 +58,13 @@ def test_toolbar_scanning_blending_and_close_use_real_qt_signals(
         overlap.lineEdit().selectAll()
         qtbot.keyClicks(overlap.lineEdit(), "35")
         qtbot.keyClick(overlap.lineEdit(), Qt.Key.Key_Return)
-        assert explorer._mosaic_renderer._mosaic.overlap == (35, 35)
+        assert explorer._mosaic_renderer._mosaic._overlap == (35, 35)
         explorer._blend_action.trigger()
         assert explorer.blending_enabled
         demo_core.snapImage()
-        qtbot.waitUntil(lambda: explorer.mosaic_tile_count == 1)
-        assert explorer.mosaic_tile_count == 1
-        assert explorer.mosaic_chunk_count > 0
+        qtbot.waitUntil(lambda: len(explorer._mosaic_renderer._mosaic._tiles) == 1)
+        assert len(explorer._mosaic_renderer._mosaic._tiles) == 1
+        assert len(explorer._mosaic_renderer._mosaic_visuals) > 0
         pixel_config = demo_core.getCurrentPixelSizeConfig()
         demo_core.setPixelSizeUm(pixel_config, 1.4)
         demo_core.events.pixelSizeChanged.emit(1.4)
@@ -82,7 +82,7 @@ def test_toolbar_scanning_blending_and_close_use_real_qt_signals(
             explorer._toolbar.scan_action.trigger()
         assert started.args[0].grid_plan.overlap == (35, 35)
         assert demo_core.mda.status.finish_reason.name == "COMPLETED"
-        assert explorer.mosaic_tile_count > 1
+        assert len(explorer._mosaic_renderer._mosaic._tiles) > 1
     finally:
         explorer.close()
     assert not explorer.mda_frame_updates_enabled
@@ -114,19 +114,27 @@ def test_native_explorer_and_mosaic_share_affine_and_clear_lifecycle(
         (blended,) = explorer._stage_viewer._get_images()
         np.testing.assert_allclose(blended.transform.matrix, expected)
         np.testing.assert_array_equal(blended._data, image)
-        assert explorer.mosaic_tile_count == 1
+        assert len(explorer._mosaic_renderer._mosaic._tiles) == 1
         explorer._stage_viewer.set_clims((2, 27))
         assert tuple(blended.clim) == (2, 27)
 
         explorer._toolbar.clear_action.trigger()
         assert not list(explorer._stage_viewer._get_images())
-        assert explorer.mosaic_tile_count == explorer.mosaic_chunk_count == 0
+        assert (
+            len(explorer._mosaic_renderer._mosaic._tiles)
+            == len(explorer._mosaic_renderer._mosaic_visuals)
+            == 0
+        )
         assert not explorer._contrast_slider.isVisible()
         explorer.add_image(image, 21.0, 13.0)
-        assert explorer.mosaic_tile_count == 1
+        assert len(explorer._mosaic_renderer._mosaic._tiles) == 1
 
         demo_core.events.systemConfigurationLoaded.emit()
-        assert explorer.mosaic_tile_count == explorer.mosaic_chunk_count == 0
+        assert (
+            len(explorer._mosaic_renderer._mosaic._tiles)
+            == len(explorer._mosaic_renderer._mosaic_visuals)
+            == 0
+        )
         assert not list(explorer._stage_viewer._get_images())
         explorer._blend_action.trigger()
         assert not explorer.blending_enabled
@@ -231,12 +239,12 @@ def test_projection_mosaic_recovers_specimen_landmarks(
     qtbot.waitUntil(
         lambda: (
             len(devices.frames) > 4
-            and explorer.mosaic_tile_count == len(devices.frames)
+            and len(explorer._mosaic_renderer._mosaic._tiles) == len(devices.frames)
         ),
         timeout=5000,
     )
     assert demo_core.mda.status.finish_reason.name == "COMPLETED"
-    assert explorer.mosaic_tile_count > 4
+    assert len(explorer._mosaic_renderer._mosaic._tiles) > 4
     assert all(
         list(np.flatnonzero(frame.clock.rising)) == [1] for frame in devices.frames
     )

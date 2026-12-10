@@ -67,7 +67,7 @@ def test_scan_planning_preserves_running_daq_and_existing_ao_slots(
             "output_directory": str(workspace_tmp_path),
             "position_count": 2,
         }
-        assert handler.index_sizes["z"] == (5 if scan_range_um else 1)
+        assert handler._index_sizes["z"] == (5 if scan_range_um else 1)
         if mode == "timelapse" and scan_range_um:
             voltages = [
                 event.action.data["DAQ"]["image_mirror_v"]

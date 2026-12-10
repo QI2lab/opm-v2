@@ -49,7 +49,7 @@ def acquisition_sidecar_paths(data_path: Path) -> tuple[Path, Path]:
         if name.endswith(suffix):
             stem = name.removesuffix(suffix)
             break
-    else:  # pragma: no cover - production paths are validated by the builder
+    else:
         stem = data_path.stem
     return (
         data_path.parent / f"{stem}.manifest.json",
@@ -300,7 +300,7 @@ class LiveAcquisitionPublisher:
         RuntimeError
             If the lifecycle log has not been opened.
         """
-        if self._log_file is None:  # pragma: no cover - guarded by callers
+        if self._log_file is None:
             raise RuntimeError("Lifecycle log is not open")
         record = {
             "event": event,

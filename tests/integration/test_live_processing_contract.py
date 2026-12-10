@@ -167,7 +167,7 @@ def test_planned_manifest_is_schema_compatible(
     assert manifest["stage_positions_zxy"] == [[30.0, 100.0, 200.0]]
     assert manifest["scan_axis_step_um"] == 2.0
     assert manifest["pixel_size_um"] == pytest.approx(demo_core.getPixelSizeUm())
-    assert handler.acquisition_metadata["acq_config"]["opm_mode"] == "mirror"
+    assert handler._acquisition_metadata["acq_config"]["opm_mode"] == "mirror"
 
 
 def test_explicit_mirror_selection_overrides_stale_stage_metadata(
@@ -206,7 +206,7 @@ def test_explicit_mirror_selection_overrides_stale_stage_metadata(
     assert image_events
     assert {event.metadata["DAQ"]["mode"] for event in image_events} == {"mirror"}
     assert manifest["mode"] == "mirror"
-    assert handler.acquisition_metadata["acq_config"]["opm_mode"] == "mirror"
+    assert handler._acquisition_metadata["acq_config"]["opm_mode"] == "mirror"
     assert config["acq_config"]["opm_mode"] == "stage"
     handler.close()
 
@@ -284,8 +284,8 @@ def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
     assert records[-1]["frames_saved"] == frames_saved
     assert records[-1]["frames_expected"] == 2
     assert handler._stream is None
-    assert handler.is_finalized == (terminal_event == "completed")
-    assert handler.was_canceled == (terminal_event == "canceled")
+    assert handler._is_finalized == (terminal_event == "completed")
+    assert handler._was_canceled == (terminal_event == "canceled")
     data = read_tensorstore_array(handler.path / "0")
     for t in range(frames_saved):
         np.testing.assert_array_equal(data[t, 0, 0], t + 1)
@@ -305,6 +305,20 @@ def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
     handler.finalize_pending()
     assert _read_json_lines(log_path) == records
     assert list(log_path.parent.glob(f"{log_path.stem}*")) == [log_path]
+
+
+def test_missing_initial_frame_does_not_publish_a_complete_acquisition(started_writer):
+    handler, events, log_path = started_writer
+    with pytest.raises(ValueError, match="Missing OPM frame"):
+        handler.frameReady(np.ones((2, 3), dtype=np.uint16), events[1], {})
+    handler.set_finish_reason_getter(lambda: "completed")
+    handler.sequenceFinished(None)
+    handler.finalize_pending()
+    records = _read_json_lines(log_path)
+    assert [record["event"] for record in records] == ["started", "errored"]
+    assert records[-1]["frames_saved"] == 0
+    assert records[-1]["frames_expected"] == 2
+    assert not handler._is_finalized and handler._stream is None
 
 
 @pytest.mark.parametrize("lost_terminal_callback", [False, True])
@@ -328,8 +342,8 @@ def test_write_failure_closes_stream_without_replacing_terminal_record(
         handler.sequenceFinished(None)
 
     assert handler._stream is None
-    assert not handler.is_finalized
-    assert not handler.was_canceled
+    assert not handler._is_finalized
+    assert not handler._was_canceled
     assert _read_json_lines(log_path) == records
     np.testing.assert_array_equal(
         read_tensorstore_array(handler.path / "0")[0, 0, 0], frame
@@ -360,6 +374,6 @@ def test_stream_close_failure_publishes_error_and_can_retry(
     assert records[-1]["frames_expected"] == 2
     handler.finalize_pending()
     assert handler._stream is None
-    assert not handler.is_finalized
-    assert not handler.was_canceled
+    assert not handler._is_finalized
+    assert not handler._was_canceled
     assert _read_json_lines(log_path) == records

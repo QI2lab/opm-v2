@@ -69,7 +69,7 @@ def test_stage_events_follow_hardware_plane_channel_order(
         for plane in range(5)
         for channel in range(2)
     ]
-    assert handler.index_sizes == {"t": 1, "p": 1, "c": 2, "z": 5}
+    assert handler._index_sizes == {"t": 1, "p": 1, "c": 2, "z": 5}
     assert handler.acquisition_order == ("t", "p", "z", "c")
     assert_standard_image_fields(image_events)
 
@@ -128,7 +128,7 @@ def test_stage_scan_preserves_micrometre_grid_range_in_asi_millimetres(
         "y_um": pytest.approx(1265.889),
         "z_um": pytest.approx(0.0),
     }
-    assert handler.index_sizes == {"t": 1, "p": 2, "c": 3, "z": 52}
+    assert handler._index_sizes == {"t": 1, "p": 2, "c": 3, "z": 52}
 
 
 def test_stage_scan_uses_stage_explorer_left_right_as_physical_fast_x(
@@ -174,7 +174,7 @@ def test_stage_scan_uses_stage_explorer_left_right_as_physical_fast_x(
 
     assert asi_event.action.data["ASI"]["scan_axis_start_mm"] == pytest.approx(0.1)
     assert asi_event.action.data["ASI"]["scan_axis_end_mm"] == pytest.approx(0.11)
-    assert handler.index_sizes == {"t": 1, "p": 1, "c": 1, "z": 5}
+    assert handler._index_sizes == {"t": 1, "p": 1, "c": 1, "z": 5}
 
 
 @pytest.mark.parametrize("exported_plane", [True, False], ids=["ROI", "configured"])
@@ -337,4 +337,4 @@ def test_stage_scan_events_preserve_requested_reconstructed_overlap(
         np.full(len(raw_overlaps_um), requested_overlap_um),
         abs=0.002,
     )
-    assert handler.index_sizes["p"] == len(asi_events)
+    assert handler._index_sizes["p"] == len(asi_events)

@@ -167,16 +167,6 @@ class StageExplorer(BaseStageExplorer):
             self._blending_enabled = enabled
         self._blend_action.setChecked(enabled)
 
-    @property
-    def mosaic_tile_count(self) -> int:
-        """The number of unique spatial tiles in the current mosaic."""
-        return self._mosaic_renderer.tile_count
-
-    @property
-    def mosaic_chunk_count(self) -> int:
-        """The number of rendered chunks in the current mosaic."""
-        return self._mosaic_renderer.chunk_count
-
     def set_blending_overlap(self, overlap: float | tuple[float, float]) -> None:
         """Set world-X and world-Y overlap percentages used for feathering.
 

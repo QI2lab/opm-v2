@@ -134,7 +134,7 @@ def test_incomplete_camera_tile_restarts_real_device_clock(
             TimeoutError if failure == "timeout" else IncompleteHardwareSequenceError,
         )
         assert error.opm_received_frames == 1
-        assert not controller.data_handler.is_finalized
+        assert not controller.data_handler._is_finalized
         assert len(devices.frames) == 2
         assert all(event.index["p"] == 0 for event in camera_frame_recorder.events)
         # Neither the next tile nor its autofocus may run after a failed retry.
@@ -145,7 +145,7 @@ def test_incomplete_camera_tile_restarts_real_device_clock(
         assert controller.opm_settings_widget.run_button.isEnabled()
         return
 
-    qtbot.waitUntil(lambda: controller.data_handler.is_finalized, timeout=5000)
+    qtbot.waitUntil(lambda: controller.data_handler._is_finalized, timeout=5000)
     qtbot.waitUntil(lambda: len(devices.frames) == 5, timeout=5000)
     assert core.mda.status.finish_reason.name == "COMPLETED"
     assert not thread_errors

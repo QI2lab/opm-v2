@@ -108,13 +108,13 @@ def test_concave_polygon_skips_empty_tiles_and_keeps_dense_position_indices(
     )
     try:
         assert config == original
-        assert 0 < handler.index_sizes["p"] < rectangle_handler.index_sizes["p"]
+        assert 0 < handler._index_sizes["p"] < rectangle_handler._index_sizes["p"]
         images, _ = split_events(events)
         assert {event.index["t"] for event in images} == {0, 1}
         for time_index in (0, 1):
             assert {
                 event.index["p"] for event in images if event.index["t"] == time_index
-            } == set(range(handler.index_sizes["p"]))
+            } == set(range(handler._index_sizes["p"]))
         first_images = {}
         for event in images:
             first_images.setdefault((event.index["t"], event.index["p"]), event)
@@ -142,7 +142,7 @@ def test_concave_polygon_skips_empty_tiles_and_keeps_dense_position_indices(
                 for event in events
                 if getattr(event.action, "name", None) == ACTION_ASI_SETUP_SCAN
             ]
-            assert len(scans) == 2 * handler.index_sizes["p"]
+            assert len(scans) == 2 * handler._index_sizes["p"]
             lengths = [
                 scan["ASI"]["scan_axis_end_mm"] - scan["ASI"]["scan_axis_start_mm"]
                 for scan in scans
@@ -150,7 +150,7 @@ def test_concave_polygon_skips_empty_tiles_and_keeps_dense_position_indices(
             assert lengths == pytest.approx([lengths[0]] * len(lengths))
             for scan in scans:
                 progress = scan["StageScan"]
-                assert progress["position_count"] == handler.index_sizes["p"]
+                assert progress["position_count"] == handler._index_sizes["p"]
                 assert scan["ASI"]["scan_axis_start_mm"] == pytest.approx(
                     progress["x_um"] / 1000
                 )
@@ -215,7 +215,7 @@ def test_stage_scan_roi_is_resolved_before_ao_grid(
     images, _ = split_events(events)
     plain_images, _ = split_events(plain_events)
     assert images == plain_images
-    assert handler.index_sizes == plain_handler.index_sizes
+    assert handler._index_sizes == plain_handler._index_sizes
     # Timepoint timing may move to an AO event; imaging commands must not change.
     imaging_commands = {ACTION_STAGE_MOVE, ACTION_ASI_SETUP_SCAN, ACTION_DAQ}
     assert [
@@ -362,7 +362,7 @@ def test_stage_scan_roi_is_resolved_before_ao_grid(
                     0
                 ]
             )
-    summary = handler.acquisition_metadata["resolved_spatial_plan"]
+    summary = handler._acquisition_metadata["resolved_spatial_plan"]
     assert summary["resolved_ao_grid_positions"]["count"] == 6 * len(layers)
     assert (
         summary["ao_spatial_geometry"]["cell_bounds_um"] == np.round(cells, 3).tolist()
@@ -497,7 +497,7 @@ def test_stage_polygon_mask_and_ao_use_the_same_commanded_footprints(
         if e.index["z"] == e.index["c"] == 0
     ]
     np.testing.assert_allclose(actual, expected, atol=0.001)
-    assert handler.index_sizes["p"] == len(expected)
+    assert handler._index_sizes["p"] == len(expected)
     (grid,) = [
         event.action.data["AO"]
         for event in events

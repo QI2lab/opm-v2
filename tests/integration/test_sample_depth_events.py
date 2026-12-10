@@ -129,7 +129,7 @@ def test_opm_modes_repeat_coverslip_corrected_xy_at_sample_depths(
     for event in image_events:
         first_image_by_position.setdefault(event.index["p"], event)
 
-    position_count = handler.index_sizes["p"]
+    position_count = handler._index_sizes["p"]
     assert position_count % 2 == 0
     base_count = position_count // 2
     if ao_mode == "at xyz position":
@@ -288,7 +288,7 @@ def test_grid_ao_runs_before_tiles_at_each_sample_depth(
         and event.action.data["AO"]["apply_ao_map"]
     ]
     assert [event.action.data["AO"]["pos_idx"] for _, event in apply_events] == list(
-        range(handler.index_sizes["p"])
+        range(handler._index_sizes["p"])
     )
     for apply_event_idx, apply_event in apply_events:
         pos_idx = apply_event.action.data["AO"]["pos_idx"]
@@ -343,7 +343,7 @@ def test_grid_ao_runs_before_tiles_at_each_sample_depth(
     assert second_grid_idx < min(
         image_event_indices_by_position[index][0] for index in second_indices
     )
-    assert handler.index_sizes["p"] == len(first_indices) + len(second_indices)
+    assert handler._index_sizes["p"] == len(first_indices) + len(second_indices)
 
 
 def test_single_long_trajectory_retains_full_three_by_three_grid_at_four_depths(
@@ -397,7 +397,7 @@ def test_single_long_trajectory_retains_full_three_by_three_grid_at_four_depths(
         np.testing.assert_allclose(
             payload["tile_bounds_um"], grids[0]["tile_bounds_um"]
         )
-    summary = handler.acquisition_metadata["resolved_spatial_plan"]
+    summary = handler._acquisition_metadata["resolved_spatial_plan"]
     assert summary["resolved_ao_grid_positions"]["count"] == 36
     assert summary["ao_spatial_geometry"]["grid_bounds_um"] == expected_bounds
     assert (
