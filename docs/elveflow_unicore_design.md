@@ -34,6 +34,8 @@ The local SDK is v3.10.03. Its Python wrapper loads `Elveflow64.dll` using
 shipped header's signatures and explicit `argtypes` and `restype=c_int32`.
 Do not import the example wrapper, which has a machine-specific DLL path and
 loads the library at import time. Keep vendor binaries outside the repository.
+After loading, require `LVDLLStatus=0` before calling device functions; a loaded
+DLL can still contain VIs whose dependencies failed to load.
 
 | Operation | SDK call |
 | --- | --- |
@@ -293,16 +295,44 @@ Checks performed on 2026-12-10:
   not diagnose the exact loader failure from the earlier dialog alone.
   The downloaded SDK includes `Extra Install For x64 Libraries`, with a 2019
   runtime payload, matching the vendor's separate x64 setup instructions.
-- No SDK device function, pressure command, flow command, calibration, reset,
-  or sensor-zero operation was executed. Serial handles were closed.
+- In those initial load-only checks, no SDK device function, pressure command,
+  flow command, calibration, reset, or sensor-zero operation was executed.
+  Serial handles were closed.
 - No production adapter, runtime installation, or microscope configuration was
   changed during these checks. Active-test limits remain to be confirmed.
 
+Follow-up after the user installed the additional runtime:
+
+- The x64 registry now contains both LabVIEW 2019 SP1 f5 and 2025 Q3 Patch 5.
+  The SDK loads in approximately 0.14 seconds and selects the 2019 runtime.
+- `LVDLLStatus` initially returned 1003, identifying `lvanlys.dll` as a missing
+  or unloadable dependency. The file was present; loading it directly failed
+  with Windows error 1114. Adding its directory alone did not fix initialization.
+- This machine has an AMD Ryzen Threadripper PRO 3945WX CPU. Setting
+  `MKL_DEBUG_CPU_TYPE=4` in a fresh SDK child process made `lvanlys.dll` load
+  successfully and `LVDLLStatus` return 0 with an empty error message. This is
+  the NI-documented workaround for the LabVIEW 2019/MKL issue on AMD CPUs.
+- The verified setup adds the SDK DLL directory and selected runtime directory
+  to the worker's DLL search directories and loads the analysis dependency before
+  the SDK. Keep the `os.add_dll_directory` handles alive for the session.
+  Apply the MKL setting to the SDK worker environment before loading libraries;
+  do not change system environment variables or the GUI/acquisition process.
+  Expose and record this compatibility setting in the worker configuration.
+- Library readiness does not establish instrument readiness. Subsequent
+  `OB1_Initialization` calls for COM4 returned positive error code `8007` with
+  instrument ID `-1`, both inside and outside the sandbox. The canonical VISA
+  resource `ASRL4::INSTR` also failed. COM4 remained available for exclusive
+  serial opening. No other serial device was probed.
+- Initialization failed before pressure or sensor commands could be executed.
+  No nonzero setpoint was requested. A current ESI connection check and the
+  device's current port/identity are needed before proceeding to hardware tests.
+
 Implement and qualify in this order:
 
-1. Resolve compatible x64 SDK runtime loading and establish instrument identity
-   and zero-pressure SDK communication. Confirm sensor type/channel and any
-   vendor simulator entry point.
+1. Use the verified worker-local loader setup above, resolve the device
+   initialization failure, and establish instrument identity and zero-pressure
+   SDK communication. Confirm sensor type/channel and any vendor simulator
+   entry point.
 2. Build the binding/session, worker, deterministic backend, and UniMMCore
    property adapter with the focused unit/integration checks above.
 3. Qualify safe feedback startup, feedback disable, SDK error visibility,
@@ -317,4 +347,5 @@ Implement and qualify in this order:
 - [Official SDK binding source](https://github.com/Elveflow/SDK/blob/d53e5342d48aa11e946c73d5ba2a1920fa502245/DLL/Python/Python_64/Elveflow64.py).
 - [Vendor SDK documentation entry point](https://support.elveflow.com/support/solutions/articles/48001031831-user-guide-of-the-software-development-kit-sdk-).
 - [Vendor ESI and separate x64 runtime setup instructions](https://support.elveflow.com/support/solutions/articles/48001079889-how-to-get-the-esi-software-or-elveflow-sdk-latest-version-).
+- [NI analysis-library workaround for older runtimes on AMD CPUs](https://knowledge.ni.com/KnowledgeArticleDetails?id=kA00Z000000PA60SAG&l=en-US).
 - [Current iterative experiment behavior](iterative_experiments.md).
