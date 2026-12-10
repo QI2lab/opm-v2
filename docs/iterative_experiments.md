@@ -115,3 +115,11 @@ boundary. Writers drain before the next reagent begins; a write failure ends
 the experiment and retains previously completed rounds. After cancellation or
 failure, partial fluidics steps cannot be resumed automatically. Inspect the
 sample, then reset the program or load a revised CSV to start again.
+
+The separately commissioned SDK/UniMMCore pump adapter supports automatic
+communication recovery. When that device is explicitly loaded, fluidics waits
+use its recovery clock to resume the remaining duration on the same valve after
+reconnecting at zero. Exhausted recovery or a safety fault ends the segment.
+This does not change the native pressure adapter in the default GUI configuration
+or resume an experiment after an operator cancellation. See the
+[SDK adapter interface and qualification status](elveflow_adapter.md).

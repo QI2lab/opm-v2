@@ -1,7 +1,7 @@
 # Elveflow OB1 MK4 Python adapter design
 
-Status: initial adapter and standalone MDA commissioning runner implemented,
-with bench observations from 2026-12-10. This document also specifies remaining
+Status: adapter, automatic communication recovery, and standalone MDA commissioning
+runner implemented, with bench observations from 2026-12-10. This document also specifies remaining
 application integration and qualification work. See the
 [implemented interface and flow results](elveflow_adapter.md).
 
@@ -115,6 +115,11 @@ cleanup where communication remains available.
 
 ## Property contract
 
+This table is the broader design target. Optional channel/sensor settings,
+`FeedbackEnabled0`, `LastSDKErrorCode`, and manual `Recover` are not currently
+exposed. Use the [implemented property table](elveflow_adapter.md#device-properties)
+for the available interface and automatic-recovery controls.
+
 Start with one configured regulator/sensor pair: property suffix `0`, SDK
 channel `1`. Register additional channel properties only for configured pairs.
 
@@ -143,8 +148,9 @@ Retain diagnostics on failure and distinguish a requested value from measured
 pressure/flow. Do not provide a raw SDK/UART escape property that bypasses state
 validation.
 
-The initial timing proposal is a 1-second monitor interval, 5-second command
-deadline, and 30-second initialization deadline. These are adapter limits to
+Implemented defaults are a 0.1-second worker sample interval, 0.5-second parent
+heartbeat, 5-second command deadline, and 20-second initialization deadline.
+These are adapter limits to
 qualify on the bench, not established SDK response guarantees. They do not define
 physical data freshness.
 
@@ -179,12 +185,23 @@ valve motion, cancellation, and teardown all disable feedback and apply zero
 pressure. The existing `PressureSetpoint0=0` path must retain this meaning even
 when the most recent nonzero command was a flow target.
 
-Transport errors, invalid readbacks, unexpected session changes, or command
-deadlines latch `Fault`, reject further nonzero commands, and request stop.
-Do not replay a timed-out nonzero write: its physical effect is uncertain.
-Recovery creates a new session generation, reconfigures the sensor/PI loop,
-and returns to stopped output. Experiment continuation requires a new explicit
-start; no partial reagent step resumes automatically.
+The user selected **resume the remaining duration** after communication recovery.
+Worker crashes, command deadlines, and known communication errors enter bounded
+automatic recovery. Stop/destruct the old session if possible, create a new
+worker generation, and reconfigure the sensor/PI loop at verified zero pressure.
+Only then restore the same acknowledged/requested output target. Do not replay
+an uncertain write into the old session or restart the entire reagent step.
+Export active interruption time to the MDA fluidics clock so it resumes the
+remaining time on the same valve. Idle recovery leaves output off.
+
+Stop/cancellation revokes the pending target; an independent cancellation callback
+also covers the UniMMCore device lock during synchronous property writes. Unsafe
+readbacks, configuration failures, and exhausted recovery budgets latch `Fault`.
+The implemented defaults allow five attempts within 90 seconds plus bounded
+cleanup, with exponential backoff from 1 to 5 seconds and a circuit limit of
+three recovery incidents per 300 seconds. See the implemented interface for the
+exact status properties and journal fields. Reload is required after a latched
+fault; an explicit manual `Recover` action remains a possible future addition.
 
 An unacknowledged stop aborts the MDA segment with output state unknown. The
 application must not proceed into imaging or valve movement on that outcome.
@@ -236,15 +253,16 @@ and qualify a vendor simulator as a separate backend if the SDK supports it.
 Keep backend selection explicit and never fall back from real to simulated
 hardware after a failure.
 
-The deterministic backend models pressure/flow response and has a virtual clock,
-idle disconnects, sensor-only failure, delayed replies, frozen cached readings,
-SDK error codes, partial initialization, and a worker that never replies. It is
-for control/state testing, not a claim to model the sample's fluid mechanics.
+The deterministic backend models pressure/flow response. Tests inject idle and
+active communication failures, SDK error codes, delayed/missing replies, and
+worker loss around that backend. The broader qualification plan also calls for
+sensor-only faults and frozen cached readings. Simulation tests control/state
+behavior; it does not claim to model the sample's fluid mechanics.
 
 | Layer | Required focused checks |
 | --- | --- |
 | Unit | Channel conversion, numeric validation, SDK signatures/error conversion, feedback/pressure ordering, zero from every mode, partial initialization cleanup |
-| Unit | Idle and sensor faults, deadline handling, late reply rejection, no nonzero replay, explicit recovery, and distinction between cache age and physical freshness |
+| Unit | Idle and sensor faults, deadline handling, late reply rejection, zero-before-resume, bounded recovery, and distinction between cache age and physical freshness |
 | Integration | Real UniMMCore property registration, pre-init settings, read-only properties, bounds, callbacks, repeated initialize/unload, process cleanup |
 | Integration | Existing MDA fluidics actions with the Python simulator and native DemoCamera; PAUSE/SETUP/IMAGE/cancel/failure all stop output |
 | Integration | Existing AO-grid/image sequence with adapter monitoring active; a fault during imaging aborts the iterative segment before the next reagent |
@@ -357,8 +375,10 @@ Device identification and successful zero-pressure check:
   successful initialization and initial cached zero readings alone must not be
   treated as proof of fresh physical measurements.
 - `OPM_mmgr.cfg` and its user documentation now use the identified COM3 resource.
-  No nonzero pressure or flow target has been tested. Full feedback and
-  stochastic idle-timeout qualification remain outstanding.
+  A subsequent 60-second request validated 50 µL/min flow using P = I = 0.01.
+  Three zero-output worker-loss cycles then validated automatic reconnection
+  on the attached instrument. See the measured results in the implemented
+  adapter guide. Stochastic idle-timeout qualification remains outstanding.
 - A subsequent zero-pressure session passed consecutive 30-second and
   60-second gaps without application SDK calls, while SDK acquisition remained
   initialized. The first zero commands and measurement reads after both gaps,

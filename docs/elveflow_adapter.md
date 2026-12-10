@@ -39,6 +39,15 @@ instrument initialization.
 | `FlowUnits`, `PressureUnits`, `SensorFullScaleULMin` | Read-only units and rated sensor range |
 | `ControlMode0`, `ConnectionState`, `LastError` | Output mode, initialization/session status, and latched fault |
 | `LastSDKReadAgeMs`, `PhysicalDataFreshness` | SDK API read age, separated from unverified physical acquisition freshness |
+| `AutoReconnect`, `HeartbeatIntervalS` | Pre-init: automatic reconnect enabled; parent heartbeat every 0.5 s |
+| `RecoveryAttempts`, `RecoveryTimeoutS` | Pre-init: at most 5 reconnect attempts within a 90 s recovery budget, plus bounded worker cleanup |
+| `RecoveryBackoffS`, `RecoveryMaxBackoffS` | Pre-init: exponential retry delays from 1 s, capped at 5 s |
+| `RecoveryIncidentLimit`, `RecoveryIncidentWindowS` | Pre-init: stop after more than 3 recovery incidents within 300 s |
+| `RecoveryCount`, `CommunicationErrorCount`, `RecoveryAttempt` | Successful incidents, observed communication failures, and cumulative reconnect attempts |
+| `WorkerGeneration`, `WorkerPID`, `OutputState` | Current SDK worker identity and acknowledged output state, including `Unknown` |
+| `RecoveryPauseS`, `LastFailureReason` | Active-step interruption time and retained failure diagnosis |
+| `CheckConnection` | Write 1 to synchronously probe health before completing a timed step |
+| `EventLogPath`, `SessionEventLog` | Pre-init journal override and read-only actual JSONL journal path |
 
 Initialization leaves output stopped. Flow startup enables feedback before
 setting the sensor target, because `OB1_Set_Sens` interprets its target as
@@ -50,13 +59,67 @@ destroying the SDK session.
 
 The worker samples at 10 Hz, validates finite readbacks, checks the sensor's
 5000 µL/min rating, and stops on its configured pressure/flow thresholds.
-These checks are software stops, not hardware pressure clamps. A fault prevents
-automatic resumption of nonzero output; unload/reinitialize before restarting.
+These checks are software stops, not hardware pressure clamps. Safety and
+configuration faults prevent automatic resumption; unload/reinitialize before
+restarting after resolving the cause.
 Initialization includes acquisition warmup because the SDK initially exposes
 zero-filled cached measurements.
 
 Normal pytest use blocks the real SDK backend. The deterministic simulator
 exercises units, output state, and timing without loading vendor libraries.
+
+## Automatic communication recovery
+
+The parent supervisor polls the worker even during idle or imaging, independently
+of GUI property reads. A worker crash, IPC deadline, known SDK communication
+error, or disappearance of the configured Windows COM port starts recovery.
+The worker checks port presence once per second without opening another serial
+connection. SDK error signs are preserved; positive 8007 and negative -8007
+have different meanings.
+
+Recovery first tries bounded stop/destruction of the old worker, then creates a
+fresh SDK process. Initialization applies zero pressure, restores the 5000 µL/min
+sensor configuration, supplies the acknowledged P/I gains, resets integral state,
+and verifies low pressure. Only then may it restore the same pressure or flow
+target. Units do not change. The valve route and program row do not advance.
+An idle session recovers to `Off`.
+
+The selected experiment policy is **resume the remaining duration**. The adapter
+exports a cumulative `RecoveryPauseS` clock, including the failed request's
+detection interval while output was requested. `FluidicsController` extends its
+step deadline by this interruption time and probes health before finishing a
+step. The standalone MDA runner similarly offsets event deadlines and inserts
+ordinary MDA wait events during recovery. This preserves remaining requested
+delivery time; it does not estimate or compensate uncertain delivered volume.
+
+Zero requests revoke pending resumption before waiting for the SDK lock. Bind
+the Python device's `stop_requested` callback to the application's independent
+cancellation flag, including both native MDA cancellation and OPM safe STOP:
+
+```python
+device = ElveflowOB1(config, stop_requested=engine._fluidics_stop_requested)
+```
+
+The callback must read cancellation state without calling a device property.
+It is checked before and after restoring output. This also covers cancellation
+while UniMMCore holds its device lock inside a property setter. The commissioning
+runner binds native MDA cancellation itself. Shutdown revokes resumption and
+closes the supervisor before releasing the device.
+
+Exhausted attempts, the repeated-failure limit, unsafe/non-finite readbacks, or
+unconfirmed pressure settling latch `Fault` and prevent further program steps.
+If zero cannot be acknowledged, `OutputState` remains `Unknown`. A zero request
+does not clear a fault. Real SDK sessions append UTC/monotonic timestamps, worker
+generations, failure reasons, recovery attempts, and output transitions to a
+JSONL journal under `reports/` by default. Monitoring CSVs and summaries include
+recovery count and interruption time.
+
+An SDK cache read is still **not proof of fresh physical sensor data**. COM-port
+presence catches USB removal, but a sensor-only fault or stalled firmware that
+keeps returning plausible cached values may remain undetectable with the
+inspected API. Constant readings alone are not treated as failures. Physical
+disconnect testing and long idle/restart qualification remain necessary before
+claiming multi-day reliability.
 
 ## Commissioning runner
 
@@ -118,15 +181,33 @@ This run validates the request's units and initial flow control on the attached
 hardware. It does not establish tight instantaneous regulation or qualify the
 previously stochastic idle-timeout behavior over long experiments.
 
+A subsequent zero-only recovery check forcibly terminated this adapter's SDK
+worker three times, each after 10 seconds idle, and recovered automatically
+every time. Reconnection took 6.39–6.47 seconds from detection, produced four
+worker generations, and never requested nonzero pressure or flow. Final readback
+was **0.71 mbar**, **0.2 µL/min**; SDK stop/destruction was acknowledged. The
+59.3-second check recorded 257 samples and no errors. Logs are under
+`reports/elveflow_recovery_20261210T224444_481874Z/`. This tests a lost SDK process
+against the actual instrument; it does not simulate physical USB/sensor removal
+or reproduce the historical stochastic timeout.
+
 ## Focused checks and remaining work
 
 Unit checks cover the exact 50 µL/min argument, range validation, PI gain
 selection, feedback/target order, zero-pressure settling, and stop failure paths.
-Integration checks use a real UniMMCore with a simulated SDK worker, including
-native MDA property events and fault latching. They are included automatically
+Recovery checks inject uncertain command acknowledgements, idle/active failures,
+STOP during initialization/resume, MDA cancellation, bounded retry exhaustion,
+repeated failures, terminal faults, and shutdown. Integration checks use a real
+UniMMCore and child processes, including an IPC timeout, worker termination,
+native MDA timing, and fault latching. They are included automatically
 in the repository's unit/integration test directories.
 
-Remaining work includes full GUI/iterative flow-program integration, broader
-worker failure/idle-disconnect injection, physical freshness qualification,
+The targeted validation runs passed 80 distinct cases across the SDK, recovery,
+fluidics, UniMMCore, and iterative-experiment test files. This includes existing
+SETUP/ROI retention and AO-grid regressions. The complete repository suite was
+not run, as requested.
+
+Remaining work includes full GUI/iterative flow-program integration, physical
+USB/sensor disconnect and freshness qualification,
 and longer idle/restart testing. See the [design](elveflow_unicore_design.md)
 for the target behavior and qualification plan.
