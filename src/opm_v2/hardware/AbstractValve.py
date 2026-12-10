@@ -1,6 +1,8 @@
 """Valve interface from QI2lab/merfish3d-wfacq (adf691109611fcd4).
 
-See LICENSE.HamiltonMVP for the original driver license.
+Original interface: George Emanuel, 2018-02-16.
+See LICENSE.merfish3d-wfacq for the source repository license; the Hamilton
+driver also retains its original MIT license in LICENSE.HamiltonMVP.
 """
 
 # ruff: noqa: ANN001, ANN201
