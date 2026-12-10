@@ -2034,7 +2034,7 @@ tifffile = [
 
 [[package]]
 name = "opm-v2"
-version = "0.2.3"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "imageio" },
@@ -2048,6 +2048,7 @@ dependencies = [
     { name = "pymmcore-gui" },
     { name = "pymmcore-plus", extra = ["cli", "simulate"] },
     { name = "pymmcore-widgets" },
+    { name = "pyserial" },
     { name = "pythonnet", marker = "sys_platform == 'win32'" },
     { name = "scipy" },
     { name = "shapely" },
@@ -2099,6 +2100,7 @@ requires-dist = [
     { name = "pymmcore-gui", git = "https://github.com/pymmcore-plus/pymmcore-gui?rev=6729b9a08dc0d1ae9ac5a5d2e462552334f74c8b" },
     { name = "pymmcore-plus", extras = ["cli", "simulate"], git = "https://github.com/pymmcore-plus/pymmcore-plus?rev=d811ae9f53daf5cb495b6b94a6815d201d7adfd0" },
     { name = "pymmcore-widgets", git = "https://github.com/pymmcore-plus/pymmcore-widgets?rev=7081a593f3431594448f1a5e9f0f9dd4b7477c22" },
+    { name = "pyserial", specifier = ">=3.5" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=7" },
@@ -2873,6 +2875,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/fd/af/7d1d9fb380a05566a330626198d0336a7f7c0153f1470e9e58b3a5484360/pyrepl-0.11.5.tar.gz", hash = "sha256:ca5ac139835636005bed2bb0b6e2168de31a093e03a5b95edccbdbb7ca69b6fc", size = 51871, upload-time = "2026-08-02T11:52:24.539Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cc/38/79b886bbee79d35063e1fff2c370b46e9ecc2c4c39acef583bc8c2f07d3d/pyrepl-0.11.5-py3-none-any.whl", hash = "sha256:ee3aeb23427c7e8e2abbecf003e59ebc7af331e61e3f6b65c10f6b3962ad1ae7", size = 55573, upload-time = "2026-08-02T11:52:23.327Z" },
+]
+
+[[package]]
+name = "pyserial"
+version = "3.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1e/7d/ae3f0a63f41e4d2f6cb66a5b57197850f919f59e558159a4dd3a818f5082/pyserial-3.5.tar.gz", hash = "sha256:3c77e014170dfffbd816e6ffc205e9842efb10be9f58ec16d3e8675b4925cddb", size = 159125, upload-time = "2020-11-23T03:59:15.045Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/bc/587a445451b253b285629263eb51c2d8e9bcea4fc97826266d186f96f558/pyserial-3.5-py2.py3-none-any.whl", hash = "sha256:c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0", size = 90585, upload-time = "2020-11-23T03:59:13.41Z" },
 ]
 
 [[package]]

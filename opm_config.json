@@ -75,6 +75,33 @@
         "circular_buffer_mb": 32000,
         "simulate_hardware": false
     },
+    "Fluidics": {
+        "pump_device": "Elveflow",
+        "pressure_property": "PressureSetpoint0",
+        "simulate_pump": false,
+        "simulate_valves": true,
+        "valve_com_port": "",
+        "valve_count": 2,
+        "valve_move_timeout_s": 30.0,
+        "settle_time_s": 0.25,
+        "source_routes": {
+            "B01": [1, 0],
+            "B02": [2, 0],
+            "B03": [3, 0],
+            "B04": [4, 0],
+            "B05": [5, 0],
+            "B06": [6, 0],
+            "B07": [7, 0],
+            "B08": [0, 0],
+            "B09": [0, 1],
+            "B10": [0, 2],
+            "B11": [0, 3],
+            "B12": [0, 4],
+            "B13": [0, 5],
+            "B14": [0, 6],
+            "B15": [0, 7]
+        }
+    },
     "AOMirror": {
         "wfc_config_path": "C:/Users/qi2lab/Documents/github/opm_v2/src/opm_v2/hardware/wfc_configuration_files/WaveFrontCorrector_mirao52-e_0329.dat",
         "wfc_correction_path": "C:/Users/qi2lab/Documents/github/opm_v2/src/opm_v2/hardware/wfc_configuration_files/202508026_tilted_interaction_matrix.aoc",
