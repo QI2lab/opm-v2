@@ -117,7 +117,6 @@ class OPMEngineV2(MDAEngine):
         mmc: CMMCorePlus,
         config_path: Path,
         use_hardware_sequencing: bool = True,
-        simulate_hardware: bool | None = None,
         config: dict | None = None,
         post_teardown: Callable[[], None] | None = None,
     ) -> None:
@@ -131,8 +130,6 @@ class OPMEngineV2(MDAEngine):
             OPM JSON configuration path.
         use_hardware_sequencing : bool
             Whether pymmcore-plus may sequence compatible camera events.
-        simulate_hardware : bool or None
-            Override for external OPM hardware simulation.
         config : dict or None
             In-memory OPM configuration snapshot. The JSON file is read only
             when no snapshot is supplied.
@@ -154,19 +151,6 @@ class OPMEngineV2(MDAEngine):
             self.update_config()
         else:
             self.set_config(config)
-        configured_simulation = bool(
-            self._config.get("OPM", {}).get("simulate_hardware", False)
-        )
-        self.simulate_hardware = (
-            configured_simulation
-            if simulate_hardware is None
-            else bool(simulate_hardware)
-        )
-        self.simulated_laser_powers: dict[str, float] = {}
-        self.simulated_asi_state: dict[str, float | str] = {}
-        self.simulated_asi_transitions: list[str] = []
-        self.simulated_custom_actions: list[str] = []
-        self.simulated_stage_move_speeds: list[dict[str, float]] = []
         self._stage_speeds_before_sequence: dict[str, str] = {}
         self._is_stage_explorer_preview = False
         self._stage_move_count = 0
@@ -335,10 +319,7 @@ class OPMEngineV2(MDAEngine):
         """Write one power per physical laser in configured channel order."""
         lasers = self._config["Lasers"]
         for name, power in zip(lasers["laser_names"], powers, strict=True):
-            if self.simulate_hardware:
-                self.simulated_laser_powers[name] = power
-            else:
-                self.mmcore.setProperty(lasers["name"], name + POWER_STR, power)
+            self.mmcore.setProperty(lasers["name"], name + POWER_STR, power)
 
     def configure_lasers(self, settings: dict) -> None:
         """Apply channel powers, setting disabled lasers to zero.
@@ -392,11 +373,7 @@ class OPMEngineV2(MDAEngine):
         speed_override = metadata.get(STAGE_MOVE_SPEED_METADATA_KEY, {})
         if isinstance(speed_override, Mapping):
             self._apply_stage_move_speeds(speed_override)
-        buffer_mb = (
-            64
-            if self.simulate_hardware
-            else int(self._config["OPM"].get("circular_buffer_mb", 32000))
-        )
+        buffer_mb = int(self._config["OPM"].get("circular_buffer_mb", 32000))
         self.mmcore.setCircularBufferMemoryFootprint(buffer_mb)
         try:
             return super().setup_sequence(sequence)
@@ -480,8 +457,6 @@ class OPMEngineV2(MDAEngine):
                     pass
             else:
                 applied[axis] = float(self.mmcore.getProperty(xy_stage, property_name))
-        if self.simulate_hardware and applied:
-            self.simulated_stage_move_speeds.append(applied)
         return applied
 
     def _xy_stage_timeout_ms(self) -> int:
@@ -501,7 +476,7 @@ class OPMEngineV2(MDAEngine):
     def _temporary_xy_stage_timeout(self, timeout_ms: int) -> Iterator[None]:
         """Temporarily set the XY wait timeout in ms, then restore the prior setting."""
         xy_stage = self.mmcore.getXYStageDevice()
-        if self.simulate_hardware or not xy_stage:
+        if not xy_stage:
             yield
             return
 
@@ -732,12 +707,6 @@ class OPMEngineV2(MDAEngine):
         """
         self.start_asi_scan_after_camera_sequence = False
         self._pending_stage_scan_progress = None
-        if self.simulate_hardware:
-            if self.simulated_asi_state.get("scan_state") == "Running":
-                self.simulated_asi_state["scan_state"] = "Idle"
-                self.simulated_asi_transitions.append("Idle")
-            return
-
         xy_stage = self.mmcore.getXYStageDevice()
         if not xy_stage or not self.mmcore.hasProperty(xy_stage, "ScanState"):
             return
@@ -765,7 +734,7 @@ class OPMEngineV2(MDAEngine):
     def _halt_xy_stage(self, operation: str) -> None:
         """Halt a timed-out point move and confirm that the XY stage is idle."""
         xy_stage = self.mmcore.getXYStageDevice()
-        if self.simulate_hardware or not xy_stage:
+        if not xy_stage:
             return
         warning(
             "OPM XY STAGE TIMEOUT",
@@ -779,7 +748,7 @@ class OPMEngineV2(MDAEngine):
     def _halt_xy_stage_if_busy(self, operation: str) -> None:
         """Halt XY only when teardown failed while physical motion is active."""
         xy_stage = self.mmcore.getXYStageDevice()
-        if self.simulate_hardware or not xy_stage:
+        if not xy_stage:
             return
         try:
             is_busy = bool(self.mmcore.deviceBusy(xy_stage))
@@ -813,7 +782,7 @@ class OPMEngineV2(MDAEngine):
             Re-raise the failure after halting the stage.
         """
         xy_stage = self.mmcore.getXYStageDevice()
-        if self.simulate_hardware or not xy_stage:
+        if not xy_stage:
             return
         try:
             with self._temporary_xy_stage_timeout(timeout_ms):
@@ -1073,23 +1042,6 @@ class OPMEngineV2(MDAEngine):
             Custom action payload describing ASI motion and camera timing.
         """
         stage_scan_progress = data_dict.get("StageScan")
-        if self.simulate_hardware:
-            previous_scan_state = self.simulated_asi_state.get("scan_state")
-            self.simulated_asi_state = {
-                "scan_axis_start_mm": float(data_dict["ASI"]["scan_axis_start_mm"]),
-                "scan_axis_end_mm": float(data_dict["ASI"]["scan_axis_end_mm"]),
-                "scan_axis_speed_mm_s": float(data_dict["ASI"]["scan_axis_speed_mm_s"]),
-                "scan_state": "Idle",
-            }
-            if previous_scan_state != "Idle":
-                self.simulated_asi_transitions.append("Idle")
-            self._pending_stage_scan_progress = (
-                dict(stage_scan_progress)
-                if isinstance(stage_scan_progress, Mapping)
-                else None
-            )
-            self.start_asi_scan_after_camera_sequence = True
-            return
         # Setup PLC controller for TTL output to stage sync signal
         plcName = self._config["PLC"]["name"]  # 'PLogic:E:36'
         propPosition = self._config["PLC"]["position"]  # 'PointerPosition'
@@ -1238,13 +1190,9 @@ class OPMEngineV2(MDAEngine):
             First event in the started camera sequence.
         """
         if self.start_asi_scan_after_camera_sequence:
-            if self.simulate_hardware:
-                self.simulated_asi_state["scan_state"] = "Running"
-                self.simulated_asi_transitions.append("Running")
-            else:
-                self.mmcore.setProperty(
-                    self.mmcore.getXYStageDevice(), "ScanState", "Running"
-                )
+            self.mmcore.setProperty(
+                self.mmcore.getXYStageDevice(), "ScanState", "Running"
+            )
             self.start_asi_scan_after_camera_sequence = False
             self._log_stage_scan_started()
 
@@ -1298,16 +1246,6 @@ class OPMEngineV2(MDAEngine):
         if isinstance(event.action, CustomAction):
             action_name = event.action.name
             data_dict = event.action.data
-            if self.simulate_hardware:
-                self.simulated_custom_actions.append(action_name)
-                if action_name in {
-                    ACTION_O2O3_AUTOFOCUS,
-                    ACTION_AO_OPTIMIZE,
-                    ACTION_AO_GRID,
-                    ACTION_FLUIDICS,
-                }:
-                    return ()
-
             if action_name == ACTION_O2O3_AUTOFOCUS:
                 manage_O3_focus(
                     self._config["O2O3-autofocus"]["O3_stage_name"],

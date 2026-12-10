@@ -19,13 +19,12 @@ Windows CI runs each category separately and combines coverage.
 
 ## Simulation
 
-- [_hardware_mocks.py](_hardware_mocks.py): fake vendor SDKs used by production
-  controllers and Qt controls.
-- [_simulated_opm.py](_simulated_opm.py): simulated camera, stage, and optics
-  driven by production DAQ waveforms and actuator readbacks. AO and autofocus
-  remain active.
-- [_specimen.py](_specimen.py): fluorescent bead models with a finite light sheet
-  and detection PSF. Tests verify landmarks in saved OME-Zarr tiles and
+- [simulation](../src/opm_v2/simulation/): shared demo/test device drivers,
+  camera, stage, and fluorescent specimen. The production engine executes
+  waveform playback, AO, autofocus, and fluidics in both modes.
+- [_hardware_mocks.py](_hardware_mocks.py) and [_simulated_opm.py](_simulated_opm.py):
+  test-only command traces and faults at the device boundaries.
+- [_specimen.py](_specimen.py): landmark checks for saved OME-Zarr tiles and
   Stage Explorer mosaics.
 
 Tests exercise actual acquisition planning, hardware sequencing, storage,

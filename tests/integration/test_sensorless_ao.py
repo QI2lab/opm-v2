@@ -38,7 +38,6 @@ def test_stop_during_ao_dispatch_cancels_without_completing_history(
         core=core,
         mirror=AOMirror(simulate=True),
         config=config,
-        simulate_hardware=False,
     )
     history = MagicMock()
     history.initializer.return_value = {}
@@ -302,7 +301,7 @@ def test_ao_grid_mapping_distributes_results_by_xy_region(
         angle_deg=30,
         camera_zstage_orientation="positive",
     )
-    engine = make_mock_engine(core=demo_core, config=config, simulate_hardware=False)
+    engine = make_mock_engine(core=demo_core, config=config)
     completed = sensorless_ao.run_ao_grid_mapping(
         mmc=demo_core,
         mirror=mirror,
@@ -430,7 +429,7 @@ def test_ao_grid_inherits_matching_coarse_grid_point_from_previous_z(
     z0_dir.mkdir()
     z1_dir.mkdir()
 
-    engine = make_mock_engine(core=demo_core, config=config, simulate_hardware=False)
+    engine = make_mock_engine(core=demo_core, config=config)
     grid_settings = {
         "num_tile_positions": 2,
         "num_scan_positions": 2,
@@ -572,7 +571,7 @@ def test_grid_uses_acquisition_correction_policy(
         return True
 
     monkeypatch.setattr(sensorless_ao, "run_ao_optimization", optimize)
-    engine = make_mock_engine(core=demo_core, config=config, simulate_hardware=False)
+    engine = make_mock_engine(core=demo_core, config=config)
     grid_plans = [
         plan_ao_grid(
             [{"x": x + z_idx, "y": 0, "z": z_idx * 10} for x in (0, 10)],

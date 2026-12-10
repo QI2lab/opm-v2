@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from pymmcore_widgets.control._rois.roi_model import ROI
 
     from opm_v2.handlers.opm_data_handler import OpmDataHandler
+    from opm_v2.simulation.microscope import SimulatedMicroscope
 
 
 import json
@@ -1106,6 +1107,8 @@ class OPMAppController:
             if simulate_hardware is None
             else bool(simulate_hardware)
         )
+        self._demo_config_dir: TemporaryDirectory | None = None
+        self._simulation: SimulatedMicroscope | None = None
 
         self.win = None
         self.mmc = None
@@ -1161,11 +1164,23 @@ class OPMAppController:
     def finish_bootstrap(self) -> None:
         """Attach OPM UI and hardware after pymmcore-gui restores its layout."""
         self.initialize_hardware()
+        if self.simulate_hardware:
+            from opm_v2.simulation.config import demo_specimen
+            from opm_v2.simulation.microscope import SimulatedMicroscope
+
+            self._simulation = SimulatedMicroscope(
+                self.mmc,
+                self.config,
+                self.opm_nidaq,
+                self.opm_ao_mirror,
+                self.opm_picard_shutter,
+                sample=demo_specimen(self.mmc, self.config),
+            )
+            self._simulation.configure_live_powers()
         self.opm_settings_widget = enhance_main_window(self.win)
         self.opm_engine = OPMEngineV2(
             self.mmc,
             self.config_path,
-            simulate_hardware=self.simulate_hardware,
             config=self.config,
             post_teardown=self.prepare_live_preview_after_mda,
         )
@@ -1177,6 +1192,28 @@ class OPMAppController:
         """Create Micro-Manager GUI using its public bootstrap and widget APIs."""
         _ensure_opm_widget_registered()
         mm_config = self._mm_config
+        if self.simulate_hardware:
+            if self._provided_mmcore is not None:
+                core = self._provided_mmcore
+                if any(
+                    core.getDeviceLibrary(device)
+                    not in {"DemoCamera", "Utilities", "SequenceTester"}
+                    for device in core.getLoadedDevices()
+                    if device != "Core"
+                ):
+                    raise ValueError(
+                        "Simulation requires a demo-only Micro-Manager core"
+                    )
+            if mm_config is None or (
+                mm_config is False and self._provided_mmcore is None
+            ):
+                mm_config = (
+                    False if self._provided_mmcore is not None else "MMConfig_demo.cfg"
+                )
+            if mm_config is not False and str(mm_config) != "MMConfig_demo.cfg":
+                raise ValueError(
+                    "Simulation requires the Micro-Manager demo configuration"
+                )
         if mm_config is None:
             mm_config = (
                 False
@@ -1190,6 +1227,8 @@ class OPMAppController:
         )
         self.mmc = self.win.mmcore
         self.win.opm_controller = self
+        if self.simulate_hardware:
+            self._prepare_demo()
         self._window_close_filter = _WindowCloseFilter(self, self.win)
         self.win.installEventFilter(self._window_close_filter)
 
@@ -1211,6 +1250,21 @@ class OPMAppController:
             "GUI CREATED",
             f"MM config: {mm_config}",
         )
+
+    def _prepare_demo(self) -> None:
+        """Configure demo devices and keep their settings separate from the instrument."""
+        from opm_v2.simulation.config import (
+            load_demo_live_controls,
+            prepare_demo_config,
+        )
+
+        self._demo_config_dir = TemporaryDirectory(prefix="opm-demo-")
+        directory = Path(self._demo_config_dir.name)
+        self.config_store.replace(prepare_demo_config(self.mmc, self.config, directory))
+        self.config_path = self.config_store.path = directory / "opm_config.json"
+        self.config_path.write_text(json.dumps(self.config, indent=4))
+        if "OPM-live-mode" not in self.mmc.getLoadedDevices():
+            load_demo_live_controls(self.mmc, "0-Standard")
 
     def _acquisition_is_running(self) -> bool:
         """Return whether an MDA runner or its application-owned thread is active.
@@ -1344,6 +1398,9 @@ class OPMAppController:
                 self._cleanup("close OB1 controller", self.ob1_controller.close_board)
             if self.opm_ao_mirror is not None:
                 self._cleanup("disconnect AO mirror", self.opm_ao_mirror.disconnect)
+            if self._simulation is not None:
+                self._cleanup("release simulated devices", self._simulation.close)
+                self._simulation = None
 
             scratch_count = len(self._stage_explorer_scratch_dirs)
             if scratch_count:
@@ -1357,6 +1414,9 @@ class OPMAppController:
                     f"remove Stage Explorer scratch data {scratch_dir.name}",
                     scratch_dir.cleanup,
                 )
+            if self._demo_config_dir is not None:
+                self._cleanup("remove demo settings", self._demo_config_dir.cleanup)
+                self._demo_config_dir = None
 
             AOMirror.reset_instance()
             OPMNIDAQ.reset_instance()

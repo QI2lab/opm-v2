@@ -153,7 +153,7 @@ def test_optical_feedback_uses_voltage_illumination_and_exposure(
     projection = core.snap()
     # Reverse the projection output in the SDK buffer, not in the event metadata.
     task = devices.drivers.daq.active_task("TaskAO")
-    task.writes[-1][1][:, 1] *= -1
+    task.waveform[:, 1] *= -1
     assert core.snap().max() < projection.max()
     daq.stop_waveform_playback()
 

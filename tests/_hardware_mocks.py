@@ -31,7 +31,7 @@ from opm_v2.simulation.peripherals import (
 from opm_v2.simulation.wavekit import WaveKitDriver as SimulatedWaveKitDriver
 
 
-def make_mock_engine(*, core=None, mirror=None, config=None, simulate_hardware=True):
+def make_mock_engine(*, core=None, mirror=None, config=None):
     """Initialize the real engine with mocked device interfaces."""
     from opm_v2.engine.opm_engine import OPMEngineV2
     from opm_v2.hardware.AOMirror import AOMirror
@@ -39,6 +39,11 @@ def make_mock_engine(*, core=None, mirror=None, config=None, simulate_hardware=T
 
     if core is None:
         core = MagicMock()
+        core.hasProperty.return_value = False
+        core.getXYStageDevice.return_value = ""
+        core.getDeviceTimeoutMs.return_value = 5000
+        core.getTimeoutMs.return_value = 5000
+        core.hasDeviceTimeout.return_value = False
         core.hasPropertyLimits.return_value = False
         core.getAllowedPropertyValues.return_value = ()
         core.isPropertyReadOnly.return_value = False
@@ -53,8 +58,9 @@ def make_mock_engine(*, core=None, mirror=None, config=None, simulate_hardware=T
         engine = OPMEngineV2(
             core,
             Path("unused.json"),
-            config=config if config is not None else {},
-            simulate_hardware=simulate_hardware,
+            config=config
+            if config is not None
+            else {"OPM": {"circular_buffer_mb": 64}},
         )
     # MDAEngine keeps a weak reference; the test owns the mocked core.
     engine._test_core = core

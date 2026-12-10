@@ -23,11 +23,12 @@ uv run mmcore install
 ```
 
 The lockfile pins the dependencies. Physical NI-DAQ and Imagine Optic hardware
-require their vendor SDKs; demo mode uses simulated controllers.
+require their vendor SDKs. Demo mode uses the same acquisition code with
+simulated device drivers and a fluorescent specimen.
 
 ## Usage
 
-Launch with Micro-Manager demo devices and simulated external controllers:
+Launch with isolated demo settings and simulated devices:
 
 ```bash
 uv run opm-v2 --demo
@@ -118,7 +119,8 @@ powers. AO uses its own excitation channel.
 
 For live imaging, `OPM_mmgr.cfg` provides **488 + 637**, **561 + 637**, and
 **488 + 561** in the Micro-Manager **Channel** dropdown. Live and Snap use current
-Micro-Manager settings; acquisitions use OPM settings. Device controls are locked
+Micro-Manager settings; **Run OPM Acquisition** uses OPM settings and the native
+MDA planning controls. Device controls are locked
 during acquisition, and live exposure is restored afterward.
 See [DAQ programs](docs/daq_programs/README.md).
 

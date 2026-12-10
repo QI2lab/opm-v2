@@ -120,7 +120,6 @@ def test_balmer_full_grid_mapping_at_four_depths_through_shared_stage_setup(
     engine = make_mock_engine(
         core=stage,
         config={"OPM": {"stage_move_speed": 0.05}},
-        simulate_hardware=False,
     )
     optimization_starts = []
 

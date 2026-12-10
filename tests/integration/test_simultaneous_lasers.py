@@ -84,40 +84,38 @@ def test_simultaneous_planning_and_engine_powers(
         assert event.metadata["DAQ"]["laser_mode"] == laser_mode
         assert event.metadata["DAQ"]["interleaved"] is False
 
-    engine = OPMEngineV2(
-        demo_core,
-        workspace_tmp_path / "unused.json",
-        config=config,
-        simulate_hardware=True,
-    )
-    daq_events = [
-        event for event in events if getattr(event.action, "name", None) == ACTION_DAQ
-    ]
-    assert daq_events
-    for event in daq_events:
-        with patch.object(
-            demo_core, "setProperty", wraps=demo_core.setProperty
-        ) as set_property:
-            engine.setup_event(event)
-        exposure_writes = [
-            entry.args
-            for entry in set_property.call_args_list
-            if entry.args[1] == "Exposure"
-        ]
-        assert exposure_writes == [
-            (demo_core.getCameraDevice(), "Exposure", engine.opmDAQ.exposure_ms)
-        ]
-        assert demo_core.getExposure() == engine.opmDAQ.exposure_ms
-        waveform = engine.opmDAQ.digital_waveform
-        np.testing.assert_array_equal(waveform[:, first], waveform[:, second])
-        assert waveform[::2, first].all()
-        assert not waveform[:, [i for i in range(5) if i not in pair]].any()
-        assert (
-            engine.simulated_laser_powers[config["Lasers"]["laser_names"][first]] == 23
+    with simulated_acquisition_hardware.microscope(demo_core, config) as devices:
+        engine = OPMEngineV2(
+            demo_core,
+            workspace_tmp_path / "unused.json",
+            config=config,
         )
-        assert (
-            engine.simulated_laser_powers[config["Lasers"]["laser_names"][second]] == 41
-        )
+        daq_events = [
+            event
+            for event in events
+            if getattr(event.action, "name", None) == ACTION_DAQ
+        ]
+        assert daq_events
+        for event in daq_events:
+            with patch.object(
+                demo_core, "setProperty", wraps=demo_core.setProperty
+            ) as set_property:
+                engine.setup_event(event)
+            exposure_writes = [
+                entry.args
+                for entry in set_property.call_args_list
+                if entry.args[1] == "Exposure"
+            ]
+            assert exposure_writes == [
+                (demo_core.getCameraDevice(), "Exposure", engine.opmDAQ.exposure_ms)
+            ]
+            assert demo_core.getExposure() == engine.opmDAQ.exposure_ms
+            waveform = engine.opmDAQ.digital_waveform
+            np.testing.assert_array_equal(waveform[:, first], waveform[:, second])
+            assert waveform[::2, first].all()
+            assert not waveform[:, [i for i in range(5) if i not in pair]].any()
+            assert float(devices.properties[devices.laser_keys[first]]) == 23
+            assert float(devices.properties[devices.laser_keys[second]]) == 41
     manifest_path, _ = acquisition_sidecar_paths(output)
     manifest = json.loads(manifest_path.read_text())
     assert manifest["channels"][0]["name"] == name

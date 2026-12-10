@@ -13,7 +13,8 @@ class WaveKitDriver(SimpleNamespace):
     """Emulate mirror SDK commands using an independent actuator readback.
 
     The command matrix is a deterministic linear surrogate, not a calibration
-    of the physical mirror or wavefront sensor.
+    of the physical mirror or wavefront sensor. Flat references are specified
+    in volts per actuator.
     """
 
     def __init__(self, system_flat: float = 0.001, factory_flat: float = 0.002) -> None:

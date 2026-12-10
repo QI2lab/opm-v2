@@ -118,7 +118,6 @@ def test_optimize_now_button_runs_the_production_optimizer(
     assert not controller._acquisition_is_running()
     qtbot.waitUntil(lambda: not controller._opm_acquisition_active, timeout=5000)
     assert controller.mmc.mda.status.finish_reason.name == "COMPLETED"
-    assert not controller.opm_engine.simulate_hardware
     assert len(devices.measurements) >= 10
     assert any(
         np.any(m.voltage != devices.measurements[0].voltage)
@@ -179,7 +178,6 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
         settings = controller.opm_settings_widget
         devices = mock_microscope(controller)
         assert controller.opm_engine.use_hardware_sequencing
-        assert not controller.opm_engine.simulate_hardware
 
         alternate_mode = "mirror" if mode == "stage" else "stage"
         settings.cmbx_opm_mode.setCurrentText(alternate_mode)

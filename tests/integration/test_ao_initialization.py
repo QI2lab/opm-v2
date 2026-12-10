@@ -98,7 +98,7 @@ def test_alignment_refocus_event_reaches_engine(opm_config_factory):
         alignment_refocus_every_n_modes=3,
     )
     config["O2O3-autofocus"]["O3_stage_name"] = "Alignment O3"
-    engine = make_mock_engine(mirror=_mirror(), config=config, simulate_hardware=False)
+    engine = make_mock_engine(mirror=_mirror(), config=config)
     with patch(
         "opm_v2.engine.opm_engine.run_ao_optimization", return_value=True
     ) as optimize:
@@ -172,7 +172,6 @@ def test_engine_resets_chain_at_each_sequence_and_does_not_publish_failure(
         ) as optimize_mock,
     ):
         engine.setup_sequence(MDASequence())
-        engine.simulate_hardware = False
         engine.exec_event(event)
         engine.exec_event(event)
         optimize_mock.side_effect = RuntimeError("camera failed")
@@ -183,9 +182,7 @@ def test_engine_resets_chain_at_each_sequence_and_does_not_publish_failure(
         )
         optimize_mock.side_effect = optimize
         # setup_sequence is also the boundary after cancellation/restart.
-        engine.simulate_hardware = True
         engine.setup_sequence(MDASequence())
-        engine.simulate_hardware = False
         engine.exec_event(event)
     np.testing.assert_array_equal(starts, [[0, 0], [1, 1], [0, 0]])
 
@@ -214,7 +211,7 @@ def test_per_position_dispatch_uses_matching_history(opm_config_factory, policy)
         },
     )
     mirror = _mirror()
-    engine = make_mock_engine(mirror=mirror, config=config, simulate_hardware=False)
+    engine = make_mock_engine(mirror=mirror, config=config)
     starts = []
 
     def optimize(**kwargs):

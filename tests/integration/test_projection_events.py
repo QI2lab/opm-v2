@@ -52,26 +52,28 @@ def test_projection_time_plan_keeps_both_mirror_sweeps(
     assert {e.index["t"] for e in images} == {0, 1, 2}
     assert all(e.metadata["DAQ"]["mode"] == "projection" for e in images)
     assert all(e.metadata["DAQ"]["image_mirror_range_um"] == 100 for e in images)
-    engine = OPMEngineV2(
-        demo_core,
-        workspace_tmp_path / "unused.json",
-        config=config,
-        simulate_hardware=True,
-    )
-    daq_events = [e for e in events if getattr(e.action, "name", None) == ACTION_DAQ]
-    assert len(daq_events) == 3
-    for event in daq_events:
-        assert event.action.data["DAQ"]["mode"] == "projection"
-        engine.setup_event(event)
-        assert engine.opmDAQ.scan_type == "projection"
-        waveform = engine.opmDAQ.analog_waveform
-        assert waveform.shape[0] > 2
-        assert np.ptp(waveform[:, 0]) == pytest.approx(
-            100 * engine.opmDAQ.image_mirror_calibration
+    with simulated_acquisition_hardware.microscope(demo_core, config):
+        engine = OPMEngineV2(
+            demo_core,
+            workspace_tmp_path / "unused.json",
+            config=config,
         )
-        assert np.ptp(waveform[:, 1]) == pytest.approx(
-            100 * engine.opmDAQ.projection_mirror_calibration
-        )
+        daq_events = [
+            e for e in events if getattr(e.action, "name", None) == ACTION_DAQ
+        ]
+        assert len(daq_events) == 3
+        for event in daq_events:
+            assert event.action.data["DAQ"]["mode"] == "projection"
+            engine.setup_event(event)
+            assert engine.opmDAQ.scan_type == "projection"
+            waveform = engine.opmDAQ.analog_waveform
+            assert waveform.shape[0] > 2
+            assert np.ptp(waveform[:, 0]) == pytest.approx(
+                100 * engine.opmDAQ.image_mirror_calibration
+            )
+            assert np.ptp(waveform[:, 1]) == pytest.approx(
+                100 * engine.opmDAQ.projection_mirror_calibration
+            )
 
 
 @pytest.mark.parametrize(

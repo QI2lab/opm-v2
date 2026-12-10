@@ -26,6 +26,9 @@ from useq import AbsolutePosition, CustomAction, GridFromEdges, MDAEvent, MDASeq
 
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
+from opm_v2.hardware.PicardShutter import PicardShutter
+from opm_v2.simulation.config import load_demo_live_controls as load_demo_live_controls
+from opm_v2.simulation.microscope import SimulatedMicroscope
 from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
 from tests._hardware_mocks import DemoCore
 from tests._simulated_opm import MockDeviceDrivers, SimulatedOPMDevices
@@ -165,7 +168,11 @@ class OpmConfigFactory:
         _deep_update(
             config,
             {
-                "OPM": {"simulate_hardware": True, "fluidics_enabled": False},
+                "OPM": {
+                    "simulate_hardware": True,
+                    "fluidics_enabled": False,
+                    "circular_buffer_mb": 64,
+                },
                 "Camera": {"camera_id": self.camera_id},
                 "acq_config": {
                     "opm_mode": mode,
@@ -262,6 +269,18 @@ class SimulatedAcquisitionHardware:
 
     mirror: AOMirror
     daq: OPMNIDAQ
+
+    @contextmanager
+    def microscope(self, core, config):
+        """Attach the shared device model for direct engine integration."""
+        shutter = PicardShutter(simulate=True)
+        device = SimulatedMicroscope(core, config, self.daq, self.mirror, shutter)
+        try:
+            yield device
+        finally:
+            device.close()
+            shutter.shutDown()
+            PicardShutter.reset_instance()
 
 
 @dataclass(frozen=True)
@@ -723,64 +742,6 @@ def channel_widgets(settings):
         )
         for channel in ("405", "488", "561", "638", "705")
     ]
-
-
-def load_demo_live_controls(core, live_mode="1-Projection"):
-    """Install the native demo adapters used by the OPM live presets."""
-    for label, state in (
-        ("OPM-live-mode", live_mode),
-        ("ImageCameraCrop", "32"),
-        ("Laser", "488nm"),
-    ):
-        core.loadDevice(label, "DemoCamera", "DStateDevice")
-        core.initializeDevice(label)
-        core.defineStateLabel(label, 0, state)
-    core.loadDevice("ImageGalvoMirrorRange", "DemoCamera", "DStage")
-    core.initializeDevice("ImageGalvoMirrorRange")
-    core.setPosition("ImageGalvoMirrorRange", 32 * core.getPixelSizeUm())
-    core.waitForDevice("ImageGalvoMirrorRange")
-    core.defineStateLabel("Laser", 1, "405nm")
-    other_mode = "0-Standard" if live_mode == "1-Projection" else "1-Projection"
-    core.defineStateLabel("OPM-live-mode", 1, other_mode)
-    core.defineConfig(
-        "OPM-live-mode", "Standard", "OPM-live-mode", "Label", "0-Standard"
-    )
-    core.defineConfig(
-        "OPM-live-mode", "Projection", "OPM-live-mode", "Label", "1-Projection"
-    )
-    core.defineStateLabel("ImageCameraCrop", 1, "16")
-    for crop in ("32", "16"):
-        core.defineConfig(
-            "Camera-CropY", f"{crop}-px", "ImageCameraCrop", "Label", crop
-        )
-    camera = core.getCameraDevice()
-    core.defineConfig(
-        "Camera-Exposure", "NewPreset", camera, "Exposure", str(core.getExposure())
-    )
-    core.defineConfig(
-        "ImageGalvoRange",
-        "NewPreset",
-        "ImageGalvoMirrorRange",
-        "Position",
-        str(core.getPosition("ImageGalvoMirrorRange")),
-    )
-    for preset in core.getAvailableConfigs("Channel"):
-        core.defineConfig(
-            "Channel",
-            preset,
-            "Laser",
-            "Label",
-            "488nm" if preset == "FITC" else "405nm",
-        )
-    for index, label in enumerate(("488 + 637", "561 + 637", "488 + 561", "Off"), 2):
-        core.defineStateLabel("Laser", index, label)
-        # Match the existing demo Channel group's optical properties as well.
-        for device, prop, value in core.getConfigData("Channel", "FITC"):
-            core.defineConfig(
-                "Channel", label, device, prop, label if device == "Laser" else value
-            )
-    core.setConfig("Channel", "FITC")
-    core.waitForConfig("Channel", "FITC")
 
 
 @pytest.fixture
