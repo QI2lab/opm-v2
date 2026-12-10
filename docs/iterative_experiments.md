@@ -4,6 +4,9 @@ Open **Iterative Experiments**, beside the MDA and OPM Settings tabs. Load a
 [fluidics program](fluidics_program_example.csv), then run the first labeling
 steps before configuring fluorescence-dependent imaging.
 
+For a complete protocol with four source positions per round, see the
+[two-round example at 500 µL/min for five minutes per source](iterative_two_round_example.md).
+
 1. Load the CSV and select the MVP valve port/simulation setting. Pump SDK settings are read at startup.
 2. Click **Run first fluidics round**. This runs through `SETUP`, or stops just
    before the first `IMAGE`/`RUN` when the CSV has no earlier `SETUP`.
