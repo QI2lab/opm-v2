@@ -21,6 +21,12 @@ controls. Another `SETUP` can be used later to revise the imaging plan before
 continuing. The program cursor is held in this application session; reopening
 the application or resetting/loading a program starts it at row 1.
 
+SETUP retains the current MDA ROI bounds/vertices and coverslip metadata, the
+camera ROI, and spatial settings. At later checkpoints, users can simply adjust
+laser powers and exposure times in OPM Settings, then Continue. The next imaging round
+uses the updated settings with the retained ROI geometry. ROIs remain editable
+when a spatial change is needed.
+
 ## CSV format
 
 The column names and time units follow

@@ -209,7 +209,8 @@ class IterativeExperimentsWidget(QWidget):
         if reason == "completed":
             self.cursor = end
             text = (
-                "Setup checkpoint reached. Configure ROIs, AO and imaging, then Continue."
+                "Setup checkpoint reached. Existing ROIs and imaging geometry are retained. "
+                "Review imaging setup or adjust laser powers/exposure times, then Continue."
                 if end < len(self.program)
                 else "Iterative program completed. Pump pressure is zero."
             )

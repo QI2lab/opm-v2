@@ -2478,6 +2478,8 @@ class OPMAppController:
                 output = self._iterative_output_path
                 if output is None:
                     output = self.timestamped_output_path(Path(requested))
+                # SETUP keeps the native ROI controls intact. Read their retained
+                # geometry alongside the newly captured power/exposure settings.
                 sequence = self.mda_widget.value()
                 positions = self.mda_widget.tab_wdg.isChecked(
                     self.mda_widget.stage_positions

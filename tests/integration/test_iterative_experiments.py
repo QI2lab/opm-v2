@@ -4,14 +4,20 @@ import json
 
 import pytest
 from pymmcore_gui._qt.QtCore import Qt
-from tests._fixtures import CameraFrameRecorder, ao_settings, wait_for_acquisition
-from useq import GridFromEdges, MDASequence
+from tests._fixtures import (
+    CameraFrameRecorder,
+    ao_settings,
+    channel_widgets,
+    wait_for_acquisition,
+)
+from useq import AbsolutePosition, GridFromEdges, GridFromPolygon, MDASequence
 
 from opm_v2.engine.iterative_events import ACTION_FLUIDICS, ACTION_IMAGE_END
 from opm_v2.handlers.iterative_data_handler import ITERATIVE_METADATA_KEY
 from opm_v2.handlers.live_acquisition import acquisition_sidecar_paths
 from opm_v2.handlers.opm_data_handler import OpmDataHandler
 from opm_v2.hardware.fluidics import FluidicsController
+from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
 
 
 def load_program(widget, directory, text):
@@ -323,3 +329,131 @@ def test_later_setup_continues_in_the_same_experiment_directory(
     assert paths[0] != paths[1]
     assert paths[0].parent.parent == paths[1].parent.parent
     assert all(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize("mode", ["projection", "stage"])
+@pytest.mark.parametrize("polygon", [False, True], ids=["rectangle", "polygon"])
+def test_later_setup_retains_rois_with_new_power_and_exposure(
+    mode,
+    polygon,
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    camera_frame_recorder,
+    read_tensorstore_array,
+):
+    """Retain exported ROI geometry while repeating real MDA with new illumination."""
+    controller, _ = mock_app(
+        opm_config_factory(
+            mode=mode,
+            camera_shape=(32, 16),
+            updates={"Fluidics": {"simulate_pump": True}},
+        )
+    )
+    devices = mock_microscope(controller)
+    widget = controller.iterative_widget
+    settings = controller.opm_settings_widget
+    load_program(widget, workspace_tmp_path, "1,IMAGE,0,0\n1,SETUP,0,0\n2,IMAGE,0,0\n")
+    grid = (
+        GridFromPolygon(vertices=[(0, 0), (12, 0), (0, 10)])
+        if polygon
+        else GridFromEdges(left=0, right=12, top=0, bottom=10)
+    )
+    plane = CoverslipPlane(0, 0, 5, 0.01, -0.02)
+    controller.mda_widget.setValue(
+        MDASequence(
+            stage_positions=[
+                AbsolutePosition(
+                    z=5,
+                    name="sample_roi",
+                    sequence=MDASequence(
+                        grid_plan=grid,
+                        metadata={COVERSLIP_METADATA_KEY: plane.to_metadata()},
+                    ),
+                )
+            ],
+        )
+    )
+    controller.mda_widget.save_info.setValue(workspace_tmp_path / "images.ome.zarr")
+
+    def roi_geometry():
+        # Native MDA refreshes display fields as imaging/live camera crops change.
+        # Physical bounds/vertices, position names, Z and coverslip metadata stay.
+        return [
+            position.model_dump(
+                exclude={"sequence": {"grid_plan": {"fov_width", "fov_height"}}}
+            )
+            for position in controller.mda_widget.value().stage_positions
+        ]
+
+    retained_positions = roi_geometry()
+    camera_roi = settings.acquisition_snapshot()["acq_config"]["camera_roi"]
+
+    with wait_for_acquisition(controller, qtbot):
+        qtbot.mouseClick(widget.run_button, Qt.MouseButton.LeftButton)
+    controller._poll_iterative_state()
+    assert controller.mmc.mda.status.finish_reason.name == "COMPLETED"
+    assert widget.cursor == 2
+    assert roi_geometry() == retained_positions
+    assert controller.mda_widget.tab_wdg.isChecked(
+        controller.mda_widget.stage_positions
+    )
+    assert "ROIs and imaging geometry are retained" in widget.status_label.text()
+    first_handler = controller.data_handler.handlers[1]
+    first_frames = len(devices.frames)
+    assert first_frames > 0
+
+    # Only the two enabled channels' powers and exposure times are edited.
+    for index, (_, power, exposure, enabled) in enumerate(channel_widgets(settings)):
+        if enabled.isChecked():
+            power.setValue(25 + 10 * index)
+            exposure.setValue(20)
+    assert roi_geometry() == retained_positions
+    assert settings.acquisition_snapshot()["acq_config"]["camera_roi"] == camera_roi
+
+    with wait_for_acquisition(controller, qtbot):
+        qtbot.mouseClick(widget.run_button, Qt.MouseButton.LeftButton)
+    controller._poll_iterative_state()
+    assert controller.mmc.mda.status.finish_reason.name == "COMPLETED"
+    assert widget.cursor == 3
+    assert roi_geometry() == retained_positions
+    second_handler = controller.data_handler.handlers[2]
+    assert first_handler.path.parent.parent == second_handler.path.parent.parent
+
+    rounds = {}
+    for round_id, handler in [(1, first_handler), (2, second_handler)]:
+        selection = [
+            (frame, event)
+            for frame, event in zip(
+                camera_frame_recorder.frames, camera_frame_recorder.events, strict=True
+            )
+            if event.metadata[ITERATIVE_METADATA_KEY]["round"] == round_id
+        ]
+        rounds[round_id] = [event for _, event in selection]
+        CameraFrameRecorder(
+            frames=[frame for frame, _ in selection], events=rounds[round_id]
+        ).assert_matches_dataset(handler.path, read_tensorstore_array)
+    assert [dict(event.index) for event in rounds[1]] == [
+        dict(event.index) for event in rounds[2]
+    ]
+    assert [event.metadata["Stage"] for event in rounds[1]] == [
+        event.metadata["Stage"] for event in rounds[2]
+    ]
+    assert all(
+        state.exposure_ms == pytest.approx(10)
+        for state in devices.frames[:first_frames]
+    )
+    assert all(
+        state.exposure_ms == pytest.approx(20)
+        for state in devices.frames[first_frames:]
+    )
+    assert all(
+        state.powers.tolist() == [10, 20, 0, 0, 0]
+        for state in devices.frames[:first_frames]
+    )
+    assert all(
+        state.powers.tolist() == [25, 35, 0, 0, 0]
+        for state in devices.frames[first_frames:]
+    )
