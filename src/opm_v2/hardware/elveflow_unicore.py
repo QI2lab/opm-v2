@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from dataclasses import replace
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pymmcore_plus.experimental.unicore import GenericDevice
 
 from opm_v2.hardware.elveflow_sdk import (
     SENSOR_FULL_SCALE_UL_MIN,
-    ElveflowClient,
     ElveflowConfig,
     ElveflowError,
     bounded,
 )
+from opm_v2.hardware.elveflow_supervisor import ElveflowSupervisor
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class ElveflowOB1(GenericDevice):
@@ -25,10 +28,16 @@ class ElveflowOB1(GenericDevice):
     The default backend is simulated; real SDK use must be selected explicitly.
     """
 
-    def __init__(self, config: ElveflowConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: ElveflowConfig | None = None,
+        *,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> None:
         super().__init__()
         self.config = config or ElveflowConfig()
-        self._client: ElveflowClient | None = None
+        self.stop_requested = stop_requested
+        self._client: ElveflowSupervisor | None = None
         self._fault = ""
         self._last: dict = {
             "pressure_mbar": 0.0,
@@ -39,6 +48,16 @@ class ElveflowOB1(GenericDevice):
             "fault": "",
             "sdk_read_completed_s": monotonic(),
             "physical_freshness": "Unverified",
+            "connection_state": "Disconnected",
+            "recovery_pause_s": 0.0,
+            "recovery_count": 0,
+            "communication_error_count": 0,
+            "recovery_attempt": 0,
+            "worker_generation": 0,
+            "worker_pid": 0,
+            "last_failure": "",
+            "output_state": "Off",
+            "event_log_path": "",
         }
         for prop, field, kind in (
             ("Backend", "backend", str),
@@ -48,6 +67,15 @@ class ElveflowOB1(GenericDevice):
             ("PressureLimitMbar", "pressure_limit_mbar", float),
             ("FlowLimitULMin", "flow_limit_ul_min", float),
             ("MKLDebugCPUType", "mkl_debug_cpu_type", str),
+            ("AutoReconnect", "auto_reconnect", bool),
+            ("HeartbeatIntervalS", "heartbeat_interval_s", float),
+            ("RecoveryTimeoutS", "recovery_timeout_s", float),
+            ("RecoveryAttempts", "recovery_attempts", int),
+            ("RecoveryBackoffS", "recovery_backoff_s", float),
+            ("RecoveryMaxBackoffS", "recovery_max_backoff_s", float),
+            ("RecoveryIncidentLimit", "recovery_incident_limit", int),
+            ("RecoveryIncidentWindowS", "recovery_incident_window_s", float),
+            ("EventLogPath", "event_log_path", str),
         ):
             self.register_property(
                 prop,
@@ -90,6 +118,15 @@ class ElveflowOB1(GenericDevice):
             ("ControlMode0", "mode", str),
             ("LastError", "fault", str),
             ("PhysicalDataFreshness", "physical_freshness", str),
+            ("RecoveryPauseS", "recovery_pause_s", float),
+            ("RecoveryCount", "recovery_count", int),
+            ("CommunicationErrorCount", "communication_error_count", int),
+            ("RecoveryAttempt", "recovery_attempt", int),
+            ("WorkerGeneration", "worker_generation", int),
+            ("WorkerPID", "worker_pid", int),
+            ("LastFailureReason", "last_failure", str),
+            ("OutputState", "output_state", str),
+            ("SessionEventLog", "event_log_path", str),
         ):
             self.register_property(
                 prop,
@@ -97,6 +134,12 @@ class ElveflowOB1(GenericDevice):
                 is_read_only=True,
                 getter=lambda device, key=field: device._snapshot()[key],
             )
+        self.register_property(
+            "CheckConnection",
+            default_value=0,
+            property_type=int,
+            setter=lambda device, _value: device._request("snapshot"),
+        )
         self.register_property(
             "SensorFullScaleULMin",
             default_value=SENSOR_FULL_SCALE_UL_MIN,
@@ -145,13 +188,13 @@ class ElveflowOB1(GenericDevice):
         if self._client is not None:
             raise ElveflowError("The Elveflow device is already initialized")
         try:
-            client = ElveflowClient(self.config)
+            client = ElveflowSupervisor(self.config, stop_requested=self.stop_requested)
         except Exception as error:
             self._fault = str(error)
-            self._last.update(mode="Fault", fault=self._fault)
+            self._last.update(mode="Fault", fault=self._fault, connection_state="Fault")
             raise
         self._client = client
-        self._last = client.initial_snapshot
+        self._last = client.snapshot()
         self._fault = ""
 
     def _request(self, operation: str, value: Any = None) -> dict:
@@ -168,22 +211,20 @@ class ElveflowOB1(GenericDevice):
             raise
 
     def _snapshot(self) -> dict:
-        if self._client is not None and not self._fault:
-            try:
-                self._request("snapshot")
-            except ElveflowError:
-                pass
+        if self._client is not None:
+            self._last = self._client.snapshot()
         return self._last
+
+    def status_snapshot(self) -> dict:
+        """Read one coherent cached status for monitoring and diagnostic records."""
+        return dict(self._snapshot())
 
     def _read_age_ms(self) -> float:
         snapshot = self._snapshot()
         return max(0.0, 1000 * (monotonic() - snapshot["sdk_read_completed_s"]))
 
     def _connection_state(self) -> str:
-        snapshot = self._snapshot()
-        if snapshot["fault"]:
-            return "Fault"
-        return "Ready" if self._client is not None else "Disconnected"
+        return self._snapshot()["connection_state"]
 
     def _set_output(self, operation: str, value: float) -> None:
         maximum = (
@@ -197,10 +238,6 @@ class ElveflowOB1(GenericDevice):
         if value == 0:
             self._request("stop")
         else:
-            if self._fault:
-                raise ElveflowError(
-                    "Reload the device after a fault before starting output"
-                )
             self._request(operation, value)
 
     def _set_gain(self, field: str, value: float) -> None:
@@ -214,7 +251,20 @@ class ElveflowOB1(GenericDevice):
         """Acknowledge stopped output and destroy the SDK before releasing the worker."""
         if self._client is not None:
             client, self._client = self._client, None
-            client.close()
+            try:
+                client.close()
+            except Exception as error:
+                self._last.update(
+                    mode="Fault",
+                    fault=f"Shutdown unconfirmed: {error}",
+                    connection_state="Fault",
+                    output_state="Unknown",
+                )
+                raise
             self._last.update(
-                mode="Off", pressure_target_mbar=0.0, flow_target_ul_min=0.0
+                mode="Off",
+                pressure_target_mbar=0.0,
+                flow_target_ul_min=0.0,
+                connection_state="Disconnected",
+                output_state="Off",
             )
