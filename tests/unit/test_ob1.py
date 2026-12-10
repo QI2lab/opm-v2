@@ -44,5 +44,6 @@ def test_simulated_ob1_wait_requires_a_trigger():
     controller.trigger_OB1()
     controller.wait_for_OB1()
     controller.set_polling_rate(10)
+    board = controller.board
     controller.close_board()
-    assert controller.polling_rate_ms == 10 and controller.board is None
+    assert board.interval_ms == 10 and board.closed and controller.board is None

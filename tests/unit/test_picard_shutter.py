@@ -26,8 +26,7 @@ def test_physical_shutter_uses_state_callbacks_and_verified_readback(
     assert device.identifiers == [7]
     shutter.openShutter()
     assert shutter.state == device.State == "Open"
-    shutter.printShutterState()
-    assert "Open" in capsys.readouterr().out
+    assert "Shutter state: Open" in capsys.readouterr().out
     shutter.shutDown()
     assert device.State == shutter.state == "Closed"
     assert shutter.shutter is None and not shutter.is_connected

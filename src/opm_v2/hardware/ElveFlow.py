@@ -79,7 +79,6 @@ class OB1Controller:
         self.board = None
         self.from_OB1_pin = None
         self.to_OB1_pin = None
-        self.polling_rate_ms = 1000
 
     def init_board(self) -> None:
         """Initialize the Arduino connection and configure OB1 pins."""
@@ -117,7 +116,6 @@ class OB1Controller:
         polling_rate_ms : int
             Sampling interval in milliseconds.
         """
-        self.polling_rate_ms = polling_rate_ms
         self.board.setSamplingInterval(polling_rate_ms)
 
     def _input_callback(self, data: float | None = None, verbose: bool = False) -> None:

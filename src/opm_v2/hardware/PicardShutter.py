@@ -139,10 +139,6 @@ class PicardShutter:
         if self.verbose:
             print(f"Shutter state: {args.State}")
 
-    def printShutterState(self) -> None:
-        """Print the current shutter state."""
-        print(self.shutter.State)
-
     def openShutter(self) -> None:
         """Open the shutter."""
         self._set_state("Open")

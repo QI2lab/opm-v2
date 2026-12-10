@@ -64,7 +64,7 @@ class APump:
         Parameters
         ----------
         parameters : dict or None
-            Pump port, identifier, direction, verbosity, and simulation settings.
+            Pump port, identifier, direction, and simulation settings.
 
         Raises
         ------
@@ -81,15 +81,7 @@ class APump:
         # Define attributes
         self.com_port = parameters.get("pump_com_port", "COM3")
         self.pump_ID = parameters.get("pump_ID", 30)
-        self.verbose = parameters.get("verbose", True)
-        self.serial_verbose = parameters.get("serial_verbose", False)
         self.flip_flow_direction = parameters.get("flip_flow_direction", False)
-
-        # Define initial pump status
-        self.flow_status = "Stopped"
-        self.speed = 0.0
-        self.direction = "Forward"
-        self.remote_enabled = False
 
         if parameters.get("simulate_pump", True):
             from opm_v2.simulation.peripherals import PumpSerial
@@ -107,8 +99,8 @@ class APump:
         )
 
         self.disconnect()
-        self.enableRemoteControl(1)
-        self.startFlow(self.speed, self.direction)
+        self.enableRemoteControl(True)
+        self.startFlow(0.0)
         self.identification = self.getIdentification()
         _instance_pump = self
 
@@ -130,11 +122,7 @@ class APump:
         remote : bool
             Requested remote-control state.
         """
-        if remote:
-            self.sendBuffered(self.pump_ID, "SR")
-        else:
-            self.sendBuffered(self.pump_ID, "SK")
-        self.remote_enabled = bool(remote)
+        self.sendBuffered(self.pump_ID, "SR" if remote else "SK")
 
     def readDisplay(self) -> str:
         """Read the pump display.
@@ -157,14 +145,10 @@ class APump:
         """
         message = self.readDisplay()
 
-        if self.flip_flow_direction:
-            direction = {" ": "Not Running", "-": "Forward", "+": "Reverse"}.get(
-                message[0], "Unknown"
-            )
-        else:
-            direction = {" ": "Not Running", "+": "Forward", "-": "Reverse"}.get(
-                message[0], "Unknown"
-            )
+        forward, reverse = ("-", "+") if self.flip_flow_direction else ("+", "-")
+        direction = {" ": "Not Running", forward: "Forward", reverse: "Reverse"}.get(
+            message[0], "Unknown"
+        )
 
         status = "Stopped" if direction == "Not Running" else "Flowing"
 
@@ -172,15 +156,14 @@ class APump:
 
         auto_start = "Disabled"
 
-        speed = float(message[1 : len(message) - 1])
+        speed = float(message[1:-1])
 
         return (status, speed, direction, control, auto_start, "No Error")
 
     def close(self) -> None:
         """Disable remote control and close the serial connection."""
-        self.enableRemoteControl(0)
-        if self.serial is not None:
-            self.serial.close()
+        self.enableRemoteControl(False)
+        self.serial.close()
 
     def setFlowDirection(self, forward: bool) -> None:
         """Set the pump flow direction.
@@ -192,7 +175,6 @@ class APump:
         """
         direction = "K>" if forward != self.flip_flow_direction else "K<"
         self.sendBuffered(self.pump_ID, direction)
-        self.direction = "Forward" if forward else "Reverse"
 
     def setSpeed(self, rotation_speed: float) -> None:
         """Set pump rotation speed.
@@ -205,8 +187,6 @@ class APump:
         if rotation_speed >= 0 and rotation_speed <= 48:
             rotation_int = int(rotation_speed * 100)
             self.sendBuffered(self.pump_ID, f"R{rotation_int:04d}")
-            self.speed = float(rotation_speed)
-            self.flow_status = "Flowing" if self.speed > 0 else "Stopped"
 
     def startFlow(self, speed: float, direction: str = "Forward") -> None:
         """Start flow at a requested speed and direction.
@@ -328,4 +308,3 @@ class APump:
             Response byte.
         """
         return self.serial.read()
-        # return self.serial.read().decode()

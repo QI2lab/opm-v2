@@ -24,7 +24,7 @@ def test_pump_status_tracks_commands_and_remote_control(monkeypatch, simulate, f
     assert pump.stopFlow()
     assert pump.getStatus()[:3] == ("Stopped", 0.0, "Not Running")
     pump.close()
-    assert not pump.remote_enabled
+    assert pump.serial.closed and not pump.serial.remote
     if simulate:
         factory.assert_not_called()
     else:
