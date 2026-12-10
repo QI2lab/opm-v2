@@ -106,6 +106,7 @@ class OpmDataHandler:
         self._resolved_time_chunk_size = 1
         self.delete_existing = bool(delete_existing)
         self._stream: OMEStream | None = None
+        self._settings: AcquisitionSettings | None = None
         self._view: Any | None = None
         self._summary_meta: dict[str, Any] = {}
         self._next_frame = 0
@@ -448,9 +449,9 @@ class OpmDataHandler:
         RuntimeError
             If no OME stream is active.
         """
-        if self._stream is None:  # pragma: no cover - guarded by caller
+        settings = self._settings
+        if settings is None:  # pragma: no cover - guarded by caller
             raise RuntimeError("OME stream is not active")
-        settings = self._stream._settings
         position_axis = settings.position_dimension_index
         position_index = (
             int(event.index.get(settings.dimensions[position_axis].name, 0))
@@ -631,6 +632,7 @@ class OpmDataHandler:
         if self._stream is not None:
             self._stream.close()
             self._stream = None
+        self._settings = None
 
     def get_view(self) -> Any | None:
         """Return a live array view for the native MDA preview widget.
@@ -709,6 +711,7 @@ class OpmDataHandler:
         )
         stream = create_stream(settings)
         self._set_global_metadata(stream)
+        self._settings = settings
         return stream
 
     def _set_global_metadata(self, stream: OMEStream) -> None:
