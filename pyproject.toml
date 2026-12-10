@@ -109,10 +109,6 @@ target-version = "py312"
 src = ["src"]
 fix = true
 unsafe-fixes = true
-extend-exclude = [
-    "src/opm_v2/hardware/test_flat_pos.py",
-    "src/opm_v2/hardware/wfc_setup_scripts",
-]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "D", "I", "UP", "C4", "B", "A001", "ANN", "RUF", "TC", "TID"]
@@ -136,9 +132,10 @@ line-ending = "lf"
 # https://coverage.readthedocs.io/
 [tool.coverage.report]
 show_missing = true
+include_namespace_packages = true
 
 [tool.coverage.run]
-source = ["opm_v2"]
+source = ["src/opm_v2", "scripts", "docs/daq_programs"]
 branch = true
 
 # https://github.com/mgedmin/check-manifest#configuration

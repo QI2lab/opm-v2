@@ -83,6 +83,7 @@ class SimulatedMicroscope:
         *,
         sample: FluorescentBeads | None = None,
     ) -> None:
+        """Attach simulated optics and trigger I/O to a native demo core."""
         self.core = core
         self.daq = daq
         self._daq_driver = daq._driver
@@ -205,6 +206,7 @@ class SimulatedMicroscope:
         """Give demo Channel presets a separate preview power in percent."""
 
         def apply_preset(group: str, _preset: str) -> None:
+            """Apply preview power only for idle Channel preset changes."""
             if group == "Channel" and not self.core.mda.is_running():
                 for key in self.laser_keys:
                     self.set_property(*key, power)

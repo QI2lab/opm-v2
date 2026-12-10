@@ -15,7 +15,8 @@ uv run pytest tests/integration
 ```
 
 The markers are `unit` and `integration`; Qt tests use `integration`.
-Windows CI runs each category separately and combines coverage.
+Windows CI runs each category separately and combines branch coverage for
+the application, standalone scripts, and DAQ figure generator.
 
 ## Simulation
 
@@ -38,6 +39,8 @@ saved optimization results rather than predetermined corrections.
 
 Deterministic optical models do not reproduce calibrated diffraction or noise.
 AO settling waits are accelerated; the software command order is retained.
+Wavefront-sensor calibration uses a linear optical surrogate with measured
+push/pull responses, not a vendor calibration.
 Stage motion is constant-speed within the commanded bounds and stationary at
 the endpoint. Excess-frame tests distinguish planned coordinates from simulated
 readbacks; they do not establish physical trigger latency or stopping behavior.

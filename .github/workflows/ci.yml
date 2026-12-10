@@ -55,13 +55,13 @@ jobs:
 
       # Isolate native MMCore/Qt state between the test categories.
       - name: Run unit tests
-        run: uv run --locked python -m pytest tests/unit --color=yes --cov=opm_v2 --cov-report= -o faulthandler_timeout=120
+        run: uv run --locked python -m pytest tests/unit --color=yes --cov --cov-report= -o faulthandler_timeout=120
 
       - name: Run integration tests
-        run: uv run --locked python -m pytest tests/integration --color=yes --cov=opm_v2 --cov-append --cov-report= -o faulthandler_timeout=120
+        run: uv run --locked python -m pytest tests/integration --color=yes --cov --cov-append --cov-report= -o faulthandler_timeout=120
 
       - name: Run Qt integration tests
-        run: uv run --locked python -m pytest tests/gui --color=yes --cov=opm_v2 --cov-append --cov-report=xml --cov-report=term-missing -o faulthandler_timeout=120
+        run: uv run --locked python -m pytest tests/gui --color=yes --cov --cov-append --cov-report=xml --cov-report=term-missing -o faulthandler_timeout=120
 
       - name: Upload coverage
         uses: codecov/codecov-action@v7

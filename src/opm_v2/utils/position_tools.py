@@ -676,6 +676,7 @@ def _equal_area_strips(
     lower, upper = bounds[axis], bounds[axis + 2]
 
     def strip(start: float, stop: float) -> BaseGeometry:
+        """Return the portion of the region between two strip boundaries."""
         extent = list(bounds)
         extent[axis], extent[axis + 2] = start, stop
         return region.intersection(shapely.box(*extent))

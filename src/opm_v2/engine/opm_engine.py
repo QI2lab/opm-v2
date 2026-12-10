@@ -1503,7 +1503,7 @@ class OPMEngineV2(MDAEngine):
         self.opmDAQ.reset()
         self._prepare_xy_for_point_move()
 
-        if self._tile_retry_prepare is None:  # pragma: no cover - guarded above
+        if self._tile_retry_prepare is None:
             raise RuntimeError("No OPM tile-rewrite callback is configured")
         self._tile_retry_prepare(event.events, attempt, received_frames)
 

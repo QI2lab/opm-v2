@@ -27,6 +27,7 @@ class DAQTask:
     """Simulated NI task with retained configuration, waveform, and armed state."""
 
     def __init__(self, driver: DAQDriver, name: str) -> None:
+        """Create an unarmed task with no configured channels or waveform."""
         self.driver = driver
         self.name = name
         self.running = False
@@ -52,6 +53,7 @@ class DAQTask:
             self.ClearTask()
 
     def _check(self, method: str) -> None:
+        """Reject operations on a released SDK task."""
         if self.cleared:
             raise InvalidTaskError(f"{method}: cleared task")
 
@@ -92,6 +94,7 @@ class DAQTask:
         self.retriggerable = enabled
 
     def _write(self, method: str, args: tuple) -> None:
+        """Buffer a waveform and apply static outputs when autostart is enabled."""
         self._check(method)
         count, auto_start, _, _, values, written, _ = args
         self.waveform = np.asarray(values).copy()
@@ -147,6 +150,7 @@ class DAQDriver:
     DAQmx_Val_FiniteSamps = "FiniteSamps"
 
     def __init__(self, name: str = "Dev1") -> None:
+        """Initialize a named device with idle analog and digital outputs."""
         self.name = name
         self._tasks: dict[str, DAQTask] = {}
         self.galvos = np.zeros(2)

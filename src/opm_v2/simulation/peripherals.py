@@ -10,6 +10,7 @@ class DeviceSignal:
     """Synchronous callback interface matching a Picard SDK event."""
 
     def __init__(self) -> None:
+        """Initialize an event without listeners."""
         self.callbacks: list = []
 
     def __iadd__(self, callback: Any) -> DeviceSignal:
@@ -27,6 +28,7 @@ class PicardDevice:
     """USB shutter device retaining the acknowledged state."""
 
     def __init__(self) -> None:
+        """Initialize a disconnected, closed shutter."""
         self.StateChanged = DeviceSignal()
         self.IsConnected = False
         self._state = "Closed"
@@ -42,6 +44,7 @@ class PicardDevice:
 
     @State.setter
     def State(self, value: str) -> None:
+        """Apply and acknowledge a shutter state over the simulated connection."""
         if not self.IsConnected:
             raise UsbError("Shutter is disconnected")
         self._state = value
@@ -56,6 +59,7 @@ class PicardDriver(SimpleNamespace):
     """Provide the Picard SDK's device constructor and state enumeration."""
 
     def __init__(self, device: PicardDevice | None = None) -> None:
+        """Expose the SDK interface for the supplied or newly created shutter."""
         self.device = device if device is not None else PicardDevice()
         super().__init__(
             Shutter=lambda: self.device,
