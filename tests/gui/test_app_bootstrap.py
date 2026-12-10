@@ -10,11 +10,16 @@ from unittest.mock import MagicMock, call, patch
 import numpy as np
 import pytest
 from pymmcore_gui import CoreAction, WidgetAction
-from pymmcore_gui._qt.QtCore import QEvent, Qt, QTimer
+from pymmcore_gui._qt.QtCore import QEvent, QSignalBlocker, Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
 from shapely.geometry import Point
-from tests._fixtures import hold_exposure, load_demo_live_controls, wait_for_acquisition
+from tests._fixtures import (
+    hold_exposure,
+    load_demo_live_controls,
+    run_saved_acquisition,
+    wait_for_acquisition,
+)
 from useq import GridFromEdges, GridFromPolygon, MDASequence, ZTopBottom
 
 from opm_v2._app import (
@@ -145,21 +150,30 @@ def test_timelapse_planning_preserves_positions_tab_intent(
 
 
 def test_run_captures_visible_mode_before_acquisition_dispatch(
-    workspace_tmp_path, app_controller
+    workspace_tmp_path, mock_app, mock_microscope, opm_config_factory, qtbot
 ) -> None:
     """Use the current controls rather than a stale controller mode snapshot."""
-    controller = app_controller
-    visible_config = {"acq_config": {"opm_mode": "mirror"}}
-    requested_output = workspace_tmp_path / "mirror.ome.zarr"
-    controller.opm_settings_widget = SimpleNamespace(value=lambda: visible_config)
-    controller.mda_widget = SimpleNamespace(prepare_mda=lambda: requested_output)
-    controller.update_config_snapshot = MagicMock()
-    controller.custom_execute_mda = MagicMock()
+    controller, _ = mock_app(opm_config_factory(mode="projection", scan_range_um=4))
+    devices = mock_microscope(controller)
+    settings = controller.opm_settings_widget
+    with QSignalBlocker(settings):
+        settings.cmbx_opm_mode.setCurrentText("mirror")
+    assert controller.config["acq_config"]["opm_mode"] == "projection"
 
-    controller.run_opm_acquisition()
+    events = run_saved_acquisition(
+        controller,
+        qtbot,
+        MDASequence(stage_positions=[(0, 0, 0)]),
+        workspace_tmp_path / "mirror.ome.zarr",
+    )
 
-    controller.update_config_snapshot.assert_called_once_with(visible_config)
-    controller.custom_execute_mda.assert_called_once_with(requested_output)
+    assert controller.config["acq_config"]["opm_mode"] == "mirror"
+    assert {
+        event.action.data["DAQ"]["mode"]
+        for event in events
+        if getattr(event.action, "name", None) == ACTION_DAQ
+    } == {"mirror"}
+    assert len({state.clock.galvos[0, 0] for state in devices.frames}) > 1
 
 
 def test_inactive_crop_edit_does_not_retile_stage_explorer(app_controller) -> None:

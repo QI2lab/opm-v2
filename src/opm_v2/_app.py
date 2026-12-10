@@ -2416,11 +2416,6 @@ class OPMAppController:
         """Prepare the standard MDA plan and dispatch it through OPM controls."""
         if self._acquisition_is_running() or self._opm_acquisition_active:
             return
-        # Capture the visible controls synchronously at the Run boundary.  The
-        # normal settings-changed signal also keeps this snapshot current, but
-        # acquisition dispatch must never rely on a queued signal when choosing
-        # between hardware-incompatible mirror and stage plans.
-        self.update_config_snapshot(self.opm_settings_widget.value())
         output = self.mda_widget.prepare_mda()
         if output is False:
             return
@@ -2493,6 +2488,7 @@ class OPMAppController:
         """
         if self._acquisition_is_running() or self._opm_acquisition_active:
             return
+        # Read the visible controls, including pending numeric edits, at dispatch.
         self.update_config_snapshot(self.opm_settings_widget.acquisition_snapshot())
         opm_mode = self.config["acq_config"]["opm_mode"]
         ao_mode = self.config["acq_config"]["AO"]["ao_mode"]
@@ -2644,15 +2640,9 @@ class OPMAppController:
             # selection so the timelapse planner can use the current position
             # without issuing a redundant stage command.
             sequence = sequence.replace(stage_positions=())
-        supported_modes = ("timelapse", "stage", "mirror", "projection")
-        if not any(mode in opm_mode for mode in supported_modes):
-            self.warning("UNKNOWN OPM ACQUISITION MODE", f"OPM mode: {opm_mode}")
-            return None, None
-        opm_events, handler = OPMEventBuilder(self.mmc, self.config, sequence).build(
+        return OPMEventBuilder(self.mmc, self.config, sequence).build(
             output=output, mode=opm_mode
         )
-
-        return opm_events, handler
 
 
 def launch_opm_app(
