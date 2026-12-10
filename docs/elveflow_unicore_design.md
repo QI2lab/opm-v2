@@ -284,6 +284,15 @@ Checks performed on 2026-12-10:
   not be located. An x86 2019 runtime directory and an x64 2025 runtime DLL exist;
   those did not satisfy this load attempt. The runtime dialog was dismissed and
   the test process exited.
+- Follow-up: the user can connect using ESI. The running executable was verified
+  as the installed x86 ESI v3.10.5; the Python environment and SDK v3.10.3 DLL
+  are x64. File headers confirm an x86 2019 runtime and an x64 2025 runtime.
+  ESI working establishes availability of its runtime, while the x64 SDK load
+  remains unresolved. A load-only probe outside the sandbox exceeded its
+  15-second deadline and was terminated without calling device functions. Do
+  not diagnose the exact loader failure from the earlier dialog alone.
+  The downloaded SDK includes `Extra Install For x64 Libraries`, with a 2019
+  runtime payload, matching the vendor's separate x64 setup instructions.
 - No SDK device function, pressure command, flow command, calibration, reset,
   or sensor-zero operation was executed. Serial handles were closed.
 - No production adapter, runtime installation, or microscope configuration was
@@ -307,4 +316,5 @@ Implement and qualify in this order:
 - [Official OB1 SDK example](https://github.com/Elveflow/SDK/blob/d53e5342d48aa11e946c73d5ba2a1920fa502245/DLL/Python/Python_64/Examples/_OB1_EX_.py).
 - [Official SDK binding source](https://github.com/Elveflow/SDK/blob/d53e5342d48aa11e946c73d5ba2a1920fa502245/DLL/Python/Python_64/Elveflow64.py).
 - [Vendor SDK documentation entry point](https://support.elveflow.com/support/solutions/articles/48001031831-user-guide-of-the-software-development-kit-sdk-).
+- [Vendor ESI and separate x64 runtime setup instructions](https://support.elveflow.com/support/solutions/articles/48001079889-how-to-get-the-esi-software-or-elveflow-sdk-latest-version-).
 - [Current iterative experiment behavior](iterative_experiments.md).
