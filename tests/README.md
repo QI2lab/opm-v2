@@ -30,10 +30,14 @@ Windows CI runs each category separately and combines coverage.
 Tests exercise actual acquisition planning, hardware sequencing, storage,
 AO correction reuse, cancellation, retry, and failure recovery. The harness
 blocks instrument configurations and real hardware access.
+Acquisition tests execute the real runner and device setup. AO component
+tests also use native demo adapters, SDK simulations, optical feedback, and
+saved optimization results rather than predetermined corrections.
 
 ## Limits
 
 Deterministic optical models do not reproduce calibrated diffraction or noise.
+AO settling waits are accelerated; the software command order is retained.
 Stage motion is constant-speed within the commanded bounds and stationary at
 the endpoint. Excess-frame tests distinguish planned coordinates from simulated
 readbacks; they do not establish physical trigger latency or stopping behavior.

@@ -216,6 +216,8 @@ def test_stop_during_a_real_ao_probe_restores_the_retained_mirror(
     np.testing.assert_allclose(devices.drivers.mirror.voltage, retained, atol=1e-8)
     assert devices.measurements and not devices.frames and not devices.sequence_attempts
     assert not list(workspace_tmp_path.rglob("ao_results.zarr"))
+    assert controller.opm_engine._ao_corrections is None
+    assert not devices.mirror.positions_modal_array.any()
     assert not devices.daq.running() and not devices.drivers.daq.digital.any()
     assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
 

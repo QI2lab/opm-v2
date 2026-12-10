@@ -22,7 +22,7 @@ from opm_v2.engine.opm_custom_events import create_stage_event
 from opm_v2.hardware.AOMirror import ZERNIKE_MODE_NAMES
 from opm_v2.hardware.camera import prepare_internal_snap, snap_with_recovery
 from opm_v2.utils.ao_cancel import AOCancelled, check_ao_stop
-from opm_v2.utils.ao_policy import PREVIOUS_Z, initial_correction
+from opm_v2.utils.ao_policy import PREVIOUS_Z
 from opm_v2.utils.metadata_serialization import json_metadata
 from opm_v2.utils.position_tools import (
     rounded_geometry_metadata,
@@ -61,15 +61,6 @@ class GaussianSpotPrior:
     center: tuple[float, float] | None = None
     threshold: float = 1000.0
     center_radius_px: float = 16.0
-
-
-@dataclass(frozen=True)
-class AOGridResult:
-    """Completed coarse-grid modal coefficients, actuator voltages, and reference state in grid-point order."""
-
-    modal_coefficients: NDArray
-    actuator_positions: NDArray
-    reference_state: str
 
 
 # Modes to optimize lists
@@ -2051,20 +2042,18 @@ def metric_localize_gauss2d(image: NDArray) -> float:
 def run_ao_grid_mapping(
     ao_dict: dict,
     grid_plan: dict,
-    previous_grid_coefficients: NDArray | None = None,
-    previous_grid_reference_state: str | None = None,
     verbose: bool = True,
-    correction_history: AOCorrectionHistory | None = None,
     time_idx: int = 0,
     z_idx: int = 0,
     stop_requested: Callable[[], bool] | None = None,
     *,
+    correction_history: AOCorrectionHistory,
     save_dir_path: Path,
     mmc: CMMCorePlus,
     mirror: AOMirror,
     daq: OPMNIDAQ,
     move_stage: Callable[[MDAEvent], dict[str, float]],
-) -> AOGridResult | None:
+) -> bool:
     """Measure planned AO cells and assign one correction to each whole tile.
 
     Parameters
@@ -2074,17 +2063,12 @@ def run_ao_grid_mapping(
     grid_plan : dict
         Final AO targets and whole-tile assignments derived from the resolved
         imaging ROI by the acquisition planner.
-    previous_grid_coefficients : numpy.ndarray or None
-        Coarse AO-grid coefficients from the preceding logical Z level, in the
-        same grid-point order. ``None`` starts every AO point from the GUI state.
-    previous_grid_reference_state : str or None
-        Mirror reference associated with ``previous_grid_coefficients``.
     save_dir_path : Path
         Explicit destination for grid geometry and optimization results.
     verbose : bool, optional
         Print additional optimization progress.
 
-    correction_history : AOCorrectionHistory or None
+    correction_history : AOCorrectionHistory
         Acquisition-scoped initializer and completed-result history.
     time_idx : int
         Logical acquisition timepoint.
@@ -2105,8 +2089,8 @@ def run_ao_grid_mapping(
 
     Returns
     -------
-    AOGridResult or None
-        Completed coarse-grid corrections, or None on cooperative stop.
+    bool
+        True after applying the completed grid to the tile slots; False on STOP.
 
     Raises
     ------
@@ -2114,8 +2098,6 @@ def run_ao_grid_mapping(
         If a stage move or grid-point optimization fails to complete.
     KeyError
         If the AO configuration omits a required optimization setting.
-    ValueError
-        If inherited grid coefficients do not match the planned AO cells.
     """
     stage_positions = grid_plan["stage_positions"]
     position_indices = grid_plan["position_indices"]
@@ -2145,18 +2127,6 @@ def run_ao_grid_mapping(
             mirror.positions_voltage_array.shape[1],
         )
     )
-    if previous_grid_coefficients is not None:
-        previous_grid_coefficients = np.asarray(previous_grid_coefficients)
-        if previous_grid_coefficients.shape != ao_grid_wfc_coeffs.shape:
-            raise ValueError(
-                "Previous-Z AO grid coefficients must match the current coarse grid"
-            )
-        if previous_grid_reference_state is None:
-            raise ValueError(
-                "Previous-Z AO grid coefficients require a mirror reference state"
-            )
-
-    mirror_state = ao_dict["starting_correction"]
     contexts = [
         {
             "time_idx": time_idx,
@@ -2166,19 +2136,11 @@ def run_ao_grid_mapping(
         for i in range(num_ao_pos)
     ]
     layer_initializers = None
-    if correction_history is None:
-        gui_start_coefficients, grid_reference_state = initial_correction(
-            mirror, mirror_state
-        )
-        if previous_grid_reference_state is not None:
-            grid_reference_state = previous_grid_reference_state
-    else:
-        grid_reference_state = correction_history.reference_state
-        if correction_history.settings["sequential_correction"] == PREVIOUS_Z:
-            # Resolve all previous-layer matches before moving to any grid point.
-            layer_initializers = [
-                correction_history.initializer(**context) for context in contexts
-            ]
+    if correction_history.settings["sequential_correction"] == PREVIOUS_Z:
+        # Resolve all previous-layer matches before moving to any grid point.
+        layer_initializers = [
+            correction_history.initializer(**context) for context in contexts
+        ]
 
     optimization_kwargs = ao_optimization_kwargs(ao_dict)
 
@@ -2257,7 +2219,7 @@ def run_ao_grid_mapping(
         print("\n\nStarting AO grid optimization . . .")
     for ao_pos_idx, context in enumerate(contexts):
         if stop_requested is not None and stop_requested():
-            return None
+            return False
         if verbose:
             print(
                 f"+++ \nMoving stage to position {ao_pos_idx + 1}/{num_ao_pos}: \n{ao_stage_positions[ao_pos_idx]}+++"
@@ -2269,27 +2231,16 @@ def run_ao_grid_mapping(
         )
         save_json(geometry_metadata, geometry_path)
         if stop_requested is not None and stop_requested():
-            return None
+            return False
 
         current_save_dir = save_dir_path / f"grid_pos_{ao_pos_idx}"
         current_save_dir.mkdir(exist_ok=True)
 
-        if layer_initializers is not None:
-            initializer = layer_initializers[ao_pos_idx]
-        elif correction_history is not None:
-            initializer = correction_history.initializer(**context)
-        else:
-            initializer = {
-                "starting_mirror_coefficients": (
-                    gui_start_coefficients
-                    if previous_grid_coefficients is None
-                    else previous_grid_coefficients[ao_pos_idx]
-                ),
-                "starting_reference_state": grid_reference_state,
-                "starting_coefficients_source": (
-                    "GUI state" if previous_grid_coefficients is None else "previous Z"
-                ),
-            }
+        initializer = (
+            layer_initializers[ao_pos_idx]
+            if layer_initializers is not None
+            else correction_history.initializer(**context)
+        )
         completed = run_ao_optimization(
             mmc=mmc,
             mirror=mirror,
@@ -2303,10 +2254,9 @@ def run_ao_grid_mapping(
         )
         if completed is not True:
             if stop_requested is not None and stop_requested():
-                return None
+                return False
             raise RuntimeError("AO grid optimization did not complete")
-        if correction_history is not None:
-            correction_history.complete(mirror.current_coeffs, **context)
+        correction_history.complete(mirror.current_coeffs, **context)
         ao_grid_wfc_coeffs[ao_pos_idx] = mirror.current_coeffs.copy()
         ao_grid_wfc_positions[ao_pos_idx] = mirror.current_voltage.copy()
 
@@ -2324,11 +2274,7 @@ def run_ao_grid_mapping(
 
     if verbose:
         print("\nAO grid mapping complete. Mirror positions array updated.")
-    return AOGridResult(
-        modal_coefficients=ao_grid_wfc_coeffs.copy(),
-        actuator_positions=ao_grid_wfc_positions.copy(),
-        reference_state=grid_reference_state,
-    )
+    return True
 
 
 # -------------------------------------------------#

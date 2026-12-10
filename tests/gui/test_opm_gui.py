@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtWidgets import QComboBox, QDoubleSpinBox, QFormLayout, QSpinBox
-from tests._fixtures import channel_widgets
+from tests._fixtures import channel_widgets, wait_for_acquisition
+from tests._specimen import grid_phantom
+from useq import MDASequence
 
-from opm_v2._app import OPMAppController
 from opm_v2._update_config_widget import OPMSettingsV2
 
 
@@ -56,37 +57,57 @@ def test_initial_channel_power_sliders_match_saved_endpoints(
 
 @pytest.mark.parametrize("write_succeeds", [True, False])
 def test_projection_dispatch_commits_displayed_range(
+    mock_app,
+    mock_microscope,
     workspace_tmp_path,
     qtbot,
     opm_config_factory,
     monkeypatch,
     write_succeeds,
+    camera_frame_recorder,
+    read_tensorstore_array,
 ):
     """Starting MDA must use the displayed range, even with a stale snapshot."""
-    config_path = opm_config_factory.write(
-        opm_config_factory(mode="projection", scan_range_um=10),
-        workspace_tmp_path / "projection_range.json",
+    controller, config_path = mock_app(
+        opm_config_factory(mode="projection", scan_range_um=10)
     )
-    settings = OPMSettingsV2(config_path)
-    qtbot.addWidget(settings)
-    controller = OPMAppController(config_path, exec_app=False)
-    controller.opm_settings_widget = settings
-    controller.opm_engine = MagicMock()
-    monkeypatch.setattr(settings, "_write_config", lambda: write_succeeds)
+    devices = mock_microscope(
+        controller, grid_phantom([(0, 0, 0)], controller.mmc.getZPosition())
+    )
+    settings = controller.opm_settings_widget
+    controller.mda_widget.setValue(MDASequence(stage_positions=[(0, 0, 0)]))
+    controller.mda_widget.save_info.setValue(workspace_tmp_path / "projection.ome.zarr")
+    if not write_succeeds:
+        write_text = Path.write_text
+
+        def refuse_config_write(path, *args, **kwargs):
+            if path == config_path:
+                raise OSError("configuration is read-only")
+            return write_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", refuse_config_write)
     settings.spbx_proj_image_range.setKeyboardTracking(False)
     settings.spbx_proj_image_range.lineEdit().setText("100")
     assert controller.config["acq_config"]["DAQ"]["scan_range_um"] == 10
-    planned = []
-
-    def capture_plan(optimize_now, mode, output):
-        planned.append((mode, controller.config["acq_config"]["DAQ"]["scan_range_um"]))
-        return None, None
-
-    monkeypatch.setattr(controller, "create_opm_events", capture_plan)
-    monkeypatch.setattr(controller, "timestamped_output_path", lambda path: path)
-    controller.custom_execute_mda(workspace_tmp_path / "projection.ome.zarr")
-    assert planned == [("projection", 100)]
+    with wait_for_acquisition(controller, qtbot):
+        # Dispatch without shifting keyboard focus away from the pending edit.
+        settings.run_button.click()
+    assert controller.mmc.mda.status.finish_reason.name == "COMPLETED"
+    assert controller.config["acq_config"]["DAQ"]["scan_range_um"] == 100
     assert settings.spbx_mirror_image_range.value() == 100
+    assert _read_config(config_path)["acq_config"]["DAQ"]["scan_range_um"] == (
+        100 if write_succeeds else 10
+    )
+    assert devices.frames
+    for frame in devices.frames:
+        np.testing.assert_allclose(
+            frame.clock.galvos[[0, -1], 0],
+            np.array([-50, 50]) * devices.daq.image_mirror_calibration,
+        )
+        assert frame.roi[3] == int(100 / controller.mmc.getPixelSizeUm())
+    camera_frame_recorder.assert_matches_dataset(
+        controller.data_handler.path, read_tensorstore_array
+    )
 
 
 def _read_config(path: Path) -> dict[str, Any]:

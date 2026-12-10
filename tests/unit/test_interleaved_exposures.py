@@ -1,4 +1,4 @@
-"""Reject exposures that split camera-clocked interleaved scans."""
+"""Validate physical laser channel plans and camera-clocked exposures."""
 
 from copy import deepcopy
 
@@ -72,3 +72,60 @@ def test_channel_plan_keeps_physical_channels_and_exposures_in_order(
     assert (
         plan["active_exposures_ms"] == [10.13 if round_active_exposures else 10.126] * 2
     )
+
+
+@pytest.mark.parametrize(
+    "laser_mode,pair,name",
+    [
+        ("simultaneous 488/637", (1, 3), "488 + 637"),
+        ("simultaneous 561/637", (2, 3), "561 + 637"),
+        ("simultaneous 488/561", (1, 2), "488 + 561"),
+    ],
+)
+def test_simultaneous_plan_keeps_independent_powers_without_mutating_config(
+    channel_config, laser_mode, pair, name
+):
+    first, second = pair
+    powers = [23 if i == first else 41 if i == second else 5 for i in range(5)]
+    channel_config["acq_config"]["DAQ"].update(
+        laser_mode=laser_mode,
+        channel_states=[True] * 5,
+        channel_powers=powers,
+        channel_exposures_ms=[10 if i in pair else 7 for i in range(5)],
+    )
+    original = deepcopy(channel_config)
+    plan = get_channel_plan(channel_config)
+    assert channel_config == original
+    assert plan["active_count"] == 1 and plan["active_names"] == [name]
+    assert plan["active_indices"] == (first,)
+    assert plan["states"] == [i in pair for i in range(5)]
+    assert plan["powers"] == [
+        power if i in pair else 0 for i, power in enumerate(powers)
+    ]
+    assert plan["active_exposures_ms"] == [10]
+    # This flag describes equal-exposure feasibility; the DAQ event explicitly
+    # disables interleaving for simultaneous illumination.
+    assert plan["interleaved"]
+
+
+@pytest.mark.parametrize("exposures", [(10, 11), (0, 0), (float("nan"), 10)])
+@pytest.mark.parametrize(
+    "laser_mode,pair",
+    [
+        ("simultaneous 488/637", (1, 3)),
+        ("simultaneous 561/637", (2, 3)),
+        ("simultaneous 488/561", (1, 2)),
+    ],
+)
+def test_simultaneous_rejects_invalid_exposures(
+    channel_config, exposures, laser_mode, pair
+):
+    exposure_by_channel = dict(zip(pair, exposures, strict=True))
+    channel_config["acq_config"]["DAQ"].update(
+        laser_mode=laser_mode,
+        channel_states=[i in pair for i in range(5)],
+        channel_powers=[25 if i in pair else 0 for i in range(5)],
+        channel_exposures_ms=[exposure_by_channel.get(i, 0) for i in range(5)],
+    )
+    with pytest.raises(ValueError, match="equal, positive exposure"):
+        get_channel_plan(channel_config)

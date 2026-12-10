@@ -7,6 +7,30 @@ from opm_v2.simulation.optics import FluorescentBeads as FluorescentBeads
 from opm_v2.simulation.optics import ObliqueCamera as ObliqueCamera
 
 
+def grid_phantom(physical_xyz, reference_z_um, *, angle_deg=30.0):
+    """Place fixed fluorescent targets at independent physical grid coordinates."""
+    xyz = np.array(physical_xyz, dtype=float)
+    xyz[:, 2] = reference_z_um - xyz[:, 2]
+    xyz[:, 0] += xyz[:, 2] / np.tan(np.deg2rad(angle_deg))
+    return FluorescentBeads(xyz, np.full((len(xyz), 5), 2000.0))
+
+
+def set_grid_aberration(devices, physical_xyz):
+    """Give each physical target a different defocus optimum in actuator space."""
+    xyz = np.asarray(physical_xyz)
+    amplitudes = np.linspace(-0.35, 0.35, len(xyz))
+    flat = devices.drivers.mirror.system_flat.copy()
+
+    def target(position):
+        index = np.argmin(np.sum((xyz - position) ** 2, axis=1))
+        voltage = flat.copy()
+        voltage[2] += amplitudes[index] * 0.01
+        return voltage
+
+    devices.wavefront_target = target
+    devices.core.setPosition(devices.o3, devices.focus_um)
+
+
 def assert_landmarks(image, coordinates, expected, *, tolerance_um=1.0):
     """Recover every isolated fluorescent object, with no missing or extra peaks."""
     peaks = (image == ndi.maximum_filter(image, size=5)) & (image > 0.25 * image.max())

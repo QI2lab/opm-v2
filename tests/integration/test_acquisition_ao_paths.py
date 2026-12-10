@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import zarr
 from pymmcore_gui._qt.QtCore import Qt
-from tests._fixtures import run_saved_acquisition, wait_for_acquisition
+from tests._fixtures import ao_settings, run_saved_acquisition, wait_for_acquisition
 from useq import (
     CustomAction,
     GridFromEdges,
@@ -24,25 +24,6 @@ from opm_v2.engine.opm_custom_events import (
     ACTION_STAGE_MOVE,
 )
 from opm_v2.engine.setup_events import setup_timelapse
-
-
-def _ao_settings(schedule, policy):
-    return {
-        "ao_mode": schedule,
-        "starting_correction": "system flat",
-        "sequential_correction": policy,
-        "metric": "brightness",
-        "metric_acceptance": "optimal",
-        "modes_to_optimize": "focusing only",
-        "daq_mode": "2d",
-        "exposure_ms": 10,
-        "num_iterations": 1,
-        "num_mode_samples": 3,
-        "num_averaged_frames": 1,
-        "mode_delta": 0.2,
-        "num_scan_positions": 1,
-        "num_tile_positions": 2,
-    }
 
 
 def _install_spatial_aberration(devices):
@@ -113,7 +94,7 @@ def test_ao_schedule_applies_the_saved_optical_correction(
         scan_range_um=8 if mode == "projection" else 4,
         updates={
             "acq_config": {
-                "AO": _ao_settings(schedule, policy),
+                "AO": ao_settings(schedule, policy),
                 "o2o3_mode": focus_schedule,
                 "Positions": {
                     "sample_depth_end_um": (6 if mode == "projection" else 12)
@@ -331,7 +312,7 @@ def test_mirror_restores_single_tile_and_rearms_after_focus(
     read_tensorstore_array,
 ):
     """Grid movement and per-position autofocus must not relocate or stop imaging."""
-    ao = _ao_settings(schedule, "previous AO result")
+    ao = ao_settings(schedule, "previous AO result")
     ao.update(num_scan_positions=2, num_tile_positions=2)
     controller, _ = mock_app(
         opm_config_factory(
@@ -399,7 +380,7 @@ def test_mixed_native_time_plan_optimizes_only_at_timed_boundaries(
             scan_range_um=4,
             updates={
                 "acq_config": {
-                    "AO": _ao_settings("at timepoints", "previous AO result"),
+                    "AO": ao_settings("at timepoints", "previous AO result"),
                     "o2o3_mode": "per timepoint",
                 }
             },
@@ -482,7 +463,7 @@ def test_mirror_single_tile_runs_ao_grid_and_focus_at_each_timepoint(
             scan_range_um=4,
             updates={
                 "acq_config": {
-                    "AO": _ao_settings("grid at timepoints", "previous AO result"),
+                    "AO": ao_settings("grid at timepoints", "previous AO result"),
                     "o2o3_mode": "per timepoint",
                 }
             },
@@ -541,7 +522,7 @@ def test_ao_uses_active_camera_calibration_and_fractional_exposure(
     workspace_tmp_path,
 ):
     demo_core.setPixelSizeUm(demo_core.getCurrentPixelSizeConfig(), 0.5)
-    ao = _ao_settings(schedule, "use starting correction")
+    ao = ao_settings(schedule, "use starting correction")
     ao.update(daq_mode="projection", image_mirror_range_um=10, num_tile_positions=1)
     controller, _ = mock_app(
         opm_config_factory(
@@ -731,7 +712,7 @@ def test_timelapse_uses_the_completed_ao_result(
         scan_range_um=scan_range,
         updates={
             "acq_config": {
-                "AO": _ao_settings(schedule, policy),
+                "AO": ao_settings(schedule, policy),
                 "o2o3_mode": focus_schedule,
                 "Positions": {"sample_depth_end_um": 12 if depth else 0},
             }

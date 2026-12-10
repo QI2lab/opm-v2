@@ -1,5 +1,6 @@
 """Run saved acquisitions through Qt, the camera clock, optics, and OME-Zarr."""
 
+import json
 from itertools import product
 
 import numpy as np
@@ -9,6 +10,7 @@ from tests._specimen import FluorescentBeads
 from useq import GridFromEdges, MDASequence
 
 from opm_v2.engine.opm_custom_events import ACTION_MIRROR_MOVE, ACTION_STAGE_MOVE
+from opm_v2.handlers.live_acquisition import acquisition_sidecar_paths
 
 
 @pytest.mark.parametrize(
@@ -116,6 +118,21 @@ def test_acquisition_mode_and_illumination_paths(
         controller.data_handler.path, read_tensorstore_array
     )
     assert len(devices.frames) == len(expected)
+    if simultaneous:
+        name = laser_mode.removeprefix("simultaneous ").replace("/", " + ")
+        expected_powers = [powers[i] if i in active else 0 for i in range(5)]
+        for event in recorder.events:
+            daq = event.metadata["DAQ"]
+            assert daq["current_channel"] == name
+            assert daq["channel_states"] == [i in active for i in range(5)]
+            assert daq["laser_powers"] == expected_powers
+            assert daq["laser_mode"] == laser_mode and not daq["interleaved"]
+        manifest_path, _ = acquisition_sidecar_paths(controller.data_handler.path)
+        (channel,) = json.loads(manifest_path.read_text())["channels"]
+        assert channel["name"] == name and channel["wavelength_nm"] is None
+        assert channel["laser_powers"] == {
+            config["OPM"]["channel_ids"][i]: powers[i] for i in active
+        }
     for state, (_t, _, z, c) in zip(devices.frames, indices, strict=True):
         assert state.clocked and not state.alignment_open
         lines = channels[c] if blanking else list(active)

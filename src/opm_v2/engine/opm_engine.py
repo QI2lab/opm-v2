@@ -1303,7 +1303,7 @@ class OPMEngineV2(MDAEngine):
                     time_idx = int(ao.get("time_idx", 0))
                     z_idx = int(ao.get("z_idx", 0))
                     history = self._ao_history(ao["ao_dict"])
-                    grid_result = run_ao_grid_mapping(
+                    completed = run_ao_grid_mapping(
                         mmc=self.mmcore,
                         mirror=self.AOMirror,
                         daq=self.opmDAQ,
@@ -1317,7 +1317,7 @@ class OPMEngineV2(MDAEngine):
                         save_dir_path=ao["output_path"],
                         verbose=DEBUGGING,
                     )
-                    if grid_result is None and self._safe_stop_requested.is_set():
+                    if not completed and self._safe_stop_requested.is_set():
                         self.mmcore.mda.cancel()
                         return ()
 

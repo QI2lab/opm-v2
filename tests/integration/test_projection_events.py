@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
+from tests._fixtures import run_saved_acquisition
+from tests._specimen import grid_phantom
 from useq import AbsolutePosition, GridFromEdges, MDASequence
 
 from opm_v2.engine.opm_custom_events import ACTION_ASI_SETUP_SCAN, ACTION_DAQ
@@ -20,19 +23,16 @@ from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
     ],
 )
 def test_projection_time_plan_keeps_both_mirror_sweeps(
-    demo_core,
+    mock_app,
+    mock_microscope,
+    qtbot,
     workspace_tmp_path,
     opm_config_factory,
-    simulated_acquisition_hardware,
-    split_events,
     laser_mode,
+    camera_frame_recorder,
+    read_tensorstore_array,
 ):
-    """A Time plan must retain projection DAQ setup at every timepoint."""
-    import numpy as np
-
-    from opm_v2.engine.opm_engine import OPMEngineV2
-    from opm_v2.engine.setup_events import OPMEventBuilder
-
+    """Every timed projection exposure must execute both galvo sweeps."""
     config = opm_config_factory(
         mode="projection",
         active_channels=(1, 2, 3),
@@ -44,36 +44,34 @@ def test_projection_time_plan_keeps_both_mirror_sweeps(
     sequence = MDASequence(
         stage_positions=[(0, 0, 0)], time_plan={"interval": 1, "loops": 3}
     )
-    events, handler = OPMEventBuilder(demo_core, config, sequence).build(
-        workspace_tmp_path / "projection-time.ome.zarr", mode="projection"
+    controller, _ = mock_app(config)
+    devices = mock_microscope(
+        controller, grid_phantom([(0, 0, 0)], controller.mmc.getZPosition())
     )
-    images, _ = split_events(events)
-    assert handler.index_sizes["t"] == 3
+    events = run_saved_acquisition(
+        controller, qtbot, sequence, workspace_tmp_path / "projection-time.ome.zarr"
+    )
+    images = camera_frame_recorder.events
+    assert controller.data_handler.index_sizes["t"] == 3
     assert {e.index["t"] for e in images} == {0, 1, 2}
     assert all(e.metadata["DAQ"]["mode"] == "projection" for e in images)
     assert all(e.metadata["DAQ"]["image_mirror_range_um"] == 100 for e in images)
-    with simulated_acquisition_hardware.microscope(demo_core, config):
-        engine = OPMEngineV2(
-            demo_core,
-            workspace_tmp_path / "unused.json",
-            config=config,
+    daq_events = [e for e in events if getattr(e.action, "name", None) == ACTION_DAQ]
+    assert len(daq_events) == 3
+    assert all(e.action.data["DAQ"]["mode"] == "projection" for e in daq_events)
+    for state in devices.frames:
+        assert state.clocked
+        waveform = state.clock.galvos
+        assert waveform.shape[0] > 2
+        assert np.ptp(waveform[:, 0]) == pytest.approx(
+            100 * devices.daq.image_mirror_calibration
         )
-        daq_events = [
-            e for e in events if getattr(e.action, "name", None) == ACTION_DAQ
-        ]
-        assert len(daq_events) == 3
-        for event in daq_events:
-            assert event.action.data["DAQ"]["mode"] == "projection"
-            engine.setup_event(event)
-            assert engine.opmDAQ.scan_type == "projection"
-            waveform = engine.opmDAQ.analog_waveform
-            assert waveform.shape[0] > 2
-            assert np.ptp(waveform[:, 0]) == pytest.approx(
-                100 * engine.opmDAQ.image_mirror_calibration
-            )
-            assert np.ptp(waveform[:, 1]) == pytest.approx(
-                100 * engine.opmDAQ.projection_mirror_calibration
-            )
+        assert np.ptp(waveform[:, 1]) == pytest.approx(
+            100 * devices.daq.projection_mirror_calibration
+        )
+    camera_frame_recorder.assert_matches_dataset(
+        controller.data_handler.path, read_tensorstore_array
+    )
 
 
 @pytest.mark.parametrize(

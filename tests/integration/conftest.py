@@ -4,6 +4,7 @@ from tests import _fixtures
 
 ao_app = _fixtures.ao_app
 mock_app = _fixtures.mock_app
+mock_instrument = _fixtures.mock_instrument
 mock_device_drivers = _fixtures.mock_device_drivers
 mock_microscope = _fixtures.mock_microscope
 assert_standard_image_fields = _fixtures.assert_standard_image_fields

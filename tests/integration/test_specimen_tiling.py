@@ -5,9 +5,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from pymmcore_gui import WidgetAction
+from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
 from scipy import ndimage as ndi
 from shapely.geometry import Point, box, shape
-from tests._fixtures import run_saved_acquisition
+from tests._fixtures import export_stage_explorer_positions, run_saved_acquisition
 from tests._specimen import FluorescentBeads, assert_landmarks
 from useq import AbsolutePosition, GridFromEdges, GridFromPolygon, MDASequence
 
@@ -201,25 +203,31 @@ def test_multicolor_depth_tiles_recover_fixed_specimen(
         devices.wavefront_target = optimal_voltage
     else:
         devices.mirror.set_mirror_voltage(devices.target_voltage)
-    grid = (
-        GridFromPolygon(
+    controller.win.get_action(WidgetAction.STAGE_EXPLORER).trigger()
+    explorer = controller.win.get_widget(WidgetAction.STAGE_EXPLORER)
+    qtbot.waitUntil(lambda: explorer._scan_handler is not None)
+    roi = (
+        ROI(
             vertices=[(0, 0), (16, 0), (16, 8), (10, 8), (10, 14), (0, 14)],
-            fov_width=12,
-            fov_height=16,
+            text="specimen",
+            fov_size=explorer._fov_w_h(),
         )
         if polygon
-        else GridFromEdges(
-            left=0, right=16, top=14, bottom=0, fov_width=12, fov_height=16
+        else RectangleROI(
+            (0, 0), (16, 14), text="specimen", fov_size=explorer._fov_w_h()
         )
     )
-    region = AbsolutePosition(
-        z=0,
-        sequence=MDASequence(grid_plan=grid),
-    )
+    explorer.roi_manager.add_roi(roi)
+    explorer.roi_manager.select_roi(roi)
+    export_stage_explorer_positions(explorer, qtbot)
+    positions = controller.mda_widget.value().stage_positions
+    assert len(positions) == 1
+    grid = positions[0].sequence.grid_plan
+    assert isinstance(grid, GridFromPolygon if polygon else GridFromEdges)
     events = run_saved_acquisition(
         controller,
         qtbot,
-        MDASequence(stage_positions=[region], time_plan={"loops": 2, "interval": 0}),
+        MDASequence(stage_positions=positions, time_plan={"loops": 2, "interval": 0}),
         workspace_tmp_path / "specimen.ome.zarr",
         timeout=60000,
     )

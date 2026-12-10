@@ -1,87 +1,91 @@
-"""Exercise iteration resets through the real AO loop with bleaching camera I/O."""
-
-from types import SimpleNamespace
+"""Measure fresh AO iteration baselines from a bleaching simulated specimen."""
 
 import numpy as np
-import zarr
+from tests._fixtures import ao_settings, execute_custom_event
+from tests._specimen import grid_phantom
 
-from opm_v2.utils import sensorless_ao
+from opm_v2.engine.opm_custom_events import create_ao_optimize_event
+from opm_v2.utils.ao_policy import USE_START
+from opm_v2.utils.sensorless_ao import load_optimization_results
 
 
 def test_bleaching_iterations_remeasure_retained_correction_and_save_baselines(
-    demo_core, simulated_acquisition_hardware, workspace_tmp_path, monkeypatch
+    mock_instrument,
+    mock_microscope,
+    opm_config_factory,
+    workspace_tmp_path,
+    monkeypatch,
 ):
-    mirror = simulated_acquisition_hardware.mirror
-    daq = simulated_acquisition_hardware.daq
-    measurements = []
-    modes = [7, 14, 23]
-    # Three spherical modes, each with three probes and a measured candidate,
-    # plus one baseline image per round. Light output falls between rounds.
-    exposures_per_round = 1 + len(modes) * (3 + 1)
-
-    def snap():
-        assert daq.running()
-        round_index = len(measurements) // exposures_per_round
-        voltage = mirror.current_voltage.copy()
-        amplitudes = (voltage - mirror.system_flat_voltage)[:32] / 0.01
-        intensity = 1000 * (1 + amplitudes[modes].sum()) * 0.4**round_index
-        measurements.append((voltage, intensity))
-        return np.full((16, 16), intensity, dtype=np.float64)
-
-    monkeypatch.setattr(demo_core, "snap", snap)
-    monkeypatch.setattr(
-        sensorless_ao,
-        "time",
-        SimpleNamespace(time=sensorless_ao.time.time, sleep=lambda _: None),
-    )
-
-    assert sensorless_ao.run_ao_optimization(
-        mmc=demo_core,
-        mirror=mirror,
-        daq=daq,
-        exposure_ms=5,
-        channel_states=[True, False, False, False, False],
-        metric_to_use="brightness",
-        daq_mode="2d",
-        num_iterations=3,
-        num_mode_samples=3,
+    ao = ao_settings("optimize now", USE_START)
+    ao.update(
         modes_to_optimize="spherical only",
-        starting_coef_delta=0.2,
-        coef_delta_scale=0.5,
-        starting_mirror_coefficients=np.zeros(32),
-        mode_acceptance="optimal",
-        num_averaged_frames=1,
-        save_dir_path=workspace_tmp_path,
-        verbose=False,
+        num_iterations=3,
+        exposure_ms=5,
+        active_channel_power=50,
     )
-
-    results_path = workspace_tmp_path / "ao_results.zarr"
-    saved = zarr.open_group(str(results_path), mode="r")
-    np.testing.assert_allclose(saved["iteration_start_metrics"][:], [1000, 640, 304])
-    np.testing.assert_allclose(
-        saved["optimal_metrics"][:].reshape(3, 3)[:, -1], [1600, 760, 328]
-    )
-    assert saved["update_status"][:].all()
-    assert saved["iteration_start_images"].shape == (3, 16, 16)
-    np.testing.assert_allclose(
-        saved["iteration_start_images"][:, 0, 0], [1000, 640, 304]
-    )
-    assert saved["all_images"].shape == (1 + 3 * 3 * 4, 16, 16)
-    assert len(measurements) == exposures_per_round * 3
-    for iteration, expected_amplitude in enumerate((0, 0.2, 0.3)):
-        voltages, _ = measurements[iteration * exposures_per_round]
-        np.testing.assert_allclose(
-            voltages[modes], expected_amplitude * 0.01, atol=1e-8
+    controller = mock_instrument(
+        opm_config_factory(
+            mode="mirror", camera_shape=(16, 16), updates={"acq_config": {"AO": ao}}
         )
-    expected = np.zeros(32)
-    expected[modes] = 0.35
-    np.testing.assert_allclose(mirror.current_coeffs, expected, atol=1e-7)
-    assert not daq.running()
+    )
+    devices = mock_microscope(
+        controller, grid_phantom([(0, 0, 0)], controller.mmc.getZPosition())
+    )
+    core, mirror = devices.core, devices.mirror
+    core.setPosition(devices.o3, devices.focus_um)
+    initial_voltage = devices.drivers.mirror.system_flat.copy()
+    target = initial_voltage.copy()
+    modes = [7, 14, 23]
+    target[modes] += 0.005
+    devices.target_voltage = target
+    render = devices.render
+    exposures = []
+    dose = 0.0
+
+    def bleaching_image(state):
+        nonlocal dose
+        image = render(state).astype(float)
+        offset = devices.optics.offset_adu
+        image = (offset + (image - offset) * np.exp(-0.008 * dose)).astype(np.uint16)
+        dose += state.exposure_ms * float(state.powers @ state.clock.rising[:5]) / 100
+        exposures.append((state, image))
+        return image
+
+    monkeypatch.setattr(devices, "render", bleaching_image)
+    event = create_ao_optimize_event(
+        controller.config, workspace_tmp_path, pixel_size_um=core.getPixelSizeUm()
+    )
+    execute_custom_event(controller.opm_engine, event)
+
+    saved = load_optimization_results(workspace_tmp_path / "ao_results.zarr")
+    baselines = saved["iteration_start_images"]
+    baseline_metrics = saved["iteration_start_metrics"]
+    retained = saved["optimal_coeffs"].reshape(3, 3, -1)
+    scores = saved["optimal_metrics"].reshape(3, 3)
+    updates = saved["update_status"].reshape(3, 3)
+    np.testing.assert_array_equal(baseline_metrics, baselines.max(axis=(1, 2)))
+    assert baselines.shape == (3, 16, 16)
+    assert np.all(baseline_metrics[1:] < scores[:-1, -1])
+    assert np.all(scores >= baseline_metrics[:, None])
+    # At least one improvement would have been rejected against the preceding
+    # iteration's stale best; the fresh baseline permits that correction.
+    assert np.any(updates[1:] & (scores[1:] < scores[:-1, -1, None]))
+    starts = np.vstack([np.zeros_like(retained[0, 0]), retained[:-1, -1]])
+    previous_index = -1
+    for expected, baseline in zip(starts, baselines, strict=True):
+        index = next(
+            i
+            for i in range(previous_index + 1, len(exposures))
+            if np.array_equal(exposures[i][1], baseline)
+        )
+        state, _ = exposures[index]
+        np.testing.assert_allclose(state.coefficients, expected)
+        previous_index = index
+    assert all(state.clocked for state, _ in exposures)
+    assert saved["all_images"].shape == (1 + 3 * 3 * 4, 16, 16)
+    np.testing.assert_allclose(mirror.current_coeffs, retained[-1, -1])
+    assert np.linalg.norm(mirror.current_voltage - target) < np.linalg.norm(
+        initial_voltage - target
+    )
+    assert not devices.daq.running()
     assert (workspace_tmp_path / "ao_metrics.png").is_file()
-    loaded = sensorless_ao.load_optimization_results(results_path)
-    np.testing.assert_array_equal(
-        loaded["iteration_start_images"], saved["iteration_start_images"][:]
-    )
-    np.testing.assert_array_equal(
-        loaded["iteration_start_metrics"], saved["iteration_start_metrics"][:]
-    )

@@ -10,11 +10,12 @@ from unittest.mock import MagicMock, call, patch
 import numpy as np
 import pytest
 from pymmcore_gui import CoreAction, WidgetAction
-from pymmcore_gui._qt.QtCore import QEvent, QSignalBlocker, Qt, QTimer
-from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox
+from pymmcore_gui._qt.QtCore import QEvent, QSignalBlocker, Qt
+from pymmcore_gui._qt.QtWidgets import QApplication
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
 from shapely.geometry import Point
 from tests._fixtures import (
+    export_stage_explorer_positions,
     hold_exposure,
     load_demo_live_controls,
     run_saved_acquisition,
@@ -560,32 +561,7 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
         mda_widget = controller.mda_widget
         mda_widget.tab_wdg.setChecked(mda_widget.grid_plan, True)
 
-        def export_positions(choice):
-            clicked = []
-            timer = QTimer(explorer)
-
-            def choose():
-                dialog = QApplication.activeModalWidget()
-                if isinstance(dialog, QMessageBox):
-                    timer.stop()
-                    matches = [
-                        button for button in dialog.buttons() if button.text() == choice
-                    ]
-                    if matches:
-                        clicked.append(matches[0].text())
-                        qtbot.mouseClick(matches[0], Qt.MouseButton.LeftButton)
-                    else:
-                        dialog.reject()
-
-            timer.timeout.connect(choose)
-            timer.start(5)
-            try:
-                explorer._send_to_mda_action.trigger()
-            finally:
-                timer.stop()
-            assert clicked == [choice]
-
-        export_positions("Replace")
+        export_stage_explorer_positions(explorer, qtbot)
 
         assert mda_widget.tab_wdg.isChecked(mda_widget.stage_positions)
         assert not mda_widget.tab_wdg.isChecked(mda_widget.grid_plan)
@@ -673,12 +649,12 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
         explorer._send_mode_group.actions()[1].setChecked(True)
         expected_xy = [(pos.x, pos.y) for pos in region] if tiled else [(105.0, 202.5)]
         assert (len(expected_xy) > 1) is tiled
-        export_positions("Cancel")
+        export_stage_explorer_positions(explorer, qtbot, "Cancel")
         assert mda_widget.value().stage_positions[0].sequence is not None
-        export_positions("Add")
+        export_stage_explorer_positions(explorer, qtbot, "Add")
         assert len(mda_widget.value().stage_positions) == 1 + len(expected_xy)
         with qtbot.waitSignal(explorer.sendToMDARequested) as exported_literals:
-            export_positions("Replace")
+            export_stage_explorer_positions(explorer, qtbot)
 
         raw_positions, replacing = exported_literals.args
         assert replacing

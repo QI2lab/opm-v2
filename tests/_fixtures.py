@@ -26,9 +26,7 @@ from useq import AbsolutePosition, CustomAction, GridFromEdges, MDAEvent, MDASeq
 
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
-from opm_v2.hardware.PicardShutter import PicardShutter
 from opm_v2.simulation.config import load_demo_live_controls as load_demo_live_controls
-from opm_v2.simulation.microscope import SimulatedMicroscope
 from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
 from tests._hardware_mocks import DemoCore
 from tests._simulated_opm import MockDeviceDrivers, SimulatedOPMDevices
@@ -267,18 +265,6 @@ class SimulatedAcquisitionHardware:
 
     mirror: AOMirror
     daq: OPMNIDAQ
-
-    @contextmanager
-    def microscope(self, core, config):
-        """Attach the shared device model for direct engine integration."""
-        shutter = PicardShutter(simulate=True)
-        device = SimulatedMicroscope(core, config, self.daq, self.mirror, shutter)
-        try:
-            yield device
-        finally:
-            device.close()
-            shutter.shutDown()
-            PicardShutter.reset_instance()
 
 
 @dataclass(frozen=True)
@@ -581,6 +567,95 @@ def run_saved_acquisition(controller, qtbot, sequence, output: Path, *, timeout=
     return started
 
 
+def export_stage_explorer_positions(explorer, qtbot, choice="Replace"):
+    """Use the native export action and its real Qt confirmation dialog."""
+    from pymmcore_gui._qt.QtCore import Qt, QTimer
+    from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox
+
+    clicked = []
+    timer = QTimer(explorer)
+
+    def choose():
+        dialog = QApplication.activeModalWidget()
+        if isinstance(dialog, QMessageBox):
+            timer.stop()
+            for button in dialog.buttons():
+                if button.text() == choice:
+                    clicked.append(choice)
+                    qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+                    return
+            dialog.reject()
+
+    timer.timeout.connect(choose)
+    timer.start(5)
+    try:
+        explorer._send_to_mda_action.trigger()
+    finally:
+        timer.stop()
+    assert clicked == [choice]
+
+
+def ao_settings(schedule, policy):
+    """Use one short, real feedback loop for AO scheduling and geometry tests."""
+    return {
+        "ao_mode": schedule,
+        "starting_correction": "system flat",
+        "sequential_correction": policy,
+        "metric": "brightness",
+        "metric_acceptance": "optimal",
+        "modes_to_optimize": "focusing only",
+        "daq_mode": "2d",
+        "exposure_ms": 10,
+        "num_iterations": 1,
+        "num_mode_samples": 3,
+        "num_averaged_frames": 1,
+        "mode_delta": 0.2,
+        "num_scan_positions": 1,
+        "num_tile_positions": 2,
+    }
+
+
+def execute_custom_event(engine, event):
+    """Exercise the device setup, action, and cleanup of a component event."""
+    engine.setup_event(event)
+    try:
+        assert not tuple(engine.exec_event(event))
+    finally:
+        engine.teardown_event(event)
+
+
+def measure_ao_grid(controller, devices, plan, output, *, time_idx=0, z_idx=0):
+    """Run a resolved AO grid and read the actual saved optical measurements."""
+    from itertools import groupby
+
+    from opm_v2.engine.opm_custom_events import create_ao_grid_event
+    from opm_v2.utils.sensorless_ao import load_optimization_results
+
+    event = create_ao_grid_event(
+        controller.config, output, pixel_size_um=controller.mmc.getPixelSizeUm()
+    )
+    event.action.data["AO"].update(plan, time_idx=time_idx, z_idx=z_idx)
+    first = len(devices.measurements)
+    first_delay = len(devices.settling_delays)
+    execute_custom_event(controller.opm_engine, event)
+    measured = devices.measurements[first:]
+    assert measured and all(m.clocked and not m.alignment_open for m in measured)
+    assert devices.settling_delays[first_delay:]
+    positions = [xyz for xyz, _ in groupby(measured, key=lambda state: state.xyz_um)]
+    np.testing.assert_allclose(
+        positions,
+        [[point[axis] for axis in "xyz"] for point in plan["ao_stage_positions"]],
+        atol=0.1,
+    )
+    paths = [output / f"grid_pos_{i}" for i in range(len(positions))]
+    results = [load_optimization_results(path / "ao_results.zarr") for path in paths]
+    voltages = np.stack(
+        [np.loadtxt(path / "optimized_wfc_voltage.wcs") for path in paths]
+    )
+    assert all(result["all_images"].shape[0] > 1 for result in results)
+    return results, voltages
+
+
 @pytest.fixture
 def workspace_tmp_path(request: pytest.FixtureRequest) -> Path:
     """Return a deterministic workspace-local path for acquisition artifacts.
@@ -795,6 +870,28 @@ def mock_app(
         return window.opm_controller, path
 
     return launch
+
+
+@pytest.fixture
+def mock_instrument(
+    request, demo_core, opm_config_factory, workspace_tmp_path, mock_device_drivers
+):
+    """Compose the same production hardware and engine without a Qt window."""
+    from opm_v2._app import OPMAppController
+    from opm_v2.engine.opm_engine import OPMEngineV2
+
+    def initialize(config):
+        mock_device_drivers.configure(config, workspace_tmp_path)
+        path = opm_config_factory.write(config, workspace_tmp_path / "instrument.json")
+        controller = OPMAppController(path, mmcore=demo_core, exec_app=False)
+        controller.mmc = demo_core
+        request.addfinalizer(controller.shutdown)
+        controller.initialize_hardware()
+        controller.opm_engine = OPMEngineV2(demo_core, path, config=controller.config)
+        demo_core.mda.set_engine(controller.opm_engine)
+        return controller
+
+    return initialize
 
 
 @pytest.fixture

@@ -1,37 +1,21 @@
 """Exercise AO initialization through acquisition planning and engine dispatch."""
 
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
-
 import numpy as np
 import pytest
-from pymmcore_plus.mda import MDAEngine
-from tests._hardware_mocks import make_mock_engine
+import zarr
+from pymmcore_gui._qt.QtCore import Qt
+from tests._fixtures import ao_settings, execute_custom_event, wait_for_acquisition
+from tests._specimen import grid_phantom, set_grid_aberration
 from useq import MDASequence
 
 from opm_v2.engine.opm_custom_events import (
     create_ao_grid_event,
     create_ao_optimize_event,
+    create_stage_event,
 )
 from opm_v2.engine.setup_events import annotate_ao_positions, stage_position_z_groups
-from opm_v2.utils.ao_policy import PREVIOUS_AO
-from opm_v2.utils.sensorless_ao import ao_optimization_kwargs
-
-
-def _mirror():
-    """Build mirror state without a device connection.
-
-    Returns
-    -------
-    SimpleNamespace
-        Mutable current and optimized states.
-    """
-    return SimpleNamespace(
-        current_coeffs=np.array([0.2, 0.3]),
-        optimized_modal_coeffs=np.array([0.4, 0.5]),
-        optimized_reference_state="factory_flat",
-        update_positions_array=MagicMock(),
-    )
+from opm_v2.utils.ao_policy import PREVIOUS_AO, PREVIOUS_Z, USE_START
+from opm_v2.utils.sensorless_ao import ao_optimization_kwargs, load_optimization_results
 
 
 @pytest.mark.parametrize("daq_mode", ["2d", "projection"])
@@ -88,27 +72,57 @@ def test_ao_events_share_camera_and_illumination_settings(opm_config_factory, da
     )
 
 
-def test_alignment_refocus_event_reaches_engine(opm_config_factory):
-    """Forward the alignment-only interval and configured O3 device through dispatch."""
-    config = opm_config_factory(mode="2d")
-    config["acq_config"]["AO"].update(
-        ao_mode="optimize now",
-        daq_mode="2d",
+def test_alignment_refocus_event_reaches_engine(
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+):
+    """Refocus the configured O3 adapter at the requested cadence through Qt."""
+    ao = ao_settings("optimize now", USE_START)
+    ao.update(
         metric="gauss_2d",
         alignment_refocus_every_n_modes=3,
+        active_channel_power=25,
+        exposure_ms=20,
     )
-    config["O2O3-autofocus"]["O3_stage_name"] = "Alignment O3"
-    engine = make_mock_engine(mirror=_mirror(), config=config)
-    with patch(
-        "opm_v2.engine.opm_engine.run_ao_optimization", return_value=True
-    ) as optimize:
-        engine.exec_event(
-            create_ao_optimize_event(
-                config, pixel_size_um=config["OPM"]["pixel_size_um"]
-            )
+    controller, _ = mock_app(
+        opm_config_factory(
+            mode="mirror",
+            camera_shape=(32, 32),
+            updates={
+                "acq_config": {"AO": ao},
+                "O2O3-autofocus": {"O3_stage_name": "Alignment O3"},
+            },
         )
-    assert optimize.call_args.kwargs["alignment_refocus_every_n_modes"] == 3
-    assert optimize.call_args.kwargs["alignment_stage_name"] == "Alignment O3"
+    )
+    devices = mock_microscope(controller)
+    core = devices.core
+    core.setPosition(devices.o3, 1.2)
+    core.waitForDevice(devices.o3)
+    settings = controller.opm_settings_widget
+    controller.mda_widget.save_info.setChecked(False)
+    with wait_for_acquisition(controller, qtbot):
+        qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+    assert core.mda.status.finish_reason.name == "COMPLETED"
+    assert devices.o3 == "Alignment O3"
+    (path,) = workspace_tmp_path.rglob("ao_alignment_focus.zarr")
+    journal = zarr.open_group(str(path), mode="r")
+    assert list(journal.group_keys()) == ["after_000003"]
+    record = dict(journal["after_000003"].attrs)
+    assert record["after_modes"] == 3
+    assert record["start_um"] == pytest.approx(1.2, abs=0.1)
+    assert record["best_um"] == pytest.approx(devices.focus_um, abs=0.1)
+    results = load_optimization_results(path.parent / "ao_results.zarr")
+    np.testing.assert_allclose(
+        record["modal_coefficients"], results["optimal_coeffs"][2]
+    )
+    assert results["metadata"]["alignment_refocus_every_n_modes"] == 3
+    assert core.getPosition(devices.o3) == pytest.approx(devices.focus_um, abs=0.1)
+    assert len({round(m.focus_um, 4) for m in devices.measurements}) > 3
+    assert all(m.clocked and not m.alignment_open for m in devices.measurements)
+    assert not devices.daq.running()
 
 
 def test_logical_position_annotations_follow_depth_shift(opm_config_factory):
@@ -135,109 +149,130 @@ def test_logical_position_annotations_follow_depth_shift(opm_config_factory):
 
 
 def test_engine_resets_chain_at_each_sequence_and_does_not_publish_failure(
+    mock_instrument,
+    mock_microscope,
     opm_config_factory,
+    workspace_tmp_path,
+    monkeypatch,
 ):
-    """Run real engine dispatch across acquisitions with a failing AO boundary."""
-    config = opm_config_factory(
-        mode="projection",
-        updates={
-            "acq_config": {
-                "AO": {
-                    "ao_mode": "at xyz position",
-                    "starting_correction": "system flat",
-                    "sequential_correction": PREVIOUS_AO,
-                }
-            }
-        },
-    )
-    mirror = _mirror()
-    engine = make_mock_engine(mirror=mirror, config=config)
-    engine._capture_stage_speeds = MagicMock()
-    engine._apply_stage_move_speeds = MagicMock()
-    starts = []
-
-    def optimize(**kwargs):
-        starts.append(kwargs["starting_mirror_coefficients"].copy())
-        mirror.current_coeffs = kwargs["starting_mirror_coefficients"] + 1
-        return True
-
-    event = create_ao_optimize_event(
-        config, pixel_size_um=config["OPM"]["pixel_size_um"]
-    )
-    with (
-        patch.object(MDAEngine, "setup_sequence"),
-        patch(
-            "opm_v2.engine.opm_engine.run_ao_optimization",
-            side_effect=optimize,
-        ) as optimize_mock,
-    ):
-        engine.setup_sequence(MDASequence())
-        engine.exec_event(event)
-        engine.exec_event(event)
-        optimize_mock.side_effect = RuntimeError("camera failed")
-        with pytest.raises(RuntimeError, match="camera failed"):
-            engine.exec_event(event)
-        np.testing.assert_array_equal(
-            engine._ao_corrections.initializer()["starting_mirror_coefficients"], [2, 2]
+    """A real failed camera exposure cannot publish a new AO history entry."""
+    ao = ao_settings("at xyz position", PREVIOUS_AO)
+    controller = mock_instrument(
+        opm_config_factory(
+            mode="mirror", camera_shape=(32, 16), updates={"acq_config": {"AO": ao}}
         )
-        optimize_mock.side_effect = optimize
-        # setup_sequence is also the boundary after cancellation/restart.
-        engine.setup_sequence(MDASequence())
-        engine.exec_event(event)
-    np.testing.assert_array_equal(starts, [[0, 0], [1, 1], [0, 0]])
-
-
-@pytest.mark.parametrize(
-    "policy",
-    [
-        "use starting correction",
-        "previous AO result",
-        "corresponding position in previous Z layer",
-    ],
-)
-def test_per_position_dispatch_uses_matching_history(opm_config_factory, policy):
-    """Exercise all initialization policies through actual individual AO dispatch."""
-    from opm_v2.utils.ao_policy import PREVIOUS_Z
-
-    config = opm_config_factory(
-        mode="projection",
-        updates={
-            "acq_config": {
-                "AO": {
-                    "starting_correction": "system flat",
-                    "sequential_correction": policy,
-                }
-            }
-        },
     )
-    mirror = _mirror()
-    engine = make_mock_engine(mirror=mirror, config=config)
-    starts = []
+    devices = mock_microscope(controller)
+    core, engine = devices.core, controller.opm_engine
+    sequence = MDASequence()
+    seed = np.zeros_like(devices.mirror.current_coeffs)
 
-    def optimize(**kwargs):
-        starts.append(kwargs["starting_mirror_coefficients"].copy())
-        mirror.current_coeffs = np.full(2, len(starts), dtype=float)
-        return True
+    def optimize(output):
+        event = create_ao_optimize_event(
+            controller.config, output, pixel_size_um=core.getPixelSizeUm()
+        )
+        execute_custom_event(engine, event)
+        return load_optimization_results(output / "ao_results.zarr")
 
-    with patch("opm_v2.engine.opm_engine.run_ao_optimization", side_effect=optimize):
-        for time_idx in range(2):
-            for z_idx in range(2):
-                for position in range(2):
+    engine.setup_sequence(sequence)
+    try:
+        first = optimize(workspace_tmp_path / "first")
+        second = optimize(workspace_tmp_path / "second")
+        np.testing.assert_allclose(first["starting_coeffs"], seed)
+        np.testing.assert_allclose(
+            second["starting_coeffs"], first["optimal_coeffs"][-1]
+        )
+        retained = second["optimal_coeffs"][-1]
+        assert np.any(retained != seed)
+
+        def failed_snap():
+            raise RuntimeError("camera failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(core, "_do_snap_image", failed_snap)
+            with pytest.raises(RuntimeError, match="after one recovery attempt"):
+                optimize(workspace_tmp_path / "failed")
+        assert not (workspace_tmp_path / "failed" / "ao_results.zarr").exists()
+        np.testing.assert_allclose(
+            engine._ao_corrections.initializer()["starting_mirror_coefficients"],
+            retained,
+        )
+    finally:
+        engine.teardown_sequence(sequence)
+    engine.setup_sequence(sequence)
+    try:
+        restarted = optimize(workspace_tmp_path / "restarted")
+    finally:
+        engine.teardown_sequence(sequence)
+    np.testing.assert_allclose(restarted["starting_coeffs"], seed)
+    assert devices.measurements and all(state.clocked for state in devices.measurements)
+    assert not devices.daq.running()
+
+
+@pytest.mark.parametrize("policy", [USE_START, PREVIOUS_AO, PREVIOUS_Z])
+def test_per_position_dispatch_uses_matching_history(
+    mock_instrument,
+    mock_microscope,
+    opm_config_factory,
+    workspace_tmp_path,
+    policy,
+):
+    """Seed each actual per-position optimization from its correct history entry."""
+    ao = ao_settings("at xyz position", policy)
+    controller = mock_instrument(
+        opm_config_factory(
+            mode="projection", camera_shape=(32, 16), updates={"acq_config": {"AO": ao}}
+        )
+    )
+    xyz = [(x, 0.0, z) for z in (0.0, 10.0) for x in (0.0, 20.0)]
+    devices = mock_microscope(
+        controller, grid_phantom(xyz, controller.mmc.getZPosition())
+    )
+    set_grid_aberration(devices, xyz)
+    mirror, engine = devices.mirror, controller.opm_engine
+    mirror.n_positions = len(xyz)
+    seed = np.zeros_like(mirror.current_coeffs)
+    latest = seed
+    results = {}
+    sequence = MDASequence()
+    engine.setup_sequence(sequence)
+    try:
+        for t in range(2):
+            for z in range(2):
+                for p in range(2):
+                    index = z * 2 + p
+                    output = workspace_tmp_path / f"t{t}_z{z}_p{p}"
+                    execute_custom_event(
+                        engine,
+                        create_stage_event(dict(zip("xyz", xyz[index], strict=True))),
+                    )
                     event = create_ao_optimize_event(
-                        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+                        controller.config,
+                        output,
+                        pixel_size_um=controller.mmc.getPixelSizeUm(),
                     )
                     event.action.data["AO"].update(
-                        time_idx=time_idx,
-                        z_idx=z_idx,
-                        logical_position_idx=position,
-                        pos_idx=z_idx * 2 + position,
+                        time_idx=t, z_idx=z, logical_position_idx=p, pos_idx=index
                     )
-                    engine.exec_event(event)
-    expected = (
-        list(range(8))
-        if policy == PREVIOUS_AO
-        else [0, 0, 1, 2, 0, 0, 5, 6]
-        if policy == PREVIOUS_Z
-        else [0] * 8
-    )
-    np.testing.assert_array_equal(np.asarray(starts)[:, 0], expected)
+                    execute_custom_event(engine, event)
+                    result = load_optimization_results(output / "ao_results.zarr")
+                    expected = (
+                        latest
+                        if policy == PREVIOUS_AO
+                        else results[t, z - 1, p]
+                        if policy == PREVIOUS_Z and z
+                        else seed
+                    )
+                    np.testing.assert_allclose(result["starting_coeffs"], expected)
+                    latest = result["optimal_coeffs"][-1]
+                    results[t, z, p] = latest
+                    np.testing.assert_allclose(
+                        mirror.positions_modal_array[index], latest
+                    )
+                    assert devices.measurements[-1].xyz_um == pytest.approx(
+                        xyz[index], abs=0.1
+                    )
+    finally:
+        engine.teardown_sequence(sequence)
+    assert all(state.clocked for state in devices.measurements)
+    assert not devices.daq.running()
