@@ -1,0 +1,310 @@
+# Elveflow OB1 MK4 Python adapter design
+
+Status: proposed design, with initial bench observations from 2026-12-10.
+This document specifies the adapter and its qualification tests. Production
+adapter code and microscope configuration changes are a subsequent step.
+
+## Objective and existing integration
+
+Expose pressure control, SDK flow feedback, and device status as properties of
+one Python `GenericDevice` in the repository's existing `UniMMCore` dependency.
+Keep the current device label, `Elveflow`, and `PressureSetpoint0` interface.
+The OB1 and its attached sensor share one SDK session and one COM4 owner.
+The other microscope devices continue using their native Micro-Manager adapters.
+
+```mermaid
+flowchart LR
+    MDA[Existing OPM MDA engine] --> Core[UniMMCore property API]
+    Core --> Native[Native camera, stage, and laser adapters]
+    Core --> Device[Elveflow Python GenericDevice]
+    Device --> Worker[Single SDK worker process]
+    Worker --> SDK[Elveflow64.dll]
+    SDK --> OB1[COM4 / OB1 MK4 / attached flow sensor]
+```
+
+Fluidics actions remain useq/MDA events. The adapter owns communication and
+feedback state; the existing engine owns experiment order, timing, cancellation,
+SETUP checkpoints, AO, and image acquisition. The adapter does not start an MDA
+runner or implement a Python feedback loop.
+
+## Verified SDK interface and local setup
+
+The local SDK is v3.10.03. Its Python wrapper loads `Elveflow64.dll` using
+`ctypes.CDLL`. Implement a small binding for the required exports, using the
+shipped header's signatures and explicit `argtypes` and `restype=c_int32`.
+Do not import the example wrapper, which has a machine-specific DLL path and
+loads the library at import time. Keep vendor binaries outside the repository.
+
+| Operation | SDK call |
+| --- | --- |
+| Open MK4 | `OB1_Initialization("COM4", 0, 0, 0, 0, ...)` |
+| Configure attached sensor | `OB1_Add_Sens(...)` |
+| Configure SDK feedback | `PID_Add_Remote(...)` |
+| Set flow target | `OB1_Set_Sens(...)` |
+| Change P/I gains | `PID_Set_Params_Remote(...)` |
+| Pause/start feedback | `PID_Set_Running_Remote(...)` |
+| Apply pressure | `OB1_Set_Press(...)` |
+| Obtain SDK measurements | `OB1_Get_Data(...)` / `OB1_Get_All_Data(...)` |
+| Release SDK session | `OB1_Destructor(...)` |
+
+SDK channels are numbered 1–4; the current Micro-Manager property suffixes are
+0–3. Translate at one boundary and test the translation explicitly. The remote
+feedback API exposes proportional and integral gains. Do not expose an
+unsupported derivative setting.
+
+Saved ESI files describe a channel-1 flow sensor with model value 6, a range of
+−5000 to +5000 µL/min, and water calibration. The saved regulator range is
+0–2000 mbar. These are configuration evidence, not confirmation of the currently
+connected sensor, its communication type, or acceptable sample pressure.
+Confirm those details before enabling flow. Do not reuse saved ESI gains until
+their SDK meaning and performance have been checked.
+
+The wrapper documents two behaviors that affect the design:
+
+- `OB1_Get_Data` returns values from the SDK's remote measurement loop.
+  A completed call is not proof of a fresh physical measurement.
+- `OB1_Set_Sens` sets pressure when feedback is off and flow when feedback is
+  on. A flow target must never be staged through this call with feedback off.
+
+## Components and ownership
+
+Use three small components:
+
+1. A typed SDK binding and session that owns initialization, sensor setup,
+   feedback configuration, error conversion, and destruction.
+2. A worker process that is the sole caller of that session. Commands and
+   telemetry use a bounded request/response protocol with request IDs and a
+   session generation. Late replies from an earlier session cannot acknowledge
+   a new command. The simulator can run behind the same protocol.
+3. An `ElveflowOB1` UniMMCore `GenericDevice` that exposes properties, validates
+   commands, supervises the worker, and maintains a latched fault state.
+
+Process isolation is deliberate: a DLL call or runtime dialog can block without
+providing a Python cancellation mechanism. A thread timeout cannot terminate
+such a call. A stalled worker must not hang the GUI or MDA teardown indefinitely.
+Terminate a stalled worker only after the bounded stop attempt; report output as
+unknown until a new session has successfully disabled feedback and applied zero
+pressure. Killing the worker does not itself depressurize the instrument.
+
+The SDK worker serializes commands and measurement requests. The adapter uses
+its own short-lived state lock and respects UniMMCore's device lock. It must not
+call back into the same core property setter while that lock is held, emit
+callbacks while holding its state lock, or wait for a worker under that state
+lock. Property reads return status/cache information promptly.
+
+No SDK, serial, or process access occurs at module import or device construction.
+Initialization starts the worker. Shutdown is idempotent, bounds process joins,
+attempts the stop sequence, and destroys valid SDK sessions even after partial
+initialization. Unexpected parent-process loss triggers worker-side stop and
+cleanup where communication remains available.
+
+## Property contract
+
+Start with one configured regulator/sensor pair: property suffix `0`, SDK
+channel `1`. Register additional channel properties only for configured pairs.
+
+| Property | Access | Meaning |
+| --- | --- | --- |
+| `SDKPath`, `Port`, `Backend` | Pre-init | Absolute DLL path; COM4; `SDK` or `Simulator` |
+| Sensor type, communication, calibration, resolution, channel | Pre-init | Explicit sensor configuration checked during initialization |
+| Regulator channel and operating limits | Pre-init | Owned channel, pressure limits, and allowed flow range |
+| `PollIntervalMs`, `CommandTimeoutMs`, `InitializationTimeoutMs` | Pre-init | Bounded communication/supervision settings |
+| `PressureSetpoint0` | Read/write float, mbar | Positive value enters pressure mode; zero always disables feedback and stops output |
+| `FlowRateSetpoint0` | Read/write float, µL/min | Positive value enters SDK flow mode; zero performs the same stop sequence |
+| `PIGainP0`, `PIGainI0` | Read/write float | Finite, nonnegative gains; changes allowed while stopped |
+| `ControlMode0` | Read-only | `Off`, `Pressure`, `Flow`, or `Fault` |
+| `FeedbackEnabled0` | Read-only | Last acknowledged feedback state, including an unknown state after lost communication |
+| `RegulatorValue0`, `SensorValue0` | Read-only float | Pressure and configured sensor readback; explicit units |
+| `ConnectionState`, `LastError`, `LastSDKErrorCode` | Read-only | Session state and preserved failure details |
+| `OutputState` | Read-only | Stopped, active, or unknown; does not equate an accepted zero command with measured zero pressure |
+| `LastSDKReadAgeMs`, `PhysicalDataFreshness` | Read-only | Age of SDK read completion; physical freshness reported separately as verified, stale, or unverified |
+| `CommunicationErrorCount`, `RecoveryCount` | Read-only | Diagnostic counters for this adapter lifetime |
+| `Recover` | Action property | Explicit bounded reconnect and return to stopped state; never resumes the old target |
+
+Validate finite numbers, units, configured channel, and range before sending
+commands. Reject nonzero requests while faulted or recovering. Commit requested
+setpoints only after acknowledgement; never display a failed request as applied.
+Retain diagnostics on failure and distinguish a requested value from measured
+pressure/flow. Do not provide a raw SDK/UART escape property that bypasses state
+validation.
+
+The initial timing proposal is a 1-second monitor interval, 5-second command
+deadline, and 30-second initialization deadline. These are adapter limits to
+qualify on the bench, not established SDK response guarantees. They do not define
+physical data freshness.
+
+## Output transitions and failures
+
+Initialization leaves each owned regulator in `Off`: feedback disabled and zero
+pressure acknowledged. Nonzero output requires a subsequent property write.
+Do not calibrate regulators, zero flow sensors, or load historical output targets
+as part of initialization or recovery.
+
+Every stop, pressure-mode transition, and shutdown uses this order:
+
+1. Disable SDK feedback.
+2. Apply zero pressure to the owned regulator.
+3. Check return codes and readback when available; preserve each failure.
+
+Attempt the zero-pressure call even if disabling feedback fails, but do not claim
+the instrument is stopped when the loop could still be active. A successful
+pressure command can leave feedback off and then apply the requested pressure.
+Changing directly between pressure and flow modes first passes through `Off`.
+
+Flow startup must follow verified v3.10.03 feedback semantics. The vendor example
+starts feedback before calling `OB1_Set_Sens`. Verify that a newly configured
+loop starts with a zero target and does not briefly reuse a historical target.
+If that cannot be established, resolve safe startup with the vendor before
+enabling real flow. Do not reorder the calls to stage a flow target while
+feedback is off: the documented effect would be a pressure command.
+
+A zero flow target is treated as stop, not a request to hold zero measured flow
+with feedback active. This preserves the requirement that PAUSE, SETUP, IMAGE,
+valve motion, cancellation, and teardown all disable feedback and apply zero
+pressure. The existing `PressureSetpoint0=0` path must retain this meaning even
+when the most recent nonzero command was a flow target.
+
+Transport errors, invalid readbacks, unexpected session changes, or command
+deadlines latch `Fault`, reject further nonzero commands, and request stop.
+Do not replay a timed-out nonzero write: its physical effect is uncertain.
+Recovery creates a new session generation, reconfigures the sensor/PI loop,
+and returns to stopped output. Experiment continuation requires a new explicit
+start; no partial reagent step resumes automatically.
+
+An unacknowledged stop aborts the MDA segment with output state unknown. The
+application must not proceed into imaging or valve movement on that outcome.
+Pressure decay after a successful zero command is distinct from communication
+failure and requires a qualified pressure tolerance/settling policy.
+
+The inspected SDK exports do not expose a clear PI output-pressure clamp.
+Readback-based pressure monitoring is a software stop mechanism, not a hard
+pressure ceiling. Before active flow testing, establish the permitted pressure
+range and how the SDK/regulator enforces it. The saved 2000-mbar hardware range
+does not establish a safe sample pressure limit.
+
+## Idle timeout investigation
+
+Keep one initialized SDK session through PAUSE, SETUP, and IMAGE periods; do not
+destroy and reopen it between fluidics rows. Keep SDK acquisition alive if its
+current implementation supports that independently of feedback. Feedback stays
+off and pressure stays zero while idle. Monitor through the SDK rather than
+opening a competing serial connection.
+
+Distinguish three observations in diagnostics:
+
+1. Worker liveness: the process responds to supervisor requests.
+2. SDK API liveness: calls complete within the deadline with an acceptable code.
+3. Instrument/sensor freshness: the physical acquisition continues to advance.
+
+Repeated zero readings or an unchanged reading prove neither failure nor health.
+The inspected binding provides no clear measurement timestamp or acquisition
+counter. Bench validation must establish whether transport loss is exposed by
+an SDK error/status mechanism and whether idle polling actually causes device
+I/O. Until that is established, report physical freshness as unverified rather
+than assigning the current host time to cached data.
+
+Compare zero-pressure idle with monitoring enabled against periods without
+application-level measurement requests. SDK background acquisition may still
+run in both cases; record that distinction. After each interval, measure the
+latency and validity of the first control request and sensor response. Exercise
+the pump and sensor separately wherever the API permits it. Log monotonic times,
+SDK call, channel, return code, latency, mode, worker/session generation, and
+recovery outcome. Record SDK, firmware, runtime, USB identity, and host power
+settings for reproducibility; do not change system power settings as a hidden fix.
+
+## Simulation and focused test plan
+
+No explicit simulator switch was found in the inspected v3.10.03 C/Python API or
+SDK guide. Vendor simulation remains to be verified; do not guess a simulation
+device name against real hardware. Use a deterministic adapter backend for CI,
+and qualify a vendor simulator as a separate backend if the SDK supports it.
+Keep backend selection explicit and never fall back from real to simulated
+hardware after a failure.
+
+The deterministic backend models pressure/flow response and has a virtual clock,
+idle disconnects, sensor-only failure, delayed replies, frozen cached readings,
+SDK error codes, partial initialization, and a worker that never replies. It is
+for control/state testing, not a claim to model the sample's fluid mechanics.
+
+| Layer | Required focused checks |
+| --- | --- |
+| Unit | Channel conversion, numeric validation, SDK signatures/error conversion, feedback/pressure ordering, zero from every mode, partial initialization cleanup |
+| Unit | Idle and sensor faults, deadline handling, late reply rejection, no nonzero replay, explicit recovery, and distinction between cache age and physical freshness |
+| Integration | Real UniMMCore property registration, pre-init settings, read-only properties, bounds, callbacks, repeated initialize/unload, process cleanup |
+| Integration | Existing MDA fluidics actions with the Python simulator and native DemoCamera; PAUSE/SETUP/IMAGE/cancel/failure all stop output |
+| Integration | Existing AO-grid/image sequence with adapter monitoring active; a fault during imaging aborts the iterative segment before the next reagent |
+| Integration | GUI and engine share the same UniMMCore; simulation does not load the SDK, open serial ports, or access real configuration |
+| Bench | DLL/runtime load; SDK initialization and sensor detection at zero pressure; repeated zero commands, close/reopen, and first request after idle |
+| Bench | Short active flow transitions and stops within confirmed limits; pressure readback, settling, sensor validity, and mode changes |
+| Bench | Overnight randomized idle/restart soak with raw latency/error logs; separately scheduled from quick unit/integration tests |
+
+Normal pytest and CI must remain hardware-free. Extend the existing hardware
+boundary fixture to block this adapter's real SDK backend. Put physical bench
+checks in an explicitly invoked harness outside automatic test discovery.
+Start with 1-, 5-, 30-, and 60-second idle intervals, then 5-, 15-, 30-, and
+60-minute intervals. Repeat across multiple sessions and varied intervals.
+Passing a short smoke test does not qualify the previously stochastic failure.
+Before active or overnight tests, confirm the connected flow path, pressure
+limit, flow targets, and allowed fluid consumption. Record the actual exposure
+and number of transitions rather than claiming a failure rate from a brief run.
+
+## Application and program integration
+
+Construct/inject one UniMMCore before GUI configuration loading. The current
+application already accepts a provided `CMMCorePlus` subclass. The SDK variant
+of the microscope configuration must omit both the native Elveflow device and
+the SerialManager COM4 device, including references in startup groups. Load
+the Python device under label `Elveflow`; retain the other native devices.
+Keep the current configuration usable until the SDK path is qualified.
+
+For pressure programs, preserve `round,source,time,pump` and current mbar
+semantics. A later flow-program integration should declare an explicit
+experiment-level pump mode and units, record those in the experiment manifest,
+and allow fractional µL/min values. Do not silently reinterpret existing
+pressure CSVs or pass flow through the current integer pressure conversion.
+That small controller/parser change is separate from the first device adapter.
+The stop interface remains `PressureSetpoint0=0` in either mode.
+
+The adapter continues monitoring during imaging without changing AO, camera
+events, writer lifetimes, native time plans, or SETUP ROI retention. Before
+application integration, connect a latched adapter fault to the existing OPM
+stop/abort mechanism so a fault is observed during long IMAGE events, not only
+at the next fluidics property write.
+
+## Initial bench observations and implementation gates
+
+Checks performed on 2026-12-10:
+
+- COM4 enumerates as an FTDI USB serial port and can be opened exclusively at
+  115200 baud with DTR/RTS disabled.
+- Read-only `<FIRMV?` and `<PINGA?` queries returned no bytes. Both 1-second and
+  2-second read deadlines were tried. This does not establish the cause or prove
+  that the previous idle-timeout defect was reproduced.
+- Loading the x64 SDK DLL reported that a compatible LabVIEW 2019 runtime could
+  not be located. An x86 2019 runtime directory and an x64 2025 runtime DLL exist;
+  those did not satisfy this load attempt. The runtime dialog was dismissed and
+  the test process exited.
+- No SDK device function, pressure command, flow command, calibration, reset,
+  or sensor-zero operation was executed. Serial handles were closed.
+- No production adapter, runtime installation, or microscope configuration was
+  changed during these checks. Active-test limits remain to be confirmed.
+
+Implement and qualify in this order:
+
+1. Resolve compatible x64 SDK runtime loading and establish instrument identity
+   and zero-pressure SDK communication. Confirm sensor type/channel and any
+   vendor simulator entry point.
+2. Build the binding/session, worker, deterministic backend, and UniMMCore
+   property adapter with the focused unit/integration checks above.
+3. Qualify safe feedback startup, feedback disable, SDK error visibility,
+   pressure limits, and idle behavior on the attached instrument.
+4. Add explicit flow-mode program support and application fault handling, then
+   qualify iterative imaging with the same core and existing MDA engine.
+
+## Source references
+
+- [Pinned upstream UniMMCore guide](https://github.com/pymmcore-plus/pymmcore-plus/blob/d811ae9f53daf5cb495b6b94a6815d201d7adfd0/docs/guides/unicore.md).
+- [Official OB1 SDK example](https://github.com/Elveflow/SDK/blob/d53e5342d48aa11e946c73d5ba2a1920fa502245/DLL/Python/Python_64/Examples/_OB1_EX_.py).
+- [Official SDK binding source](https://github.com/Elveflow/SDK/blob/d53e5342d48aa11e946c73d5ba2a1920fa502245/DLL/Python/Python_64/Elveflow64.py).
+- [Vendor SDK documentation entry point](https://support.elveflow.com/support/solutions/articles/48001031831-user-guide-of-the-software-development-kit-sdk-).
+- [Current iterative experiment behavior](iterative_experiments.md).
