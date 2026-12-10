@@ -58,8 +58,11 @@ Saved ESI files describe a channel-1 flow sensor with model value 6, a range of
 −5000 to +5000 µL/min, and water calibration. The saved regulator range is
 0–2000 mbar. These are configuration evidence, not confirmation of the currently
 connected sensor, its communication type, or acceptable sample pressure.
-Confirm those details before enabling flow. Do not reuse saved ESI gains until
-their SDK meaning and performance have been checked.
+Confirm those details before enabling flow. Use the user's specified flow
+feedback gains, **P = 0.01** and **I = 0.01**, for channel 1. These supersede the
+values in the saved ESI presets. Store the gains in the adapter configuration
+and supply them explicitly when creating a new SDK feedback session, including
+after recovery.
 
 The attached OB1 has ESI name `Kenobi` and serial `48V200000096049`. Windows
 identifies its serial interface as COM3 with **Bus reported device description**
@@ -122,7 +125,7 @@ channel `1`. Register additional channel properties only for configured pairs.
 | `PollIntervalMs`, `CommandTimeoutMs`, `InitializationTimeoutMs` | Pre-init | Bounded communication/supervision settings |
 | `PressureSetpoint0` | Read/write float, mbar | Positive value enters pressure mode; zero always disables feedback and stops output |
 | `FlowRateSetpoint0` | Read/write float, µL/min | Positive value enters SDK flow mode; zero performs the same stop sequence |
-| `PIGainP0`, `PIGainI0` | Read/write float | Finite, nonnegative gains; changes allowed while stopped |
+| `PIGainP0`, `PIGainI0` | Read/write float | Defaults P = 0.01, I = 0.01; finite, nonnegative gains; changes allowed while stopped |
 | `ControlMode0` | Read-only | `Off`, `Pressure`, `Flow`, or `Fault` |
 | `FeedbackEnabled0` | Read-only | Last acknowledged feedback state, including an unknown state after lost communication |
 | `RegulatorValue0`, `SensorValue0` | Read-only float | Pressure and configured sensor readback; explicit units |
