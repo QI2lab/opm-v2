@@ -64,13 +64,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         positions = load_json(args.positions)
         print(f"positions: {len(positions)}")
     if args.show:
-        import matplotlib.pyplot as plt
+        import ndv
 
-        planes = data.reshape((-1, *data.shape[-2:]))
-        for plane in planes:
-            plt.figure()
-            plt.imshow(plane)
-        plt.show()
+        ndv.imshow(data, channel_mode="grayscale")
     return 0
 
 

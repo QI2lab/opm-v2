@@ -20,7 +20,7 @@ from scripts.load_ao_optimization_results import (
 from scripts.load_test_acquisition import main as inspect_acquisition
 from scripts.load_test_acquisition import summarize_array
 from scripts.make_gifs_from_data import main as make_gif
-from scripts.parse_ao_results import plot_results
+from scripts.parse_ao_results import main as plot_results
 from scripts.parse_grid_ao_results import main as plot_ao_grid
 from scripts.parse_grid_ao_results_deprecated import load_deprecated_results
 from scripts.parse_grid_ao_results_deprecated import main as inspect_legacy_grid
@@ -241,8 +241,23 @@ def test_position_scripts_share_one_configurable_pipeline(
         assert squared_distances[ao_index] == min(squared_distances)
 
 
+def test_legacy_position_entry_points_share_the_current_implementations():
+    from scripts import (
+        ao_positions,
+        stage_position_generation,
+        stage_positions,
+        stage_to_ao_grid_positions,
+    )
+
+    assert stage_position_generation.main is stage_positions.main
+    assert stage_position_generation.build_parser is stage_positions.build_parser
+    assert stage_to_ao_grid_positions.main is ao_positions.main
+    assert stage_to_ao_grid_positions.build_parser is ao_positions.build_parser
+
+
 def test_data_scripts_read_real_opm_tensorstore_and_create_gif(
     workspace_tmp_path: Path,
+    ndv_viewers,
 ) -> None:
     """Write with OpmDataHandler, inspect with TensorStore, and create a GIF.
 
@@ -286,8 +301,15 @@ def test_data_scripts_read_real_opm_tensorstore_and_create_gif(
     positions_path = workspace_tmp_path / "data_positions.json"
     positions_path.write_text(json.dumps([{"x": 0, "y": 0, "z": 0}]))
     assert (
-        inspect_acquisition([str(array_path), "--positions", str(positions_path)]) == 0
+        inspect_acquisition(
+            [str(array_path), "--positions", str(positions_path), "--show"]
+        )
+        == 0
     )
+    (viewer,) = ndv_viewers
+    np.testing.assert_array_equal(viewer.data, data)
+    assert viewer.display_model.visible_axes == (-2, -1)
+    assert viewer.display_model.channel_mode.value == "grayscale"
 
     gif_path = workspace_tmp_path / "acquisition.gif"
     assert make_gif([str(array_path), str(gif_path), "--fps", "5"]) == 0
@@ -300,6 +322,7 @@ def test_data_scripts_read_real_opm_tensorstore_and_create_gif(
 def test_current_ao_scripts_load_discover_and_plot_results(
     workspace_tmp_path: Path,
     long_path: bool,
+    ndv_viewers,
 ) -> None:
     """Create a current AO store and process it with every current AO script.
 
@@ -343,11 +366,15 @@ def test_current_ao_scripts_load_discover_and_plot_results(
         "mode_samples": 3,
         "modes_to_optimize": [0, 1],
     }
-    assert inspect_ao_results([str(results_path)]) == 0
+    assert inspect_ao_results([str(results_path), "--show-images"]) == 0
+    (viewer,) = ndv_viewers
+    np.testing.assert_array_equal(viewer.data, results["all_images"])
+    assert viewer.display_model.visible_axes == (-2, -1)
+    assert viewer.display_model.channel_mode.value == "grayscale"
 
     direct_plots = workspace_tmp_path / "direct_ao_plots"
-    loaded_results = plot_results(results_path, direct_plots)
-    assert loaded_results["metadata"]["metric_name"] == "DCT entropy"
+    assert plot_results([str(results_path), "--output", str(direct_plots)]) == 0
+    assert results["metadata"]["metric_name"] == "DCT entropy"
     assert (direct_plots / "ao_metrics.png").is_file()
     assert (direct_plots / "ao_zernike_coeffs.png").is_file()
 

@@ -1,5 +1,6 @@
 """Expose the shared fixtures needed by cross-component tests."""
 
+import pytest
 from tests import _fixtures
 
 ao_app = _fixtures.ao_app
@@ -21,3 +22,24 @@ simulated_acquisition_hardware = _fixtures.simulated_acquisition_hardware
 spatial_plan_strategy = _fixtures.spatial_plan_strategy
 split_events = _fixtures.split_events
 workspace_tmp_path = _fixtures.workspace_tmp_path
+
+
+@pytest.fixture
+def ndv_viewers(monkeypatch, qtbot):
+    """Capture actual NDV viewers, with pytest-qt owning the event loop."""
+    from ndv import util
+
+    real_imshow = util.imshow
+    viewers = []
+    monkeypatch.setattr(util, "run_app", lambda: None)
+
+    def show(*args, **kwargs):
+        viewer = real_imshow(*args, **kwargs)
+        qtbot.addWidget(viewer.widget())
+        viewers.append(viewer)
+        return viewer
+
+    monkeypatch.setattr("ndv.imshow", show)
+    yield viewers
+    for viewer in viewers:
+        viewer.close()

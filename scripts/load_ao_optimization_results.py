@@ -38,36 +38,10 @@ def summarize_results(results: dict[str, Any]) -> dict[str, Any]:
 
 
 def show_image_stack(images: np.ndarray) -> None:
-    """Display an AO image stack with an interactive frame slider.
+    """Display an AO image stack using NDV's native grayscale viewer."""
+    import ndv
 
-    Parameters
-    ----------
-    images : numpy.ndarray
-        Image stack with Y and X as its final dimensions.
-    """
-    import matplotlib.pyplot as plt
-    from matplotlib.widgets import Slider
-
-    frames = np.asarray(images).reshape((-1, *np.asarray(images).shape[-2:]))
-    figure, axis = plt.subplots()
-    figure.subplots_adjust(bottom=0.2)
-    display = axis.imshow(frames[0], cmap="gray", aspect="equal")
-    slider_axis = figure.add_axes((0.2, 0.05, 0.6, 0.03))
-    slider = Slider(slider_axis, "Image", 0, len(frames) - 1, valinit=0, valstep=1)
-
-    def update(_value: float) -> None:
-        """Update the displayed image after a slider change.
-
-        Parameters
-        ----------
-        _value : float
-            New slider value.
-        """
-        display.set_data(frames[int(slider.val)])
-        figure.canvas.draw_idle()
-
-    slider.on_changed(update)
-    plt.show()
+    ndv.imshow(images, channel_mode="grayscale")
 
 
 def build_parser() -> argparse.ArgumentParser:
