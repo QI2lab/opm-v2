@@ -1,4 +1,4 @@
-"""WaveKit-compatible linear modal-to-actuator simulation for sensorless AO."""
+"""WaveKit-compatible linear modal-to-actuator simulation."""
 
 from __future__ import annotations
 
@@ -17,17 +17,27 @@ class WaveKitDriver(SimpleNamespace):
     in volts per actuator.
     """
 
-    def __init__(self, system_flat: float = 0.001, factory_flat: float = 0.002) -> None:
+    def __init__(
+        self,
+        system_flat: float = 0.001,
+        factory_flat: float = 0.002,
+        *,
+        actuator_count: int = 52,
+    ) -> None:
+        """Create independent actuator state and a linear modal command model."""
         super().__init__()
-        self.voltage = np.zeros(52)
-        self.system_flat = np.full(52, system_flat)
+        if actuator_count < 1:
+            raise ValueError("Actuator count must be positive")
+        self.voltage = np.zeros(actuator_count)
+        self.system_flat = np.full(actuator_count, system_flat)
         self.coefficients = np.zeros(32)
         self.connected = False
         self.temporization_ms = 0
         self._n_modes = 32
-        self._matrix = np.eye(52, 32) * 0.01
+        self._matrix = np.eye(actuator_count, 32) * 0.01
+        self._calibration_amplitude = 0.5
         self._wfc = SimpleNamespace(
-            nb_actuators=52,
+            nb_actuators=actuator_count,
             connect=self.connect,
             disconnect=self.disconnect,
             set_temporization=self.set_temporization,
@@ -42,6 +52,10 @@ class WaveKitDriver(SimpleNamespace):
             compute_command_matrix=self.compute_command_matrix,
             get_greatest_common_pupil=lambda: np.ones((4, 4), dtype=bool),
             compute_delta_command_from_delta_slopes=self.modal_voltages,
+            set_calibration_prefs=self.set_calibration_prefs,
+            get_specifications=lambda: SimpleNamespace(nb_actuators=actuator_count),
+            get_actuator_prefs=self.get_actuator_prefs,
+            get_calibration_commands=self.get_calibration_commands,
         )
         self._modal = SimpleNamespace(
             set_zernike_prefs=self.set_zernike_prefs,
@@ -51,7 +65,7 @@ class WaveKitDriver(SimpleNamespace):
         )
         self.WavefrontCorrector = lambda **_: self._wfc
         self.WavefrontCorrectorSet = lambda **_: SimpleNamespace(
-            get_flat_mirror_positions=lambda: np.full(52, factory_flat)
+            get_flat_mirror_positions=lambda: np.full(actuator_count, factory_flat)
         )
         self.CorrDataManager = lambda **_: self._manager
         self.ModalCoef = lambda **_: self._modal
@@ -70,6 +84,7 @@ class WaveKitDriver(SimpleNamespace):
         self.E_PUPIL_COVERING = SimpleNamespace(CIRCUMSCRIBED="circumscribed")
         self.E_MODAL = SimpleNamespace(ZERNIKE="zernike")
         self.E_ZERNIKE_NORM = SimpleNamespace(RMS="rms")
+        self.E_ACTUATOR_CONDITIONS = SimpleNamespace(VALID="valid")
         self.ZernikePupil_t = lambda *args: args
         self.Phase = self.phase
 
@@ -95,6 +110,8 @@ class WaveKitDriver(SimpleNamespace):
         """Apply an absolute command to the simulated actuators."""
         if not self.connected:
             raise RuntimeError("Simulated mirror is disconnected")
+        if np.shape(voltage) != self.voltage.shape:
+            raise ValueError("Incorrect number of mirror actuator voltages")
         self.voltage = np.asarray(voltage).copy()
 
     def move(self, delta: np.ndarray) -> None:
@@ -122,7 +139,27 @@ class WaveKitDriver(SimpleNamespace):
 
     def compute_command_matrix(self) -> None:
         """Construct the linear modal-to-actuator response."""
-        self._matrix = np.eye(52, self._n_modes) * 0.01
+        self._matrix = np.eye(self.voltage.size, self._n_modes) * 0.01
+
+    def set_calibration_prefs(self, amplitude: float) -> None:
+        """Set the actuator displacement for push/pull calibration."""
+        if not np.isfinite(amplitude) or amplitude <= 0:
+            raise ValueError("Calibration amplitude must be finite and positive")
+        self._calibration_amplitude = amplitude
+
+    def get_actuator_prefs(self, index: int) -> SimpleNamespace:
+        """Return the simulated actuator state and command limits."""
+        if not 0 <= index < self.voltage.size:
+            raise IndexError(index)
+        return SimpleNamespace(
+            validity=self.E_ACTUATOR_CONDITIONS.VALID, min_value=-1.0, max_value=1.0
+        )
+
+    def get_calibration_commands(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return opposite absolute commands for one actuator."""
+        push = np.zeros_like(self.voltage)
+        push[index] = self._calibration_amplitude
+        return push, -push
 
     def set_pupil(self, pupil: np.ndarray) -> None:
         """Retain the sensor's pupil mask."""
@@ -146,9 +183,13 @@ class WaveKitDriver(SimpleNamespace):
         """Convert the modal slope surrogate into actuator commands."""
         return self._matrix @ delta_slopes
 
-    def phase(self, *, modalcoeff: Any, **_kwargs: Any) -> SimpleNamespace:
+    def phase(self, *, modalcoef: Any, filter_: list[bool]) -> SimpleNamespace:
         """Return phase samples and statistics of the linear response model."""
-        samples = self.modal_voltages(delta_slopes=modalcoeff.get_coefs_values()[0])
+        coefficients = modalcoef.get_coefs_values()[0].copy()
+        for index, remove in enumerate(filter_[: len(coefficients)]):
+            if remove:
+                coefficients[index] = 0
+        samples = self.modal_voltages(delta_slopes=coefficients)
         return SimpleNamespace(
             get_statistics=lambda: (
                 float(np.std(samples)),
@@ -156,5 +197,7 @@ class WaveKitDriver(SimpleNamespace):
                 float(samples.max()),
                 float(samples.min()),
             ),
-            get_data=lambda: (samples.reshape(4, 13),),
+            get_data=lambda: (
+                samples.reshape(4, 13) if samples.size == 52 else samples[None, :],
+            ),
         )

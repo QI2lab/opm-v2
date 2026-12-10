@@ -19,7 +19,7 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from tests._hardware_mocks import WaveKitDriver
+from tests._wavefront_sensor import WavefrontSensorDriver
 
 
 @pytest.fixture
@@ -27,7 +27,7 @@ def calibration_module(monkeypatch, tmp_path):
     module = importlib.import_module(
         "opm_v2.hardware.wfc_setup_scripts.closed_loop_main"
     )
-    driver = WaveKitDriver()
+    driver = WavefrontSensorDriver()
     monkeypatch.setattr(module, "wkpy", driver)
     for name in (
         "HASO_CONFIG_FILE_PATH",
@@ -105,18 +105,38 @@ def test_calibration_buttons_run_and_display_closed_loop(
     assert window.HasoStatus.isEnabled() and window.WFCStatus.isEnabled()
     assert window.HasoFilePath.text() == str(module.HASO_CONFIG_FILE_PATH)
     qtbot.mouseClick(window.StartButton, Qt.MouseButton.LeftButton)
-    np.testing.assert_allclose(driver.voltage, 0.02)
+    # After two iterations with gain 0.2, the measured, correctable
+    # aberrations have decreased by (1 - 0.2)**2. The unselected
+    # low-order reference groups must remain unchanged.
+    target = driver.aberration.copy()
+    target[3:] = 0
+    if tilt:
+        target[:2] = 0
+    if curvature:
+        target[2] = 0
+    initial_error = driver.aberration - target
+    residual = driver.aberration + driver.influence @ driver.voltage - target
+    np.testing.assert_allclose(residual, initial_error * 0.8**2, atol=1e-4)
     manager = driver.CorrDataManager.return_value
     assert manager.compute_closed_loop_iteration.call_count == 2
     driver.WavefrontCorrector.return_value.save_current_positions_to_file.assert_called_once_with(
         str(module.output_file_path)
     )
+    np.testing.assert_allclose(np.loadtxt(module.output_file_path), driver.voltage)
     driver.SlopesPostProcessorList.return_value.insert_filter.assert_any_call(
         0, tilt, tilt, curvature, True, True, True
     )
     assert not window.AcquisitionStatus.isEnabled()
     assert window.StartButton.isEnabled()
-    assert window.RMSValue.text() == "0.1" and window.PVValue.text() == "0.3"
+    # The display describes the last measured (not extrapolated) wavefront.
+    assert float(window.RMSValue.text()) == pytest.approx(
+        np.std(initial_error * 0.8), abs=1e-4
+    )
+    assert float(window.PVValue.text()) == pytest.approx(
+        np.ptp(initial_error * 0.8), abs=1e-4
+    )
+    assert len(interface.image_ax.images) == 1
+    assert not interface.image_ax.yaxis_inverted()
     qtbot.mouseClick(window.WFSdisconnectButton, Qt.MouseButton.LeftButton)
     qtbot.mouseClick(window.WFCdisconnectButton, Qt.MouseButton.LeftButton)
     assert not window.HasoStatus.isEnabled() and not window.WFCStatus.isEnabled()

@@ -204,6 +204,28 @@ def test_position_count_and_saved_arrays_round_trip(tmp_path):
     np.testing.assert_array_equal(mirror.positions_modal_array, coefficients)
 
 
+@pytest.mark.parametrize("failure", ["missing coefficients", "wrong shape"])
+def test_invalid_saved_position_data_does_not_replace_live_arrays(tmp_path, failure):
+    mirror = AOMirror(simulate=True, n_modes=4)
+    mirror.n_positions = 3
+    assert mirror.set_modal_coefficients([0.1, 0.2, -0.1, -0.2])
+    mirror.update_positions_array(2)
+    before = mirror.positions_voltage_array.copy(), mirror.positions_modal_array.copy()
+    mirror.output_path = tmp_path
+    (tmp_path / "stage_position_voltage.json").write_text(
+        json.dumps(np.full((2, mirror.n_actuators), 0.1).tolist())
+    )
+    if failure == "wrong shape":
+        (tmp_path / "stage_position_mode_amplitude.json").write_text(
+            json.dumps([[0, 0, 0, 0]])
+        )
+    error = FileNotFoundError if failure == "missing coefficients" else ValueError
+    with pytest.raises(error):
+        mirror.load_positions_array()
+    np.testing.assert_array_equal(mirror.positions_voltage_array, before[0])
+    np.testing.assert_array_equal(mirror.positions_modal_array, before[1])
+
+
 def test_failed_position_restore_returns_false_and_keeps_voltage():
     mirror = AOMirror(simulate=True)
     before = mirror.current_voltage.copy()
@@ -291,7 +313,38 @@ def test_voltage_file_and_phase_use_vendor_results(physical_mirror, tmp_path):
         "min": -0.1,
     }
     np.testing.assert_array_equal(result["phase"], data)
-    module.wkpy.Phase.assert_called_once_with(modalcoeff=mirror.modal_coeff, filter=[])
+    module.wkpy.Phase.assert_called_once_with(
+        modalcoef=mirror.modal_coeff, filter_=[False] * 5
+    )
+
+
+@pytest.mark.parametrize("failure", ["file", "voltage", "partial move"])
+def test_failed_voltage_file_preserves_the_previous_correction(
+    physical_mirror, tmp_path, failure
+):
+    mirror, driver, _ = physical_mirror
+    assert mirror.set_modal_coefficients([0.2] * 4)
+    coefficients = driver.coefficients.copy()
+    voltage = driver.voltage.copy()
+    read_file = mirror.wfc.get_positions_from_file
+    if failure == "file":
+        read_file.side_effect = OSError("voltage file unreadable")
+    elif failure == "voltage":
+        read_file.return_value = np.full(mirror.n_actuators, 1.1)
+    else:
+        read_file.return_value = np.full(mirror.n_actuators, 0.05)
+        move = mirror.wfc.move_to_absolute_positions
+
+        def partial_move(requested):
+            driver.set_voltage((voltage + requested) / 2)
+            move.side_effect = driver.set_voltage
+
+        move.side_effect = partial_move
+    assert not mirror.apply_wfc_voltage_file(tmp_path / "state.wcs")
+    np.testing.assert_array_equal(driver.voltage, voltage)
+    np.testing.assert_array_equal(driver.coefficients, coefficients)
+    np.testing.assert_array_equal(mirror.current_voltage, voltage)
+    np.testing.assert_array_equal(mirror.current_coeffs, coefficients)
 
 
 def test_actuator_map_and_plot_preserve_all_positions_and_close_figure(tmp_path):
@@ -368,6 +421,30 @@ def test_failed_initial_flat_disconnects_and_does_not_publish_the_mirror(
             haso_config_file_path=tmp_path / "sensor.dat",
             interaction_matrix_file_path=tmp_path / "interaction.aoc",
         )
+    with pytest.raises(RuntimeError, match="initialized before instance"):
+        AOMirror.instance()
+    driver.WavefrontCorrector.return_value.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["matrix", "flat file"])
+def test_failed_mirror_initialization_releases_the_sdk(monkeypatch, tmp_path, failure):
+    module = importlib.import_module("opm_v2.hardware.AOMirror")
+    driver = WaveKitDriver()
+    monkeypatch.setattr(module, "wkpy", driver)
+    failed_call = (
+        driver.CorrDataManager.return_value.compute_command_matrix
+        if failure == "matrix"
+        else driver.WavefrontCorrector.return_value.get_positions_from_file
+    )
+    failed_call.side_effect = OSError("calibration unavailable")
+    with pytest.raises(OSError, match="calibration unavailable"):
+        AOMirror(
+            wfc_config_file_path=tmp_path / "mirror.dat",
+            haso_config_file_path=tmp_path / "sensor.dat",
+            interaction_matrix_file_path=tmp_path / "interaction.aoc",
+            system_flat_file_path=tmp_path / "flat.wcs",
+        )
+    assert not driver.connected
     with pytest.raises(RuntimeError, match="initialized before instance"):
         AOMirror.instance()
     driver.WavefrontCorrector.return_value.disconnect.assert_called_once()

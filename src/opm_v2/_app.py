@@ -1570,20 +1570,9 @@ class OPMAppController:
         # AO mirror
         # ------------------------------------------------------------------------------#
 
-        self.opm_ao_mirror = AOMirror(
-            wfc_config_file_path=Path(self.config["AOMirror"]["wfc_config_path"]),
-            haso_config_file_path=Path(self.config["AOMirror"]["haso_config_path"]),
-            interaction_matrix_file_path=Path(
-                self.config["AOMirror"]["wfc_correction_path"]
-            ),
-            system_flat_file_path=Path(self.config["AOMirror"]["wfc_flat_path"]),
-            n_modes=32,
-            n_positions=1,
-            modes_to_ignore=[],
-            simulate=self.simulate_hardware,
+        self.opm_ao_mirror = AOMirror.from_config(
+            self.config["AOMirror"], simulate=self.simulate_hardware
         )
-        self.opm_ao_mirror.apply_system_flat_voltage()
-
         self.debug(
             "AO MIRROR INITIALIZED",
             f"System flat: {self.config['AOMirror']['wfc_flat_path']}",

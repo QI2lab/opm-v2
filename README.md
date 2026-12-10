@@ -142,6 +142,13 @@ Hardware utility simulation example:
 uv run python scripts/push_pull.py --simulate-actuators 52
 ```
 
+The factory-flat diagnostic and the `keep_mirror_flat`,
+`generate_interaction_matrix`, and `wfs_closed_loop_correction` modules use
+`opm_config.json` (override with `--config`). Use `--help` for their
+arguments. Importing them does not connect to hardware.
+Python utilities for plotting mirror voltages and phase, and saving/loading
+mirror states, remain available in `opm_v2.hardware.AOMirror`.
+
 ## Development
 
 ```bash

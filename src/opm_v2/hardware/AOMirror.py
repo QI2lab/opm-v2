@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from opm_v2.hardware._wavekit import create_modal_model
+
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from numpy.typing import ArrayLike, NDArray
 
 wkpy = None
-
-DEBUGGING = False
 
 ZERNIKE_MODE_NAMES = (
     "Vert. Tilt",
@@ -87,6 +90,19 @@ class AOMirror:
         global _instance_mirror
         _instance_mirror = None
 
+    @classmethod
+    def from_config(
+        cls, config: Mapping[str, str], *, simulate: bool = False
+    ) -> AOMirror:
+        """Initialize the mirror using the OPM AOMirror configuration section."""
+        return cls(
+            wfc_config_file_path=Path(config["wfc_config_path"]),
+            haso_config_file_path=Path(config["haso_config_path"]),
+            interaction_matrix_file_path=Path(config["wfc_correction_path"]),
+            system_flat_file_path=Path(config["wfc_flat_path"]),
+            simulate=simulate,
+        )
+
     def __init__(
         self,
         wfc_config_file_path: Path | None = None,
@@ -143,15 +159,8 @@ class AOMirror:
         if _instance_mirror is not None:
             raise RuntimeError("AOMirror is already initialized; use instance()")
         self._haso_config_file_path = haso_config_file_path
-        self._wfc_config_file_path = wfc_config_file_path
-        self._system_flat_file_path = system_flat_file_path
         self.output_path = output_path
-        self._ignored_modes = (
-            list(modes_to_ignore) if modes_to_ignore is not None else []
-        )
-        self._n_positions = n_positions
         self._n_modes = int(n_modes)
-        self._tilt_filtering = bool(tilt_filtering)
         self._mode_indices = np.arange(1, self._n_modes + 1, dtype=np.uint32)
         self._mirror_settle_ms = int(mirror_settle_ms)
         self._wait_after_move = bool(wait_after_move)
@@ -182,112 +191,59 @@ class AOMirror:
                 raise ValueError("Physical AOMirror configuration paths are required")
             self._driver = wkpy
 
-        # ---------------------------------------------#
-        # Start wfc and modal / corr_data_manager / modal_coef objects
-        # ---------------------------------------------#
-
         self.wfc = self._driver.WavefrontCorrector(
-            config_file_path=str(self._wfc_config_file_path)
+            config_file_path=str(wfc_config_file_path)
         )
-        self.wfc_set = self._driver.WavefrontCorrectorSet(wavefrontcorrector=self.wfc)
+        wfc_set = self._driver.WavefrontCorrectorSet(wavefrontcorrector=self.wfc)
         self.wfc.connect(True)
         self._wfc_connected = True
-        self.wfc.set_temporization(self._mirror_settle_ms)
-        self.n_actuators = self.wfc.nb_actuators
-
-        # Create corrdata manager object and compute command matrix
-        self.corr_data_manager = self._driver.CorrDataManager(
-            haso_config_file_path=str(haso_config_file_path),
-            interaction_matrix_file_path=str(interaction_matrix_file_path),
-        )
-        self.corr_data_manager.set_command_matrix_prefs(
-            self._n_modes, self._tilt_filtering
-        )
-        self.corr_data_manager.compute_command_matrix()
-
-        # Create the Haso configuration object
-        self.haso_config, self.haso_specs, _ = self._driver.HasoConfig.get_config(
-            config_file_path=str(self._haso_config_file_path)
-        )
-
-        # Initiate pupil
-        pupil_dimensions = self._driver.dimensions(
-            self.haso_specs.nb_subapertures, self.haso_specs.ulens_step
-        )
-        self.pupil = self._driver.Pupil(dimensions=pupil_dimensions, value=False)
-        pupil_buffer = self.corr_data_manager.get_greatest_common_pupil()
-        self.pupil.set_data(pupil_buffer)
-        center, radius = self._driver.ComputePupil.fit_zernike_pupil(
-            self.pupil,
-            self._driver.E_PUPIL_DETECTION.AUTOMATIC,
-            self._driver.E_PUPIL_COVERING.CIRCUMSCRIBED,
-            False,
-        )
-
-        # Create modal coeff object with Zernike
-        self.modal_coeff = self._driver.ModalCoef(
-            modal_type=self._driver.E_MODAL.ZERNIKE
-        )
-        self.modal_coeff.set_zernike_prefs(
-            zernike_normalisation=self._driver.E_ZERNIKE_NORM.RMS,
-            nb_zernike_coefs_total=self._n_modes,
-            coefs_to_filter=self._ignored_modes,
-            projection_pupil=self._driver.ZernikePupil_t(center, radius),
-        )
-        self.modal_coeff.set_data(
-            coef_array=np.zeros(n_modes),
-            index_array=self._mode_indices,
-            pupil=self.pupil,
-        )
-
-        # ---------------------------------------------#
-        # Set up wfc positions and mirror position tracking
-        # - Reference state and voltage for applying modal coeffs from
-        # - system flat, loaded from file
-        # - factory flat, loaded from wfc set
-        # - zeros, set by applying 0V to each actuator
-        # - Track the optimized mirror coeffs and voltage, apply voltages!
-        # - Track positions arrays for coeffs and voltage, apply voltages!
-        # ---------------------------------------------#
-
-        # init the reference state variables
-        self._reference_state = None
-        self._ref_voltage = np.zeros(self.n_actuators)
-
-        # Get the system flat voltage from file
-        if self._system_flat_file_path is not None:
-            self.system_flat_voltage = np.array(
-                self.wfc.get_positions_from_file(str(self._system_flat_file_path)),
-                dtype=np.float32,
-                copy=True,
+        try:
+            self.wfc.set_temporization(self._mirror_settle_ms)
+            self.n_actuators = self.wfc.nb_actuators
+            (
+                self.corr_data_manager,
+                self.pupil,
+                self.modal_coeff,
+            ) = create_modal_model(
+                self._driver,
+                haso_config_file_path,
+                interaction_matrix_file_path,
+                self._mode_indices,
+                list(modes_to_ignore) if modes_to_ignore is not None else [],
+                bool(tilt_filtering),
             )
-        else:
-            self.system_flat_voltage = np.zeros(self.n_actuators)
 
-        # Get the factory_flat position
-        self.factory_flat_voltage = np.array(
-            self.wfc_set.get_flat_mirror_positions(), dtype=np.float32, copy=True
-        )
-        # Get the zero-voltage position
-        self.zeros_voltage = np.zeros(self.n_actuators)
+            self._reference_state = None
+            self._ref_voltage = np.zeros(self.n_actuators)
+            self.system_flat_voltage = (
+                np.array(
+                    self.wfc.get_positions_from_file(str(system_flat_file_path)),
+                    dtype=np.float32,
+                    copy=True,
+                )
+                if system_flat_file_path is not None
+                else np.zeros(self.n_actuators)
+            )
+            self.factory_flat_voltage = np.array(
+                wfc_set.get_flat_mirror_positions(), dtype=np.float32, copy=True
+            )
+            self.zeros_voltage = np.zeros(self.n_actuators)
+            self._current_coeffs = np.zeros(self._n_modes, dtype=np.float32)
+            self._current_voltage = self.system_flat_voltage.copy()
+            self._optimized_modal_coefs = self._current_coeffs.copy()
+            self._optimized_voltage = self._current_voltage.copy()
+            self.positions_voltage_array = np.zeros((n_positions, self.n_actuators))
+            self.positions_modal_array = np.zeros((n_positions, self._n_modes))
 
-        # Setup arrays for tracking applied mirror voltages and Zernike amplitudes
-        self._current_coeffs = np.zeros(self._n_modes, dtype=np.float32)
-        self._current_voltage = self.system_flat_voltage.copy()
-
-        # Setup the arrays to hold optimized values.
-        self._optimized_modal_coefs = self._current_coeffs.copy()
-        self._optimized_voltage = self._current_voltage.copy()
-
-        # Setup the 2d array of AOmirror positions that match to exp. stage positions
-        self.positions_voltage_array = np.zeros((self._n_positions, self.n_actuators))
-        self.positions_modal_array = np.zeros((self._n_positions, self._n_modes))
-
-        # Start mirror at system flat voltage
-        if not self.apply_system_flat_voltage():
-            self.disconnect()
-            raise RuntimeError("Failed to apply initial system-flat mirror correction")
-        self.update_optimized_array()
+            if not self.apply_system_flat_voltage():
+                raise RuntimeError(
+                    "Failed to apply initial system-flat mirror correction"
+                )
+            self.update_optimized_array()
+        except BaseException:
+            with suppress(Exception):
+                self.disconnect()
+            raise
 
         print(f"system_flat_voltage: {self.system_flat_voltage}")
         # Define mode names matching the mirror modes
@@ -307,7 +263,7 @@ class AOMirror:
     @property
     def n_positions(self) -> int:
         """Number of acquisition-position correction slots."""
-        return self._n_positions
+        return len(self.positions_voltage_array)
 
     @n_positions.setter
     def n_positions(self, value: int) -> None:
@@ -321,11 +277,8 @@ class AOMirror:
         """
         if value == 0:
             value = 1
-        self._n_positions = value
-        self.positions_voltage_array = np.vstack(
-            [self.system_flat_voltage] * self._n_positions
-        )
-        self.positions_modal_array = np.zeros((self._n_positions, self._n_modes))
+        self.positions_voltage_array = np.tile(self.system_flat_voltage, (value, 1))
+        self.positions_modal_array = np.zeros((value, self._n_modes))
 
     @property
     def current_voltage(self) -> NDArray:
@@ -352,7 +305,6 @@ class AOMirror:
             raise ValueError("Current voltage array shape mismatch!")
 
         self._current_voltage = value
-        self._deltas = self._current_voltage - self.system_flat_voltage
 
     @property
     def current_coeffs(self) -> NDArray:
@@ -445,7 +397,7 @@ class AOMirror:
         numpy.ndarray
             Per-actuator voltage differences.
         """
-        return self._deltas
+        return self.current_voltage - self.system_flat_voltage
 
     def disconnect(self) -> None:
         """Disconnect the physical mirror interface exactly once."""
@@ -561,13 +513,6 @@ class AOMirror:
         self.current_voltage = np.array(
             self.wfc.get_current_positions(), dtype=np.float32, copy=True
         )
-        if DEBUGGING:
-            print(
-                "------- AOmirror -------\n"
-                "Updated current state arrays:\n"
-                f"current_coefs: {self.current_coeffs}\n"
-                f"current_voltages: {self.current_voltage}"
-            )
 
     def update_positions_array(self, idx: int) -> None:
         """Update stage position arrays with the current voltage or modal coeffs.
@@ -581,28 +526,12 @@ class AOMirror:
         self.positions_modal_array[idx, :] = self.current_coeffs.copy()
         self.positions_voltage_array[idx, :] = self.current_voltage.copy()
 
-        if DEBUGGING:
-            print(
-                "------- AOmirror -------\n"
-                "Updated positions arrays:\n"
-                f"modal_coefs: {self.positions_modal_array}\n"
-                f"voltages: {self.positions_voltage_array}"
-            )
-
     def update_optimized_array(self) -> None:
         """Update the last optimized voltage and modal arrays."""
         self._update_current_state()
         self.optimized_modal_coeffs = self.current_coeffs.copy()
         self.optimized_voltage = self.current_voltage.copy()
         self.optimized_reference_state = self._reference_state or "system_flat"
-
-        if DEBUGGING:
-            print(
-                "------- AOmirror -------\n"
-                "Updated optimized arrays:\n"
-                f"modal_coefs: {self.optimized_modal_coeffs}\n"
-                f"voltages: {self.optimized_voltage}"
-            )
 
     # -------------------------------------------------#
     # Methods for applying saved mirror states
@@ -653,16 +582,7 @@ class AOMirror:
         self._reference_state, self._ref_voltage = previous_reference
         # During initialization no correction has been accepted yet.
         if self._reference_state is not None:
-            try:
-                self._restore_modal_model(previous_coefficients)
-                if not self._verify_current_voltage(
-                    previous_voltage
-                ) and not self.set_mirror_voltage(previous_voltage):
-                    raise RuntimeError("Previous actuator voltage was not restored")
-            except Exception as exc:
-                raise RuntimeError(
-                    "Failed to restore previous mirror correction"
-                ) from exc
+            self._restore_verified_correction(previous_coefficients, previous_voltage)
         return False
 
     def _apply_flat_voltage(self, state: str, voltage: NDArray) -> bool:
@@ -780,24 +700,29 @@ class AOMirror:
         -------
         bool
             Whether the requested voltage state was applied.
+
+        Raises
+        ------
+        RuntimeError
+            If a rejected file correction cannot be rolled back.
         """
-        if ".wcs" not in wfc_path.name:
+        if wfc_path.suffix.lower() != ".wcs":
             print("WFC file not provided")
             return False
-        else:
-            # Update the modal coeff model and get wfc voltage state
-            self.modal_coeff.set_coefs_values(
-                np.zeros(self._n_modes), index_array=self._mode_indices
-            )
-            wfc_voltage = np.array(
+        previous_coefficients = self.current_coeffs.copy()
+        previous_voltage = self.current_voltage.copy()
+        try:
+            wfc_voltage = np.asarray(
                 self.wfc.get_positions_from_file(str(wfc_path)),
                 dtype=np.float32,
-                copy=True,
             )
-            success = self.set_mirror_voltage(wfc_voltage)
-            self._update_current_state()
-
-            return success
+            if self.set_mirror_voltage(wfc_voltage):
+                self._restore_modal_model(np.zeros_like(previous_coefficients))
+                return True
+        except Exception as exc:
+            print(f"Exception occurred applying mirror voltage file: {exc}")
+        self._restore_verified_correction(previous_coefficients, previous_voltage)
+        return False
 
     # -------------------------------------------------#
     # Methods for changing mirror positions
@@ -811,6 +736,19 @@ class AOMirror:
                 coef_array=coefficients, index_array=self._mode_indices
             )
         self._update_current_state()
+
+    def _restore_verified_correction(
+        self, coefficients: NDArray, voltage: NDArray
+    ) -> None:
+        """Reapply the previous modal model and verify the actual actuator state."""
+        try:
+            self._restore_modal_model(coefficients)
+            if not self._verify_current_voltage(
+                voltage
+            ) and not self.set_mirror_voltage(voltage):
+                raise RuntimeError("Previous actuator voltage was not restored")
+        except Exception as exc:
+            raise RuntimeError("Failed to restore previous mirror correction") from exc
 
     def set_mirror_voltage(self, positions: NDArray) -> bool:
         """Apply validated mirror voltages and verify the actuator readback.
@@ -906,7 +844,9 @@ class AOMirror:
         dict
             RMS, peak-to-valley, extrema, and phase image.
         """
-        phase_object = self._driver.Phase(modalcoeff=self.modal_coeff, filter=[])
+        phase_object = self._driver.Phase(
+            modalcoef=self.modal_coeff, filter_=[False] * 5
+        )
         phase_stats = phase_object.get_statistics()
         phase = {
             "rms": phase_stats[0],
@@ -987,22 +927,35 @@ class AOMirror:
                 json.dump(self.positions_modal_array.tolist(), f)
 
     def load_positions_array(self, prefix: str = "stage_position") -> None:
-        """Load both per-position arrays from the configured output directory.
+        """Validate and load both per-position arrays from the output directory.
 
         Parameters
         ----------
         prefix : str
             Filename prefix used by :meth:`save_positions_array`.
-        """
-        file_path = self._output_path / Path(f"{prefix}_voltage.json")
-        with open(file_path) as f:
-            voltage_list = json.load(f)
-        self.positions_voltage_array = np.asarray(voltage_list)
 
-        file_path = self._output_path / Path(f"{prefix}_mode_amplitude.json")
+        Raises
+        ------
+        ValueError
+            If the output path or either array shape is invalid.
+        """
+        if self.output_path is None:
+            raise ValueError("Cannot load mirror positions without an output path")
+        file_path = self.output_path / f"{prefix}_voltage.json"
         with open(file_path) as f:
-            mode_amplitudes = json.load(f)
-        self.positions_modal_array = np.asarray(mode_amplitudes)
+            voltages = np.asarray(json.load(f))
+
+        file_path = self.output_path / f"{prefix}_mode_amplitude.json"
+        with open(file_path) as f:
+            coefficients = np.asarray(json.load(f))
+        if (
+            voltages.ndim != 2
+            or voltages.shape[1] != self.n_actuators
+            or coefficients.shape != (len(voltages), self._n_modes)
+        ):
+            raise ValueError("Saved mirror position arrays have incompatible shapes")
+        self.positions_voltage_array = voltages
+        self.positions_modal_array = coefficients
 
 
 def DM_voltage_to_map(v: ArrayLike) -> np.ndarray:

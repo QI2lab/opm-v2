@@ -1,7 +1,6 @@
 """Device-boundary fakes for Picard, WaveKit, and NI SDKs."""
 
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -174,10 +173,10 @@ def _spy_component(component):
 
 
 class WaveKitDriver(SimulatedWaveKitDriver):
-    """Trace shared simulated mirror commands and supply standalone HASO mocks."""
+    """Trace the shared simulated mirror SDK and allow device fault injection."""
 
-    def __init__(self, system_flat=0.1, factory_flat=0.2):
-        super().__init__(system_flat, factory_flat)
+    def __init__(self, system_flat=0.1, factory_flat=0.2, *, actuator_count=52):
+        super().__init__(system_flat, factory_flat, actuator_count=actuator_count)
         for name in (
             "WavefrontCorrector",
             "CorrDataManager",
@@ -189,35 +188,4 @@ class WaveKitDriver(SimulatedWaveKitDriver):
                 name,
                 MagicMock(return_value=_spy_component(getattr(self, name)())),
             )
-        manager = self.CorrDataManager.return_value
-        manager.get_actuator_prefs = MagicMock(
-            return_value=SimpleNamespace(min_value=-100, max_value=100)
-        )
-        manager.compute_closed_loop_iteration = MagicMock(
-            return_value=(np.full(52, 0.01), 0.2)
-        )
-        camera = MagicMock()
-        camera.get_raw_image.return_value = np.ones((4, 4))
-        engine = MagicMock()
-        slopes = object()
-        engine.compute_slopes.return_value = (None, slopes)
-        data = MagicMock()
-        data.get_hasoslopes.return_value = (slopes,)
-        phase = MagicMock()
-        phase.get_statistics.return_value = (0.1, 0.3, 0.2, -0.1)
-        phase.get_data.return_value = (np.arange(16).reshape(4, 4),)
-        self.Camera = MagicMock(return_value=camera)
-        self.HasoEngine = MagicMock(return_value=engine)
-        self.HasoSlopes = MagicMock(
-            side_effect=lambda **kwargs: (
-                self.slopes(**kwargs) if "modalcoef" in kwargs else slopes
-            )
-        )
-        self.HasoData = MagicMock(return_value=data)
-        self.SlopesPostProcessorList = MagicMock()
-        self.ComputePhaseSet = MagicMock()
-        self.LoopSmoothing = MagicMock()
-        self.Compute = SimpleNamespace(phase_zonal=MagicMock(return_value=phase))
-        self.E_CAMERA_ACQUISITION_MODE = SimpleNamespace(NEW="new")
-        self.E_CAMERA_SYNCHRONIZATION_MODE = SimpleNamespace(SYNCHRONOUS="synchronous")
-        self.E_COMPUTEPHASESET = SimpleNamespace(ZONAL="zonal")
+        self.HasoSlopes = MagicMock(wraps=self.slopes)

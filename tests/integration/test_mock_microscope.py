@@ -228,3 +228,18 @@ def test_o2o3_optimize_now_respects_absolute_sensor_spot(
         assert devices.drivers.shutter.device.State == "Closed"
     assert devices.drivers.shutter.device.requests.count("Open") == 2
     assert not devices.daq.running()
+
+
+def test_instrument_initialization_applies_the_system_flat_once(
+    mock_instrument, mock_device_drivers, opm_config_factory
+):
+    """The mirror constructor owns the verified startup command."""
+    controller = mock_instrument(opm_config_factory(mode="mirror"))
+    driver = mock_device_drivers.mirror
+    command = driver.WavefrontCorrector.return_value.move_to_absolute_positions
+    command.assert_called_once()
+    np.testing.assert_allclose(
+        driver.get_voltage(), controller.opm_ao_mirror.system_flat_voltage
+    )
+    assert mock_device_drivers.shutter.device.State == "Closed"
+    assert not mock_device_drivers.daq.running
