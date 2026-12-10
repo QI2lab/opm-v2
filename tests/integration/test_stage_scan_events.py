@@ -69,7 +69,7 @@ def test_stage_events_follow_hardware_plane_channel_order(
         for plane in range(5)
         for channel in range(2)
     ]
-    assert handler.index_sizes == {"t": 1, "p": 1, "c": 2, "z": 5}
+    assert handler._index_sizes == {"t": 1, "p": 1, "c": 2, "z": 5}
     assert handler.acquisition_order == ("t", "p", "z", "c")
     assert_standard_image_fields(image_events)
 
@@ -128,7 +128,7 @@ def test_stage_scan_preserves_micrometre_grid_range_in_asi_millimetres(
         "y_um": pytest.approx(1265.889),
         "z_um": pytest.approx(0.0),
     }
-    assert handler.index_sizes == {"t": 1, "p": 2, "c": 3, "z": 52}
+    assert handler._index_sizes == {"t": 1, "p": 2, "c": 3, "z": 52}
 
 
 def test_stage_scan_uses_stage_explorer_left_right_as_physical_fast_x(
@@ -174,29 +174,45 @@ def test_stage_scan_uses_stage_explorer_left_right_as_physical_fast_x(
 
     assert asi_event.action.data["ASI"]["scan_axis_start_mm"] == pytest.approx(0.1)
     assert asi_event.action.data["ASI"]["scan_axis_end_mm"] == pytest.approx(0.11)
-    assert handler.index_sizes == {"t": 1, "p": 1, "c": 1, "z": 5}
+    assert handler._index_sizes == {"t": 1, "p": 1, "c": 1, "z": 5}
 
 
-def test_stage_scan_applies_exported_plane_at_each_segment_and_tile(
+@pytest.mark.parametrize("exported_plane", [True, False], ids=["ROI", "configured"])
+@pytest.mark.parametrize("slope_x", [0.01, -0.01])
+def test_stage_scan_applies_focus_surface_at_each_segment_and_tile(
     demo_core,
     workspace_tmp_path,
     opm_config_factory,
     simulated_acquisition_hardware,
+    exported_plane,
+    slope_x,
 ) -> None:
     """Evaluate both plane slopes at stage-scan software move boundaries."""
+    slope_y = -2 * slope_x
     config = opm_config_factory(
         mode="stage",
         active_channels=(0,),
         channel_powers=(10.0,),
         channel_exposures_ms=(10.0,),
         scan_axis_step_um=2.0,
-        updates={"acq_config": {"stage_scan": {"max_stage_scan_range_um": 100.0}}},
+        updates={
+            "acq_config": {
+                "stage_scan": {"max_stage_scan_range_um": 100.0},
+                "Positions": {
+                    "coverslip_max_dz": 0.8,
+                    "coverslip_slope_x": 0 if exported_plane else slope_x,
+                    "coverslip_slope_y": 0 if exported_plane else slope_y,
+                },
+            }
+        },
     )
-    plane = CoverslipPlane(100.0, 200.0, 7.0, 0.01, -0.02)
+    plane = CoverslipPlane(100.0, 200.0, 7.0, slope_x, slope_y)
     region = AbsolutePosition(
         z=7.0,
         sequence=MDASequence(
-            metadata={COVERSLIP_METADATA_KEY: plane.to_metadata()},
+            metadata={COVERSLIP_METADATA_KEY: plane.to_metadata()}
+            if exported_plane
+            else {},
             grid_plan=GridFromEdges(
                 left=100.0,
                 right=350.0,
@@ -233,6 +249,11 @@ def test_stage_scan_applies_exported_plane_at_each_segment_and_tile(
             )
     for x_um, y_um, z_um in logical_positions.values():
         assert z_um == pytest.approx(plane.z_at(x_um, y_um), abs=0.005)
+    for event in events:
+        if getattr(event.action, "name", None) == ACTION_ASI_SETUP_SCAN:
+            scan = event.action.data["ASI"]
+            length_um = (scan["scan_axis_end_mm"] - scan["scan_axis_start_mm"]) * 1000
+            assert abs(slope_x) * length_um <= 0.8 + 1e-5
 
 
 def test_stage_scan_rejects_literal_exported_positions(
@@ -291,7 +312,6 @@ def test_stage_scan_events_preserve_requested_reconstructed_overlap(
     ends_um = [
         event.action.data["ASI"]["scan_axis_end_mm"] * 1000 for event in asi_events
     ]
-    assert len(asi_events) == 3
     assert starts_um[0] == pytest.approx(0.0)
     assert ends_um[-1] == pytest.approx(250.0)
     camera_scan_footprint_um = (
@@ -305,6 +325,10 @@ def test_stage_scan_events_preserve_requested_reconstructed_overlap(
             for end, next_start in zip(ends_um[:-1], starts_um[1:], strict=False)
         ]
     )
+    lengths_um = np.asarray(ends_um) - starts_um
+    assert np.all(lengths_um <= 100.0 + 0.001)
+    overlap_um = requested_overlap_um + camera_scan_footprint_um
+    assert (len(asi_events) - 1) * 100 - (len(asi_events) - 2) * overlap_um < 250
     assert raw_overlaps_um == pytest.approx(
         np.full(len(raw_overlaps_um), requested_overlap_um + camera_scan_footprint_um),
         abs=0.002,
@@ -313,4 +337,4 @@ def test_stage_scan_events_preserve_requested_reconstructed_overlap(
         np.full(len(raw_overlaps_um), requested_overlap_um),
         abs=0.002,
     )
-    assert handler.index_sizes["p"] == 3
+    assert handler._index_sizes["p"] == len(asi_events)

@@ -63,6 +63,13 @@ def _fusion_bt_fast_timing(
 ) -> tuple[float, float, float]:
     """Calculate Fusion BT Fast Scan timing.
 
+    Parameters
+    ----------
+    requested_exposure_ms : float
+        Camera exposure setting before line-time quantization.
+    readout_lines : int
+        Number of sensor lines in the camera crop.
+
     Returns
     -------
     tuple
@@ -187,13 +194,7 @@ def build_waveforms() -> dict[str, dict[str, np.ndarray | float | int]]:
 
 
 def _lane(values: np.ndarray, lane_index: int, amplitude: float = 0.66) -> np.ndarray:
-    """Scale a trace into one timing-diagram lane.
-
-    Returns
-    -------
-    numpy.ndarray
-        Values normalized and offset into the requested lane.
-    """
+    """Normalize values to [lane_index, lane_index + amplitude]."""
     values = np.asarray(values, dtype=float)
     if values.size == 0 or np.allclose(values, values[0]):
         scaled = np.zeros_like(values)
@@ -204,10 +205,9 @@ def _lane(values: np.ndarray, lane_index: int, amplitude: float = 0.66) -> np.nd
 
 def _plot_discrete_mode(
     ax: plt.Axes,
-    _mode: str,
     payload: dict[str, np.ndarray | float | int],
 ) -> None:
-    """Plot a camera-edge-clocked Mirror Sweep program."""
+    """Plot the mirror program's camera-edge-clocked analog/digital payload on ax."""
     digital = np.asarray(payload["digital"])
     analog = np.asarray(payload["analog"])
     samples = digital.shape[0]
@@ -462,13 +462,7 @@ def _plot_projection_mode(
 def make_waveform_figure(
     waveforms: dict[str, dict[str, np.ndarray | float | int]],
 ) -> plt.Figure:
-    """Create the three-panel scanning-program timing figure.
-
-    Returns
-    -------
-    matplotlib.figure.Figure
-        Three vertically stacked timing diagrams.
-    """
+    """Create timing panels for the mirror, projection, and stage waveform payloads."""
     fig, axes = plt.subplots(3, 1, figsize=(7.2, 7.0), constrained_layout=True)
     panel_specs = [
         (
@@ -506,7 +500,7 @@ def make_waveform_figure(
         elif mode == "stage":
             _plot_stage_mode(ax, waveforms[mode])
         else:
-            _plot_discrete_mode(ax, mode, waveforms[mode])
+            _plot_discrete_mode(ax, waveforms[mode])
         ax.set_title(f"{letter}   {title}", loc="left", fontweight="bold", pad=5)
         ax.text(
             0.995,
@@ -540,7 +534,10 @@ def _box(
     fontsize: float = 7.5,
     weight: str = "normal",
 ) -> None:
-    """Draw a rounded flow-chart box in axes coordinates."""
+    """Draw a rounded box at lower-left (x, y), with size in axes fractions.
+
+    Center text inside the box and use the supplied Matplotlib colors and font style.
+    """
     patch = FancyBboxPatch(
         (x, y),
         width,
@@ -573,7 +570,7 @@ def _arrow(
     color: str = "#4B5563",
     connectionstyle: str = "arc3",
 ) -> None:
-    """Draw a directed connector in axes coordinates."""
+    """Draw an arrow from start to end in axes fractions, with optional label text."""
     ax.annotate(
         "",
         xy=end,
@@ -667,13 +664,7 @@ def make_mode_map_figure() -> plt.Figure:
 
 
 def _routing_canvas(title: str) -> tuple[plt.Figure, plt.Axes]:
-    """Create a consistently styled routing-diagram canvas.
-
-    Returns
-    -------
-    tuple
-        Matplotlib figure and axes used for one acquisition mode.
-    """
+    """Return a titled figure and axis spanning [0, 1] in both directions."""
     fig, ax = plt.subplots(figsize=(7.2, 3.6))
     ax.set_axis_off()
     ax.set_xlim(0, 1)
@@ -878,7 +869,7 @@ def make_stage_routing_figure() -> plt.Figure:
 
 
 def save_figure(fig: plt.Figure, stem: str) -> None:
-    """Save editable vector and high-resolution raster variants."""
+    """Save fig as stem.svg, .pdf and 600-DPI .png in OUTPUT_DIR, then close it."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     common_metadata = {"Creator": "opm_v2/docs/daq_programs/generate_figures.py"}
     fig.savefig(OUTPUT_DIR / f"{stem}.svg", metadata=common_metadata)

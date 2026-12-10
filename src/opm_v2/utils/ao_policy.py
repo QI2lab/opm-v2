@@ -18,67 +18,78 @@ USE_START = "use starting correction"
 PREVIOUS_AO = "previous AO result"
 PREVIOUS_Z = "corresponding position in previous Z layer"
 SEQUENTIAL_CORRECTIONS = [USE_START, PREVIOUS_AO, PREVIOUS_Z]
-STARTING_CORRECTIONS = ["system flat", "last optimized", "factory flat", "zeros"]
 
 
-def correction_settings(config: dict) -> dict[str, str]:
-    """Resolve explicit settings or preserve legacy AO initialization behavior.
+def initial_correction(mirror: AOMirror, state: str) -> tuple[NDArray, str]:
+    """Copy a named mirror correction and its coefficient reference.
+
+    Parameters
+    ----------
+    mirror : AOMirror
+        Mirror from which the named state is obtained.
+    state : str
+        Named starting correction selected by the GUI.
 
     Returns
     -------
-    dict[str, str]
-        Starting and sequential correction settings.
-
-    Raises
-    ------
-    ValueError
-        If either setting is unknown.
+    tuple[NDArray, str]
+        Independent coefficient array and its reference-state name.
     """
-    starting = config.get(
-        "starting_correction", config.get("mirror_state", "system flat")
-    )
-    default = (
-        PREVIOUS_Z
-        if "grid" in config.get("ao_mode", "")
-        else PREVIOUS_AO
-        if starting == "last optimized"
-        else USE_START
-    )
-    sequential = config.get("sequential_correction", default)
-    if starting not in STARTING_CORRECTIONS:
-        raise ValueError(f"Invalid AO starting correction: {starting}")
-    if sequential not in SEQUENTIAL_CORRECTIONS:
-        raise ValueError(f"Invalid AO sequential correction: {sequential}")
-    return {"starting_correction": starting, "sequential_correction": sequential}
+    if state == "last optimized":
+        return np.array(
+            mirror.optimized_modal_coeffs, copy=True
+        ), mirror.optimized_reference_state
+    try:
+        reference = {
+            "system flat": "system_flat",
+            "factory flat": "factory_flat",
+            "zeros": "zeros_voltage",
+        }[state]
+    except KeyError as exc:
+        raise ValueError(f"Invalid starting mirror state: {state}") from exc
+    return np.zeros_like(mirror.current_coeffs), reference
 
 
 class AOCorrectionHistory:
     """Own a fixed starting correction and completed results for one acquisition."""
 
-    def __init__(self, mirror: AOMirror, config: dict) -> None:
-        self.settings = correction_settings(config)
-        starting = self.settings["starting_correction"]
-        self.reference_state = {
-            "system flat": "system_flat",
-            "factory flat": "factory_flat",
-            "zeros": "zeros_voltage",
-            "last optimized": getattr(
-                mirror, "optimized_reference_state", "system_flat"
-            ),
-        }[starting]
-        self._seed = np.array(
-            mirror.optimized_modal_coeffs
-            if starting == "last optimized"
-            else np.zeros_like(mirror.current_coeffs),
-            copy=True,
+    def __init__(
+        self, mirror: AOMirror, config: dict, *, time_major: bool = True
+    ) -> None:
+        """Snapshot the starting correction for one acquisition.
+
+        Parameters
+        ----------
+        mirror : AOMirror
+            Mirror whose starting coefficients and reference are copied.
+        config : dict
+            AO settings containing the starting and sequential correction policies.
+        time_major : bool
+            Whether all depth layers of a timepoint are completed before advancing
+            time. Plane-major acquisition retains histories for other timepoints.
+        """
+        self.settings = {
+            "starting_correction": config["starting_correction"],
+            "sequential_correction": config["sequential_correction"],
+        }
+        self._seed, self.reference_state = initial_correction(
+            mirror, self.settings["starting_correction"]
         )
         self._latest: NDArray | None = None
         self._positions: dict[tuple[int, int, Hashable], NDArray] = {}
+        self._time_major = time_major
 
     def initializer(
         self, *, time_idx: int = 0, z_idx: int = 0, position: Hashable = 0
     ) -> dict:
         """Select a copied seed and provenance for an optimization.
+
+        Parameters
+        ----------
+        time_idx, z_idx : int
+            Logical timepoint and sample-depth indices.
+        position : Hashable
+            Stable lateral tile or coarse-grid identity.
 
         Returns
         -------
@@ -126,6 +137,15 @@ class AOCorrectionHistory:
     ) -> None:
         """Record only a successfully completed optimization.
 
+        Parameters
+        ----------
+        coefficients : NDArray
+            Successfully applied final modal coefficients in the starting reference.
+        time_idx, z_idx : int
+            Logical timepoint and depth layer of the completed optimization.
+        position : Hashable
+            Lateral identity used to match the next depth layer.
+
         Raises
         ------
         ValueError
@@ -138,10 +158,10 @@ class AOCorrectionHistory:
             raise ValueError("Invalid completed AO coefficients")
         self._latest = coefficients.copy()
         if self.settings["sequential_correction"] == PREVIOUS_Z:
-            # Retain only this timepoint's current and preceding layers.
+            # Plane-first timelapses revisit time indices at the next layer.
             self._positions = {
                 key: value
                 for key, value in self._positions.items()
-                if key[0] == time_idx and key[1] >= z_idx - 1
+                if (not self._time_major or key[0] == time_idx) and key[1] >= z_idx - 1
             }
             self._positions[(time_idx, z_idx, position)] = coefficients.copy()

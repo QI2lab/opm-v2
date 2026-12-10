@@ -7,10 +7,13 @@ import json
 import os
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from threading import Event
+from time import monotonic, sleep
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 os.environ.setdefault("PYTEST_RUNNING", "1")
@@ -19,16 +22,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 import tensorstore as ts
-from pymmcore_plus import CMMCorePlus
 from useq import AbsolutePosition, CustomAction, GridFromEdges, MDAEvent, MDASequence
 
 from opm_v2.hardware.AOMirror import AOMirror
-from opm_v2.hardware.APump import APump
-from opm_v2.hardware.ElveFlow import OB1Controller
-from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
-from opm_v2.hardware.PicardShutter import PicardShutter
+from opm_v2.simulation.config import load_demo_live_controls as load_demo_live_controls
 from opm_v2.utils.coverslip import COVERSLIP_METADATA_KEY, CoverslipPlane
+from tests._hardware_mocks import DemoCore
+from tests._simulated_opm import MockDeviceDrivers, SimulatedOPMDevices
+
+if TYPE_CHECKING:
+    from pymmcore_plus import CMMCorePlus
 
 PROJECT_ROOT = Path(__file__).parents[1]
 TEST_RUN_ID = uuid.uuid4().hex[:6]
@@ -152,10 +156,6 @@ class OpmConfigFactory:
             Independent configuration bound to Micro-Manager demo hardware.
         """
         config = deepcopy(self.template)
-        # Instrument GUI choices must not override each test's explicit legacy
-        # or current AO policy. New policies can still be supplied via updates.
-        for key in ("starting_correction", "sequential_correction"):
-            config["acq_config"]["AO"].pop(key, None)
         channel_count = len(config["OPM"]["channel_ids"])
         powers = _channel_values(channel_count, active_channels, channel_powers)
         exposures = _channel_values(
@@ -166,12 +166,14 @@ class OpmConfigFactory:
         _deep_update(
             config,
             {
-                "OPM": {"simulate_hardware": True, "fluidics_enabled": False},
+                "OPM": {
+                    "simulate_hardware": True,
+                    "circular_buffer_mb": 64,
+                },
                 "Camera": {"camera_id": self.camera_id},
                 "acq_config": {
                     "opm_mode": mode,
                     "o2o3_mode": "none",
-                    "fluidics": "none",
                     "camera_roi": {
                         "center_x": self.camera_width // 2,
                         "center_y": self.camera_height // 2,
@@ -180,7 +182,8 @@ class OpmConfigFactory:
                     },
                     "AO": {
                         "ao_mode": "none",
-                        "mirror_state": "system flat",
+                        "starting_correction": "system flat",
+                        "sequential_correction": "use starting correction",
                         "metric": "DCT",
                         "mode_delta": 0.15,
                         "mode_alpha": 0.5,
@@ -256,12 +259,12 @@ class SimulatedAcquisitionHardware:
     ----------
     mirror : AOMirror
         Singleton-backed simulated adaptive-optics mirror.
-    daq : MockOPMNIDAQ
+    daq : OPMNIDAQ
         Singleton-backed simulated waveform controller.
     """
 
     mirror: AOMirror
-    daq: MockOPMNIDAQ
+    daq: OPMNIDAQ
 
 
 @dataclass(frozen=True)
@@ -434,10 +437,13 @@ class CameraFrameRecorder:
         Independent copies of frames in camera delivery order.
     events : list[MDAEvent]
         Events paired with the delivered frames.
+    metadata : list[dict[str, Any]]
+        Camera-delivery metadata, including hardware-triggering evidence.
     """
 
     frames: list[np.ndarray] = field(default_factory=list)
     events: list[MDAEvent] = field(default_factory=list)
+    metadata: list[dict[str, Any]] = field(default_factory=list)
 
     def frameReady(self, frame: np.ndarray, event: MDAEvent, _meta: Any) -> None:
         """Record one camera-delivered frame and its event.
@@ -453,26 +459,209 @@ class CameraFrameRecorder:
         """
         self.frames.append(np.asarray(frame).copy())
         self.events.append(event.model_copy(deep=True))
+        self.metadata.append(deepcopy(dict(_meta)))
 
-    def assert_matches_store(
-        self, array: np.ndarray, storage_axes: Sequence[str]
-    ) -> None:
-        """Assert every delivered camera frame occupies its indexed store position.
-
-        Parameters
-        ----------
-        array : np.ndarray
-            Materialized TensorStore OME-Zarr array.
-        storage_axes : Sequence[str]
-            OME axes preceding the array's spatial ``y`` and ``x`` axes.
-        """
+    def assert_matches_dataset(self, output: Path, read_array: Callable) -> None:
+        """Check complete, unique image indices and pixels in every position store."""
+        ome = output / "OME" / "zarr.json"
+        paths = (
+            [
+                output / name
+                for name in json.loads(ome.read_text())["attributes"]["ome"]["series"]
+            ]
+            if ome.exists()
+            else [output]
+        )
         assert len(self.frames) == len(self.events)
-        assert len(self.frames) == int(np.prod(array.shape[:-2]))
-        for frame, event in zip(self.frames, self.events, strict=True):
-            omitted_axes = set(event.index) - set(storage_axes)
-            assert all(int(event.index[axis]) == 0 for axis in omitted_axes)
-            output_index = tuple(int(event.index[axis]) for axis in storage_axes)
-            np.testing.assert_array_equal(array[output_index], frame)
+        assert {event.index["p"] for event in self.events} == set(range(len(paths)))
+        for p, path in enumerate(paths):
+            array = read_array(path / "0")
+            attrs = json.loads((path / "zarr.json").read_text())["attributes"]
+            axes = [
+                axis["name"] for axis in attrs["ome"]["multiscales"][0]["axes"][:-2]
+            ]
+            frames = [
+                (image, event)
+                for image, event in zip(self.frames, self.events, strict=True)
+                if event.index["p"] == p
+            ]
+            assert all(
+                event.index[axis] == 0
+                for _, event in frames
+                for axis in set(event.index) - set(axes) - {"p"}
+            )
+            indices = [tuple(event.index[axis] for axis in axes) for _, event in frames]
+            assert len(indices) == len(set(indices)) == int(np.prod(array.shape[:-2]))
+            assert set(indices) == set(np.ndindex(array.shape[:-2]))
+            stored = attrs["ome_writers"]["frame_metadata"]
+            assert [item["event_index"] for item in stored] == [
+                dict(event.index) for _, event in frames
+            ]
+            for (image, _), index in zip(frames, indices, strict=True):
+                np.testing.assert_array_equal(array[index], image)
+
+
+@contextmanager
+def wait_for_acquisition(controller, qtbot, *, timeout=30000):
+    """Observe the runner's terminal signal and wait for GUI worker cleanup."""
+    with qtbot.waitSignal(controller.mmc.mda.events.sequenceFinished, timeout=timeout):
+        yield
+    wait_for_worker_cleanup(controller)
+
+
+def wait_for_worker_cleanup(controller, *, timeout=5):
+    """Pump Qt until the real acquisition worker's cleanup has completed."""
+    from pymmcore_gui._qt.QtCore import QCoreApplication
+
+    # Pump the GUI's cleanup timer without repeatedly nesting QEventLoops.
+    # Short qtbot.waitUntil loops can stall in native Qt on Windows.
+    deadline = monotonic() + timeout
+    while controller._opm_mda_thread is not None:
+        assert monotonic() < deadline, "GUI did not release the acquisition worker"
+        QCoreApplication.processEvents()
+        sleep(0.01)
+
+
+@contextmanager
+def hold_exposure(devices, monkeypatch, *, number=1):
+    """Pause one real simulated exposure until the surrounding Qt assertions finish."""
+    entering, release = Event(), Event()
+    expose = devices.expose
+    count = 0
+
+    def capture(*args, **kwargs):
+        """Block the selected exposure until the test releases it, then call the real simulated exposure."""
+        nonlocal count
+        count += 1
+        if count == number:
+            entering.set()
+            assert release.wait(10), "GUI did not release the simulated exposure"
+        return expose(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(devices, "expose", capture)
+        try:
+            yield entering
+        finally:
+            release.set()
+
+
+def run_saved_acquisition(controller, qtbot, sequence, output: Path, *, timeout=30000):
+    """Dispatch from the real Run button and wait for completed hardware and storage."""
+    from pymmcore_gui._qt.QtCore import Qt
+
+    from opm_v2.handlers.live_acquisition import acquisition_sidecar_paths
+
+    core = controller.mmc
+    settings = controller.opm_settings_widget
+    controller.mda_widget.setValue(sequence)
+    controller.mda_widget.save_info.setValue(output)
+    started = []
+    core.mda.events.eventStarted.connect(started.append)
+    try:
+        with wait_for_acquisition(controller, qtbot, timeout=timeout):
+            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
+        assert core.mda.status.finish_reason.name == "COMPLETED"
+        handler = controller.data_handler
+        assert handler._is_finalized and handler._stream is None
+        _, log_path = acquisition_sidecar_paths(handler.path)
+        terminal = json.loads(log_path.read_text().splitlines()[-1])
+        assert terminal["event"] == "completed"
+        assert terminal["frames_saved"] == terminal["frames_expected"]
+        assert terminal["frames_saved"] == handler.get_preview_state()[0]
+        assert settings.run_button.isEnabled() and not settings.stop_button.isEnabled()
+    finally:
+        core.mda.events.eventStarted.disconnect(started.append)
+    return started
+
+
+def export_stage_explorer_positions(explorer, qtbot, choice="Replace"):
+    """Use the native export action and its real Qt confirmation dialog."""
+    from pymmcore_gui._qt.QtCore import Qt, QTimer
+    from pymmcore_gui._qt.QtWidgets import QApplication, QMessageBox
+
+    clicked = []
+    timer = QTimer(explorer)
+
+    def choose():
+        dialog = QApplication.activeModalWidget()
+        if isinstance(dialog, QMessageBox):
+            timer.stop()
+            for button in dialog.buttons():
+                if button.text() == choice:
+                    clicked.append(choice)
+                    qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+                    return
+            dialog.reject()
+
+    timer.timeout.connect(choose)
+    timer.start(5)
+    try:
+        explorer._send_to_mda_action.trigger()
+    finally:
+        timer.stop()
+    assert clicked == [choice]
+
+
+def ao_settings(schedule, policy):
+    """Use one short, real feedback loop for AO scheduling and geometry tests."""
+    return {
+        "ao_mode": schedule,
+        "starting_correction": "system flat",
+        "sequential_correction": policy,
+        "metric": "brightness",
+        "metric_acceptance": "optimal",
+        "modes_to_optimize": "focusing only",
+        "daq_mode": "2d",
+        "exposure_ms": 10,
+        "num_iterations": 1,
+        "num_mode_samples": 3,
+        "num_averaged_frames": 1,
+        "mode_delta": 0.2,
+        "num_scan_positions": 1,
+        "num_tile_positions": 2,
+    }
+
+
+def execute_custom_event(engine, event):
+    """Exercise the device setup, action, and cleanup of a component event."""
+    engine.setup_event(event)
+    try:
+        assert not tuple(engine.exec_event(event))
+    finally:
+        engine.teardown_event(event)
+
+
+def measure_ao_grid(controller, devices, plan, output, *, time_idx=0, z_idx=0):
+    """Run a resolved AO grid and read the actual saved optical measurements."""
+    from itertools import groupby
+
+    from opm_v2.engine.opm_custom_events import create_ao_grid_event
+    from opm_v2.utils.sensorless_ao import load_optimization_results
+
+    event = create_ao_grid_event(
+        controller.config, output, pixel_size_um=controller.mmc.getPixelSizeUm()
+    )
+    event.action.data["AO"].update(plan, time_idx=time_idx, z_idx=z_idx)
+    first = len(devices.measurements)
+    first_delay = len(devices.settling_delays)
+    execute_custom_event(controller.opm_engine, event)
+    measured = devices.measurements[first:]
+    assert measured and all(m.clocked and not m.alignment_open for m in measured)
+    assert devices.settling_delays[first_delay:]
+    positions = [xyz for xyz, _ in groupby(measured, key=lambda state: state.xyz_um)]
+    np.testing.assert_allclose(
+        positions,
+        [[point[axis] for axis in "xyz"] for point in plan["ao_stage_positions"]],
+        atol=0.1,
+    )
+    paths = [output / f"grid_pos_{i}" for i in range(len(positions))]
+    results = [load_optimization_results(path / "ao_results.zarr") for path in paths]
+    voltages = np.stack(
+        [np.loadtxt(path / "optimized_wfc_voltage.wcs") for path in paths]
+    )
+    assert all(result["all_images"].shape[0] > 1 for result in results)
+    return results, voltages
 
 
 @pytest.fixture
@@ -491,7 +680,8 @@ def workspace_tmp_path(request: pytest.FixtureRequest) -> Path:
     """
     test_name = request.node.name.replace("[", "_").replace("]", "_")
     node_hash = hashlib.sha1(request.node.nodeid.encode()).hexdigest()[:8]
-    short_name = f"{test_name[:36]}_{node_hash}"
+    # Leave room for nested AO journals and Zarr's atomic temporary filename.
+    short_name = f"{test_name.removeprefix('test_')[:12]}_{node_hash}"
     path = Path.cwd() / ".pytest_tmp" / TEST_RUN_ID / short_name
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -542,10 +732,7 @@ def offline_icons(workspace_tmp_path: Path) -> Iterator[None]:
         )
         return svg_file
 
-    with (
-        patch("pymmcore_widgets.control._stage_widget.svg_path", mock_svg_path),
-        patch("superqt.iconify.svg_path", mock_svg_path),
-    ):
+    with patch("superqt.iconify.svg_path", mock_svg_path):
         yield
 
 
@@ -558,7 +745,7 @@ def demo_core() -> Iterator[CMMCorePlus]:
     CMMCorePlus
         Process-wide core instance loaded with Micro-Manager demo hardware.
     """
-    core = CMMCorePlus()
+    core = DemoCore()
     core.loadSystemConfiguration()
     try:
         yield core
@@ -593,25 +780,147 @@ def camera_frame_recorder(demo_core: CMMCorePlus) -> Iterator[CameraFrameRecorde
 
 
 @pytest.fixture
-def opm_config_factory(demo_core: CMMCorePlus) -> OpmConfigFactory:
+def opm_config_factory(
+    demo_core: CMMCorePlus, workspace_tmp_path: Path
+) -> OpmConfigFactory:
     """Provide a factory for isolated configurations bound to demo hardware.
 
     Parameters
     ----------
     demo_core : CMMCorePlus
         Core instance supplying demo camera properties.
+    workspace_tmp_path : Path
+        Test-local scratch and AO output directory.
 
     Returns
     -------
     OpmConfigFactory
         Scenario configuration factory.
     """
+    template = json.loads(CANONICAL_CONFIG_PATH.read_text())
+    template["OPM"]["stage_explorer_scratch_dir"] = str(
+        workspace_tmp_path / "stage_explorer_scratch"
+    )
+    template["acq_config"]["AO"]["save_dir_path"] = str(
+        workspace_tmp_path / "ao_results"
+    )
     return OpmConfigFactory(
-        template=json.loads(CANONICAL_CONFIG_PATH.read_text()),
+        template=template,
         camera_id=demo_core.getCameraDevice(),
         camera_width=demo_core.getImageWidth(),
         camera_height=demo_core.getImageHeight(),
     )
+
+
+def channel_widgets(settings):
+    """Return slider, power, exposure and checkbox for each physical laser."""
+    return [
+        (
+            getattr(settings, f"sldr_{channel}_power"),
+            getattr(settings, f"spbx_{channel}_power"),
+            getattr(settings, f"spbx_{channel}_exp"),
+            getattr(settings, f"chx_{channel}_state"),
+        )
+        for channel in ("405", "488", "561", "638", "705")
+    ]
+
+
+@pytest.fixture
+def app_controller(opm_config_factory, workspace_tmp_path):
+    """Construct a controller without opening its GUI or hardware."""
+    from opm_v2._app import OPMAppController
+
+    path = opm_config_factory.write(
+        opm_config_factory(mode="projection"), workspace_tmp_path / "controller.json"
+    )
+    return OPMAppController(path, exec_app=False)
+
+
+@pytest.fixture
+def mock_device_drivers(monkeypatch):
+    """Install the vendor SDK fakes for the current test."""
+    return MockDeviceDrivers.install(monkeypatch)
+
+
+@pytest.fixture
+def mock_app(
+    qtbot,
+    demo_core,
+    offline_icons,
+    workspace_tmp_path,
+    opm_config_factory,
+    mock_device_drivers,
+):
+    """Launch the production GUI against demo adapters and fake vendor SDKs."""
+    from opm_v2._app import launch_opm_app
+
+    def launch(config, name="mock.json"):
+        """Launch a production window from a temporary SDK-mocked configuration."""
+        mock_device_drivers.configure(config, workspace_tmp_path)
+        path = opm_config_factory.write(config, workspace_tmp_path / name)
+        with pytest.warns(RuntimeWarning, match="not MMQApplication"):
+            window = launch_opm_app(
+                config_path=path,
+                mm_config=False,
+                mmcore=demo_core,
+                exec_app=False,
+                simulate_hardware=False,
+            )
+
+        def shutdown(window):
+            """Wait for production shutdown before closing the Qt window."""
+            controller = window.opm_controller
+            controller.request_shutdown()
+            qtbot.waitUntil(lambda: controller._shutdown_complete, timeout=30000)
+
+        qtbot.addWidget(window, before_close_func=shutdown)
+        qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
+        return window.opm_controller, path
+
+    return launch
+
+
+@pytest.fixture
+def mock_instrument(
+    request, demo_core, opm_config_factory, workspace_tmp_path, mock_device_drivers
+):
+    """Compose the same production hardware and engine without a Qt window."""
+    from opm_v2._app import OPMAppController
+    from opm_v2.engine.opm_engine import OPMEngineV2
+
+    def initialize(config):
+        mock_device_drivers.configure(config, workspace_tmp_path)
+        path = opm_config_factory.write(config, workspace_tmp_path / "instrument.json")
+        controller = OPMAppController(path, mmcore=demo_core, exec_app=False)
+        controller.mmc = demo_core
+        request.addfinalizer(controller.shutdown)
+        controller.initialize_hardware()
+        controller.opm_engine = OPMEngineV2(demo_core, path, config=controller.config)
+        demo_core.mda.set_engine(controller.opm_engine)
+        return controller
+
+    return initialize
+
+
+@pytest.fixture
+def ao_app(mock_app, opm_config_factory):
+    """Launch the projection-mode GUI with the fake WaveKit mirror."""
+    return mock_app(opm_config_factory(mode="projection"), "mirror.json")
+
+
+@pytest.fixture
+def mock_microscope(request, monkeypatch, mock_device_drivers):
+    """Attach optical and ASI feedback to a fully initialized mock app."""
+
+    def attach(controller, sample=None):
+        """Attach simulated device physics and register listener cleanup."""
+        devices = SimulatedOPMDevices(
+            controller, mock_device_drivers, monkeypatch, sample=sample
+        )
+        request.addfinalizer(devices.close)
+        return devices
+
+    return attach
 
 
 @pytest.fixture(params=("projection", "mirror", "stage", "timelapse"))
@@ -706,7 +1015,6 @@ def opm_config_from_scenario(
             updates={
                 "acq_config": {
                     "o2o3_mode": scenario["o2o3_mode"],
-                    "fluidics": scenario["fluidics"],
                     "AO": {
                         "ao_mode": scenario["ao_mode"],
                         **scenario.get("ao_options", {}),
@@ -774,34 +1082,6 @@ def sequence_for_scenario() -> Callable[[Mapping[str, Any]], MDASequence]:
     return _build
 
 
-@pytest.fixture(autouse=True)
-def reset_acquisition_singletons() -> Iterator[None]:
-    """Isolate the process-wide OPM acquisition hardware instances per test.
-
-    Yields
-    ------
-    None
-        Control while all hardware singleton slots belong to the active test.
-    """
-    for hardware_class in (
-        AOMirror,
-        APump,
-        OB1Controller,
-        OPMNIDAQ,
-        PicardShutter,
-    ):
-        hardware_class.reset_instance()
-    yield
-    for hardware_class in (
-        AOMirror,
-        APump,
-        OB1Controller,
-        OPMNIDAQ,
-        PicardShutter,
-    ):
-        hardware_class.reset_instance()
-
-
 @pytest.fixture
 def simulated_acquisition_hardware() -> SimulatedAcquisitionHardware:
     """Provide singleton-backed simulated AO mirror and DAQ controllers.
@@ -813,7 +1093,7 @@ def simulated_acquisition_hardware() -> SimulatedAcquisitionHardware:
     """
     hardware = SimulatedAcquisitionHardware(
         mirror=AOMirror(simulate=True),
-        daq=MockOPMNIDAQ(),
+        daq=OPMNIDAQ(simulate=True),
     )
     assert AOMirror.instance() is hardware.mirror
     assert OPMNIDAQ.instance() is hardware.daq

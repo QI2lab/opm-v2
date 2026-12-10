@@ -11,9 +11,22 @@ from pymmcore_plus.core import StageDevice
 from opm_v2.engine.opm_custom_events import create_o2o3_autofocus_event
 from opm_v2.utils.ao_cancel import AOCancelled
 from opm_v2.utils.autofocus_remote_unit import (
+    calculate_focus_metric,
     find_best_O3_focus_metric,
     manage_O3_focus,
 )
+
+
+def test_focus_metric_rejects_hot_pixels_without_changing_camera_data():
+    image = np.full((15, 15), 60, dtype=np.uint16)
+    image[7, 6:9] = 700
+    image[6:9, 7] = 700
+    image[2, 2] = 50000  # isolated hot pixel
+    image[11:14, 11:14] = 65535  # saturated spot
+    original = image.copy()
+    image.setflags(write=False)
+    assert calculate_focus_metric(image) == 700
+    np.testing.assert_array_equal(image, original)
 
 
 def _autofocus_core() -> MagicMock:
@@ -21,7 +34,12 @@ def _autofocus_core() -> MagicMock:
     mmc.getFocusDevice.return_value = "ZStage:M:37"
     mmc.isSequenceRunning.return_value = False
     stage = MagicMock()
-    stage.getPosition.return_value = 50.0
+    stage.position_um = 50.0
+    stage.getPosition.side_effect = lambda: stage.position_um
+    stage.setPosition.side_effect = lambda value: setattr(stage, "position_um", value)
+    mmc.snap.side_effect = lambda: np.full(
+        (8, 8), 2000 * np.exp(-(((stage.position_um - 50.3) / 0.4) ** 2))
+    )
     mmc.getDeviceObject.return_value = stage
     return mmc
 
@@ -85,12 +103,6 @@ def test_alignment_autofocus_never_accesses_shutter(monkeypatch, cancel):
 
     mmc = _autofocus_core()
     stage = mmc.getDeviceObject.return_value
-    position = [50.0]
-    stage.getPosition.side_effect = lambda: position[0]
-    stage.setPosition.side_effect = lambda value: position.__setitem__(0, value)
-    mmc.snap.side_effect = lambda: np.full(
-        (8, 8), 2000 * np.exp(-(((position[0] - 50.3) / 0.4) ** 2))
-    )
     shutter = MagicMock(side_effect=AssertionError("Must not access shutter"))
     monkeypatch.setattr(af.PicardShutter, "instance", shutter)
     kwargs = {
@@ -101,9 +113,32 @@ def test_alignment_autofocus_never_accesses_shutter(monkeypatch, cancel):
     if cancel:
         with pytest.raises(AOCancelled):
             manage_O3_focus("O3", **kwargs)
-        assert position[0] == 50.0
+        assert stage.position_um == 50.0
     else:
         assert manage_O3_focus("O3", **kwargs) == pytest.approx(50.3, abs=0.06)
     shutter.assert_not_called()
     mmc.setExposure.assert_not_called()
     mmc.setFocusDevice.assert_not_called()
+
+
+def test_autofocus_recovers_one_failed_snap_without_changing_triggers():
+    mmc = _autofocus_core()
+    mmc.isSequenceRunning.return_value = True
+    snap = mmc.snap.side_effect
+
+    def transient_failure():
+        if mmc.snap.call_count == 1:
+            raise TimeoutError("camera snap timed out")
+        return snap()
+
+    mmc.snap.side_effect = transient_failure
+    shutter = MagicMock()
+    assert find_best_O3_focus_metric(mmc, shutter, "O3") == pytest.approx(
+        50.3, abs=0.06
+    )
+    mmc.stopSequenceAcquisition.assert_called_once_with()
+    mmc.clearCircularBuffer.assert_called_once_with()
+    mmc.setProperty.assert_not_called()
+    assert mmc.snap.call_count == 31  # 20 rough, 10 fine, one retry
+    shutter.openShutter.assert_called_once_with()
+    shutter.closeShutter.assert_called_once_with()

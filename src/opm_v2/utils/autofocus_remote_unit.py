@@ -20,27 +20,23 @@ from pymmcore_plus import CMMCorePlus
 from pymmcore_plus.core import StageDevice
 from scipy import ndimage
 
-from opm_v2.engine.debug_printing import info, warning
+from opm_v2.engine.debug_printing import warning
+from opm_v2.hardware.camera import snap_with_recovery
 from opm_v2.hardware.PicardShutter import PicardShutter
 from opm_v2.utils.ao_cancel import check_ao_stop
 
 
 def _snap_autofocus_image(mmc: CMMCorePlus) -> np.ndarray:
-    """Acquire one autofocus image with one bounded camera recovery attempt.
+    """Recover a failed alignment snap without changing its trigger settings."""
 
-    Returns
-    -------
-    numpy.ndarray
-        Acquired camera image.
+    def recover(first_error: Exception) -> None:
+        """Clear the failed camera sequence and buffer without changing triggers.
 
-    Raises
-    ------
-    RuntimeError
-        If the camera fails after recovery.
-    """
-    try:
-        return mmc.snap()
-    except (RuntimeError, TimeoutError) as first_error:
+        Parameters
+        ----------
+        first_error : Exception
+            Error from the initial camera snap.
+        """
         warning(
             "O2/O3 AUTOFOCUS CAMERA SNAP FAILED",
             f"Camera error: {first_error}",
@@ -49,18 +45,15 @@ def _snap_autofocus_image(mmc: CMMCorePlus) -> np.ndarray:
         if mmc.isSequenceRunning():
             mmc.stopSequenceAcquisition()
         mmc.clearCircularBuffer()
-    try:
-        image = mmc.snap()
-    except (RuntimeError, TimeoutError) as retry_error:
-        raise RuntimeError(
-            "O2/O3 autofocus camera snap failed after one recovery attempt"
-        ) from retry_error
-    info("O2/O3 AUTOFOCUS CAMERA RECOVERED", "Snap received after one retry")
-    return image
+
+    return snap_with_recovery(mmc, recover, label="O2/O3 autofocus")
 
 
 def calculate_focus_metric(image: np.ndarray) -> float:
-    """Calculate a maximum-intensity focus metric.
+    """Score a spatially supported peak without modifying the camera frame.
+
+    Mask low-intensity and saturated 16-bit pixels, then require support from
+    the four neighboring pixels to suppress isolated hot pixels.
 
     Parameters
     ----------
@@ -72,14 +65,9 @@ def calculate_focus_metric(image: np.ndarray) -> float:
     float
         Maximum filtered intensity.
     """
-    # calculate focus metric
-    image[image > 2**16 - 10] = 0
-    image[image < 100] = 0
+    valid_image = np.where((image >= 100) & (image <= 2**16 - 10), image, 0)
     kernel = [[0, 1, 0], [1, 1, 1], [0, 1, 0]]
-    focus_metric = np.max(ndimage.minimum_filter(image, footprint=kernel))
-
-    # return focus metric
-    return focus_metric
+    return float(np.max(ndimage.minimum_filter(valid_image, footprint=kernel)))
 
 
 def find_best_O3_focus_metric(
@@ -127,9 +115,21 @@ def find_best_O3_focus_metric(
             f"O3 stage {O3_stage_name} starts at {start_um} um"
         )
 
-    def _measure(positions_um: np.ndarray, label: str) -> np.ndarray:
+    def _measure(
+        center_um: float, half_range_um: float, step_um: float, label: str
+    ) -> float:
+        """Sweep from center_um - half_range_um to center_um + half_range_um (exclusive).
+
+        Sample every step_um. Return the position with the highest metric, or the center
+        if the metric stays below the acceptance threshold. Label identifies the
+        sweep in the diagnostic output.
+        """
         if verbose:
             print(f"Starting {label} alignment.")
+        positions_um = np.round(
+            np.arange(center_um - half_range_um, center_um + half_range_um, step_um),
+            2,
+        ).astype(np.float64)
         metrics = np.zeros(positions_um.shape[0])
         for index, position_um in enumerate(positions_um):
             check_ao_stop(stop_requested)
@@ -143,7 +143,10 @@ def find_best_O3_focus_metric(
                 print(
                     f"Current position: {position_um}; Focus metric: {metrics[index]}"
                 )
-        return metrics
+        if np.max(metrics) < 150:
+            print(f"AF failed on {label} align, check shutter!")
+            return center_um
+        return float(positions_um[int(np.argmax(metrics))])
 
     shutter_open = False
     completed = False
@@ -153,16 +156,7 @@ def find_best_O3_focus_metric(
             shutter_controller.openShutter()
             shutter_open = True
 
-        rough_positions = np.round(
-            np.arange(start_um - 2.5, start_um + 2.5, 0.25),
-            2,
-        ).astype(np.float64)
-        rough_metrics = _measure(rough_positions, "rough")
-        if np.max(rough_metrics) < 150:
-            print("AF failed on rough align, check shutter!")
-            rough_best_um = start_um
-        else:
-            rough_best_um = float(rough_positions[int(np.argmax(rough_metrics))])
+        rough_best_um = _measure(start_um, 2.5, 0.25, "rough")
         if verbose:
             print(f"Rough align position: {rough_best_um} vs starting: {start_um}")
 
@@ -173,16 +167,7 @@ def find_best_O3_focus_metric(
         else:
             o3_stage.setPosition(rough_best_um)
             o3_stage.wait()
-            fine_positions = np.round(
-                np.arange(rough_best_um - 0.5, rough_best_um + 0.5, 0.1),
-                2,
-            ).astype(np.float64)
-            fine_metrics = _measure(fine_positions, "fine")
-            if np.max(fine_metrics) < 150:
-                print("AF failed on fine align, check shutter!")
-                fine_best_um = rough_best_um
-            else:
-                fine_best_um = float(fine_positions[int(np.argmax(fine_metrics))])
+            fine_best_um = _measure(rough_best_um, 0.5, 0.1, "fine")
             if verbose:
                 print(f"Fine align position: {fine_best_um} vs rough: {rough_best_um}")
             if np.abs(fine_best_um - rough_best_um) < 0.5:

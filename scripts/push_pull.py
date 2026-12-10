@@ -3,54 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from opm_v2.hardware._wavekit import calibration_commands, connected_corrector
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-def simulated_push_pull_commands(
-    actuator_count: int, amplitude: float
-) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Generate deterministic push/pull actuator commands.
-
-    Parameters
-    ----------
-    actuator_count : int
-        Number of mirror actuators.
-    amplitude : float
-        Absolute calibration displacement.
-
-    Returns
-    -------
-    list[tuple[numpy.ndarray, numpy.ndarray]]
-        Push and pull vectors for every actuator.
-
-    Raises
-    ------
-    ValueError
-        If the actuator count or amplitude is invalid.
-    """
-    if actuator_count < 1 or amplitude <= 0:
-        raise ValueError("Actuator count and amplitude must be positive")
-    commands = []
-    for index in range(actuator_count):
-        push = np.zeros(actuator_count)
-        push[index] = amplitude
-        commands.append((push, -push))
-    return commands
-
-
 def run_hardware_calibration(
-    wfs_config: Path,
-    wfc_config: Path,
+    wfs_config: Path | None,
+    wfc_config: Path | None,
     *,
     amplitude: float,
     settle_seconds: float,
+    driver: Any = None,
 ) -> int:
     """Run a push/pull calibration against connected Imagine Optic hardware.
 
@@ -64,6 +36,8 @@ def run_hardware_calibration(
         Calibration push/pull amplitude.
     settle_seconds : float
         Delay after every mirror command.
+    driver : object or None
+        WaveKit-compatible SDK; None loads the installed hardware SDK.
 
     Returns
     -------
@@ -75,46 +49,36 @@ def run_hardware_calibration(
     RuntimeError
         If the vendor WaveKit module is unavailable.
     """
-    try:
-        import wavekit_py as wkpy
-    except ImportError as error:
-        raise RuntimeError(
-            "Imagine Optic wavekit_py is required for hardware calibration"
-        ) from error
-    corrector = wkpy.WavefrontCorrector(config_file_path=str(wfc_config))
-    manager = wkpy.CorrDataManager(
+    if not math.isfinite(amplitude) or amplitude <= 0:
+        raise ValueError("Calibration amplitude must be finite and positive")
+    if not math.isfinite(settle_seconds) or settle_seconds < 0:
+        raise ValueError("Settling time must be finite and nonnegative")
+    if driver is None:
+        try:
+            import wavekit_py as driver
+        except ImportError as error:
+            raise RuntimeError(
+                "Imagine Optic wavekit_py is required for hardware calibration"
+            ) from error
+    manager = driver.CorrDataManager(
         haso_config_file_path=str(wfs_config),
         wfc_config_file_path=str(wfc_config),
     )
     calibrated = 0
-    try:
-        corrector.connect(True)
+    with connected_corrector(driver, wfc_config) as corrector:
         corrector.move_to_absolute_positions(np.zeros(corrector.nb_actuators))
         manager.set_calibration_prefs(amplitude)
-        specifications = manager.get_specifications()
-        for index in range(specifications.nb_actuators):
-            preferences: Any = manager.get_actuator_prefs(index)
-            if preferences.validity != wkpy.E_ACTUATOR_CONDITIONS.VALID:
-                continue
-            push, pull = manager.get_calibration_commands(index)
+        for _, push, pull in calibration_commands(driver, manager):
             corrector.move_to_absolute_positions(push)
             time.sleep(settle_seconds)
             corrector.move_to_absolute_positions(pull)
             time.sleep(settle_seconds)
             calibrated += 1
-    finally:
-        corrector.disconnect()
     return calibrated
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        Configured parser.
-    """
+    """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wfs-config", type=Path)
     parser.add_argument("--wfc-config", type=Path)
@@ -143,17 +107,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         If physical operation is requested without both configuration files.
     """
     args = build_parser().parse_args(argv)
+    driver = None
     if args.simulate_actuators is not None:
-        commands = simulated_push_pull_commands(args.simulate_actuators, args.amplitude)
-        print(f"Generated {len(commands)} simulated actuator command pairs")
-        return 0
-    if args.wfs_config is None or args.wfc_config is None:
+        from opm_v2.simulation.wavekit import WaveKitDriver
+
+        driver = WaveKitDriver(actuator_count=args.simulate_actuators)
+    elif args.wfs_config is None or args.wfc_config is None:
         raise SystemExit("--wfs-config and --wfc-config are required for hardware use")
     calibrated = run_hardware_calibration(
         args.wfs_config,
         args.wfc_config,
         amplitude=args.amplitude,
-        settle_seconds=args.settle_seconds,
+        settle_seconds=0.0 if driver is not None else args.settle_seconds,
+        driver=driver,
     )
     print(f"Calibrated {calibrated} actuators")
     return 0

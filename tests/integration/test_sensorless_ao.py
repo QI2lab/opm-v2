@@ -1,438 +1,357 @@
-"""Integrate sensorless-AO configuration, MMCore, and grid dispatch."""
+"""Integrate sensorless AO with real device commands and simulated optics."""
 
-from __future__ import annotations
-
-from types import SimpleNamespace
-from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, call
+import json
+from unittest.mock import DEFAULT, MagicMock
 
 import numpy as np
 import pytest
+from tests._fixtures import ao_settings, measure_ao_grid
+from tests._specimen import grid_phantom, set_grid_aberration
 
 from opm_v2.engine.opm_custom_events import create_ao_grid_event
+from opm_v2.hardware.camera import INTERNAL_TRIGGER_PROPERTIES
 from opm_v2.utils import sensorless_ao
-from opm_v2.utils.position_tools import ao_grid_positions, nearest_ao_grid_indices
-
-if TYPE_CHECKING:
-    from pymmcore_plus import CMMCorePlus
+from opm_v2.utils.ao_policy import PREVIOUS_AO, PREVIOUS_Z, USE_START
+from opm_v2.utils.position_tools import plan_ao_grid, tile_footprints_um
 
 
-def _camera_with_transient_snap_failure(image: np.ndarray) -> MagicMock:
-    mmc = MagicMock()
-    mmc.getCameraDevice.return_value = "OrcaFusionBT"
-    mmc.isSequenceRunning.return_value = True
-    mmc.hasProperty.return_value = True
-    mmc.getAllowedPropertyValues.side_effect = lambda _camera, prop: {
-        "Trigger": ("NORMAL", "START"),
-        "TriggerPolarity": ("POSITIVE", "NEGATIVE"),
-        "TRIGGER SOURCE": ("INTERNAL", "EXTERNAL"),
-    }[prop]
-    mmc.snap.side_effect = [RuntimeError("Unknown error in the device"), image]
-    return mmc
+@pytest.fixture
+def projection_microscope(mock_instrument, mock_microscope, opm_config_factory):
+    """Arm the real projection waveform and a native demo camera."""
+    controller = mock_instrument(
+        opm_config_factory(mode="projection", camera_shape=(32, 16))
+    )
+    devices = mock_microscope(controller)
+    core, daq = devices.core, devices.daq
+    x, y = map(int, devices.spot_center)
+    core.setROI(x - 16, y - 8, 32, 16)
+    core.setExposure(10)
+    core.setProperty(*devices.laser_keys[1], 25)
+    daq.set_acquisition_params(
+        scan_type="projection",
+        channel_states=[False, True, False, False, False],
+        image_mirror_range_um=8,
+        exposure_ms=10,
+    )
+    daq.prepare_waveforms()
+    daq.start_waveform_playback()
+    yield devices
+    devices.drivers.daq.failure = None
 
 
-def test_ao_snap_recovery_preserves_projection_waveform() -> None:
-    """Reset the camera and retry without replacing projection with a 2D scan."""
-    expected = np.arange(12, dtype=np.uint16).reshape(3, 4)
-    mmc = _camera_with_transient_snap_failure(expected)
-    daq = MagicMock(scan_type="projection")
-    daq.programmed.return_value = True
-    daq.running.return_value = True
+def _fail_snaps(monkeypatch, devices, *outcomes):
+    """Inject adapter errors; DEFAULT performs the real optical exposure."""
+    core = devices.core
+    snap = MagicMock(wraps=core._do_snap_image, side_effect=outcomes)
+    monkeypatch.setattr(core, "_do_snap_image", snap)
+    return snap
 
-    image = sensorless_ao._snap_ao_image(mmc, daq)
 
-    np.testing.assert_array_equal(image, expected)
-    assert mmc.snap.call_count == 2
-    mmc.stopSequenceAcquisition.assert_called_once_with()
-    assert mmc.setProperty.call_args_list == [
-        call("OrcaFusionBT", "Trigger", "NORMAL"),
-        call("OrcaFusionBT", "TriggerPolarity", "POSITIVE"),
-        call("OrcaFusionBT", "TRIGGER SOURCE", "INTERNAL"),
+def test_stop_interrupts_averaged_measurement(projection_microscope):
+    devices = projection_microscope
+    with pytest.raises(sensorless_ao.AOCancelled):
+        sensorless_ao.acquire_metric_image(
+            devices.core,
+            "brightness",
+            50,
+            devices.daq,
+            stop_requested=lambda: len(devices.measurements) >= 3,
+        )
+    assert len(devices.measurements) == 3
+    assert all(state.clocked for state in devices.measurements)
+
+
+def test_ao_snap_recovery_preserves_projection_waveform(
+    projection_microscope, monkeypatch
+):
+    """Recover a failed camera snap without replacing projection with a 2D scan."""
+    devices = projection_microscope
+    core, daq, driver = devices.core, devices.daq, devices.drivers.daq
+    core.setProperty(devices.camera, "Trigger", "START")
+    core.setProperty(devices.camera, "TriggerPolarity", "NEGATIVE")
+    core.setProperty(devices.camera, "TRIGGER SOURCE", "EXTERNAL")
+    core.startSequenceAcquisition(1000, 10, True)
+    assert core.isSequenceRunning()
+    snap = _fail_snaps(
+        monkeypatch, devices, RuntimeError("camera disconnected"), DEFAULT
+    )
+    tasks = list(driver.tasks)
+    waveform = daq.analog_waveform.copy()
+    first_command = len(devices.commands)
+
+    image = sensorless_ao._snap_ao_image(core, daq)
+
+    assert image.max() > 100 and snap.call_count == 2
+    assert not core.isSequenceRunning()
+    assert devices.commands[first_command:] == [
+        (devices.camera, prop, value) for prop, value in INTERNAL_TRIGGER_PROPERTIES
     ]
-    daq.stop_waveform_playback.assert_called_once_with()
-    daq.start_waveform_playback.assert_called_once_with()
-    daq.clear_tasks.assert_not_called()
-    daq.generate_waveforms.assert_not_called()
+    assert driver.tasks == tasks
+    assert daq.running() and daq.programmed()
+    (state,) = devices.measurements
+    assert state.clocked
+    np.testing.assert_array_equal(state.clock.galvos, waveform[:-1])
     assert daq.scan_type == "projection"
 
 
-def test_ao_snap_recovery_rebuilds_invalid_projection_tasks() -> None:
-    """Rebuild invalid tasks from the DAQ's retained projection parameters."""
-    mmc = _camera_with_transient_snap_failure(np.ones((2, 2), dtype=np.uint16))
-    daq = MagicMock(scan_type="projection")
-    daq.programmed.side_effect = (False, True)
-    daq.running.return_value = True
+def test_ao_snap_recovery_rebuilds_invalid_projection_tasks(
+    projection_microscope, monkeypatch
+):
+    devices = projection_microscope
+    daq, driver = devices.daq, devices.drivers.daq
+    snap = _fail_snaps(
+        monkeypatch, devices, RuntimeError("camera disconnected"), DEFAULT
+    )
+    old_tasks = list(driver.tasks)
+    waveform = daq.analog_waveform.copy()
+    driver.failure = ("TaskDI", "StopTask")
 
-    sensorless_ao._snap_ao_image(mmc, daq)
+    image = sensorless_ao._snap_ao_image(devices.core, daq)
 
-    daq.clear_tasks.assert_called_once_with()
-    daq.generate_waveforms.assert_called_once_with()
-    daq.program_daq_waveforms.assert_called_once_with()
-    daq.start_waveform_playback.assert_called_once_with()
+    assert image.max() > 100 and snap.call_count == 2
+    assert all(task.cleared for task in old_tasks)
+    assert len(driver.tasks) > len(old_tasks)
+    assert daq.running() and daq.programmed()
+    (state,) = devices.measurements
+    np.testing.assert_array_equal(state.clock.galvos, waveform[:-1])
     assert daq.scan_type == "projection"
 
 
-def test_ao_snap_propagates_after_one_failed_recovery() -> None:
-    """Bound recovery to one retry when the camera remains unavailable."""
-    mmc = _camera_with_transient_snap_failure(np.ones((2, 2), dtype=np.uint16))
-    mmc.snap.side_effect = [RuntimeError("first"), RuntimeError("second")]
-    daq = MagicMock(scan_type="projection")
-    daq.programmed.return_value = True
-    daq.running.return_value = True
-
+def test_ao_snap_propagates_after_one_failed_recovery(
+    projection_microscope, monkeypatch
+):
+    devices = projection_microscope
+    driver = devices.drivers.daq
+    snap = _fail_snaps(
+        monkeypatch, devices, RuntimeError("first"), RuntimeError("second")
+    )
+    starts = driver.commands.count(("TaskDI", "StartTask"))
     with pytest.raises(RuntimeError, match="after one recovery attempt"):
-        sensorless_ao._snap_ao_image(mmc, daq)
-
-    assert mmc.snap.call_count == 2
-    daq.start_waveform_playback.assert_called_once_with()
-
-
-def test_ao_grid_normalizes_integral_float_counts(
-    opm_config_factory,
-) -> None:
-    """Accept old GUI snapshots while emitting integer event counts."""
-    config = opm_config_factory(
-        mode="projection",
-        updates={
-            "acq_config": {
-                "AO": {
-                    "num_scan_positions": 2.0,
-                    "num_tile_positions": 3.0,
-                }
-            }
-        },
-    )
-
-    ao_data = create_ao_grid_event(config).action.data["AO"]
-
-    assert ao_data["num_scan_positions"] == 2
-    assert type(ao_data["num_scan_positions"]) is int
-    assert ao_data["num_tile_positions"] == 3
-    assert type(ao_data["num_tile_positions"]) is int
-
-
-def test_ao_grid_rejects_fractional_counts(opm_config_factory) -> None:
-    """Reject invalid counts before starting AO hardware work."""
-    config = opm_config_factory(
-        mode="projection",
-        updates={"acq_config": {"AO": {"num_scan_positions": 2.5}}},
-    )
-
-    with pytest.raises(ValueError, match="num_scan_positions"):
-        create_ao_grid_event(config)
+        sensorless_ao._snap_ao_image(devices.core, devices.daq)
+    assert snap.call_count == 2 and not devices.measurements
+    assert driver.commands.count(("TaskDI", "StartTask")) == starts + 1
 
 
 @pytest.mark.parametrize(
-    ("z_slope_x", "z_slope_y"),
-    (
-        (0.0, 0.0),
-        (0.1, 0.1),
-        (0.3, -0.2),
-    ),
-    ids=("flat", "positive-xy-tilt", "mixed-xy-tilt"),
+    "failure", [("TaskDO", "WriteDigitalLines"), ("TaskDO", "StartTask")]
 )
-def test_ao_grid_mapping_distributes_results_by_xy_region(
-    monkeypatch: pytest.MonkeyPatch,
-    workspace_tmp_path,
-    opm_config_factory,
-    demo_core: CMMCorePlus,
-    z_slope_x: float,
-    z_slope_y: float,
-) -> None:
-    """Execute AO optimization and distribute its results by lateral region."""
+def test_ao_snap_does_not_retry_after_failed_daq_rearm(
+    projection_microscope, monkeypatch, failure
+):
+    devices = projection_microscope
+    daq, driver = devices.daq, devices.drivers.daq
+    snap = _fail_snaps(
+        monkeypatch, devices, RuntimeError("camera disconnected"), DEFAULT
+    )
+    daq.clear_tasks()
+    driver.failure = failure
+    with pytest.raises(RuntimeError, match=r"Could not (program|start) DAQ") as error:
+        sensorless_ao._snap_ao_image(devices.core, daq)
+    assert isinstance(error.value.__cause__, driver.DAQmxFunctions.InvalidTaskError)
+    assert snap.call_count == 1 and not devices.measurements
+    assert not daq.running() and not daq.programmed()
+
+
+def test_ao_grid_passes_gui_integer_counts(opm_config_factory):
     config = opm_config_factory(
         mode="projection",
         updates={
-            "acq_config": {
-                "AO": {
-                    "num_scan_positions": 3,
-                    "num_tile_positions": 3,
-                }
-            }
+            "acq_config": {"AO": {"num_scan_positions": 2, "num_tile_positions": 3}}
         },
     )
-    ao_dict = create_ao_grid_event(config).action.data["AO"]["ao_dict"]
-    stage_positions = [
-        {
-            "x": x,
-            "y": y,
-            "z": 45.0 + z_slope_x * x + z_slope_y * y,
-        }
+    ao = create_ao_grid_event(
+        config, pixel_size_um=config["OPM"]["pixel_size_um"]
+    ).action.data["AO"]
+    assert ao["num_scan_positions"] == 2 and type(ao["num_scan_positions"]) is int
+    assert ao["num_tile_positions"] == 3 and type(ao["num_tile_positions"]) is int
+
+
+@pytest.mark.parametrize(
+    "z_slope_x,z_slope_y",
+    [(0, 0), (0.1, 0.1), (0.3, -0.2)],
+    ids=["flat", "positive-xy-tilt", "mixed-xy-tilt"],
+)
+@pytest.mark.parametrize(
+    "position_indices",
+    [list(range(9)), [12, 2, 8, 4, 10, 6, 0, 14, 16]],
+    ids=["contiguous", "noncontiguous"],
+)
+def test_ao_grid_mapping_distributes_results_by_xy_region(
+    mock_instrument,
+    mock_microscope,
+    workspace_tmp_path,
+    opm_config_factory,
+    z_slope_x,
+    z_slope_y,
+    position_indices,
+):
+    """Map genuine optical corrections onto only the intended global tile slots."""
+    ao = ao_settings("grid at start", USE_START)
+    ao.update(num_scan_positions=3, num_tile_positions=3, mode_delta=0.5)
+    controller = mock_instrument(
+        opm_config_factory(
+            mode="projection", camera_shape=(32, 16), updates={"acq_config": {"AO": ao}}
+        )
+    )
+    xyz = [
+        (x, y, 45 + z_slope_x * x + z_slope_y * y)
+        for y in (0.0, 1.0, 2.0)
+        for x in (0.0, 1.0, 2.0)
+    ]
+    controller.mmc.setZPosition(45)
+    controller.mmc.waitForSystem()
+    devices = mock_microscope(
+        controller, grid_phantom(xyz, controller.mmc.getZPosition())
+    )
+    set_grid_aberration(devices, xyz)
+    positions = [
+        dict(zip("xyz", (x, y, 45 + z_slope_x * x + z_slope_y * y), strict=True))
         for x in (0.0, 1.0, 2.0)
         for y in (0.0, 1.0, 2.0)
     ]
-    mirror = SimpleNamespace(
-        positions_modal_array=np.full((len(stage_positions), 2), -1.0),
-        positions_voltage_array=np.full((len(stage_positions), 3), -1.0),
-        current_coeffs=np.zeros(2),
-        current_voltage=np.zeros(3),
+    mirror = devices.mirror
+    mirror.n_positions = max(position_indices) + 2
+    before_modal, before_voltage = (
+        mirror.positions_modal_array.copy(),
+        mirror.positions_voltage_array.copy(),
     )
-    optimization_count = 0
-    optimization_acceptance: list[str] = []
-    optimization_start_states: list[str] = []
-    optimization_start_coefficients: list[np.ndarray | None] = []
-
-    def _record_optimization(**kwargs) -> bool:
-        nonlocal optimization_count
-        optimization_count += 1
-        optimization_acceptance.append(kwargs["mode_acceptance"])
-        optimization_start_states.append(kwargs["starting_mirror_state"])
-        starting_coefficients = kwargs["starting_mirror_coefficients"]
-        optimization_start_coefficients.append(
-            None
-            if starting_coefficients is None
-            else np.asarray(starting_coefficients).copy()
-        )
-        mirror.current_coeffs = np.asarray(
-            [optimization_count, -optimization_count],
-            dtype=float,
-        )
-        mirror.current_voltage = np.asarray(
-            [optimization_count, optimization_count + 0.1, optimization_count + 0.2],
-            dtype=float,
-        )
-        return True
-
-    monkeypatch.setattr(
-        sensorless_ao,
-        "CMMCorePlus",
-        SimpleNamespace(instance=lambda: demo_core),
-    )
-    monkeypatch.setattr(sensorless_ao.AOMirror, "instance", lambda: mirror)
-    monkeypatch.setattr(
-        sensorless_ao,
-        "run_ao_optimization",
-        _record_optimization,
-    )
-
-    completed = sensorless_ao.run_ao_grid_mapping(
-        ao_dict=ao_dict,
-        stage_positions=stage_positions,
-        position_indices=list(range(len(stage_positions))),
+    plan = plan_ao_grid(
+        positions,
+        position_indices=position_indices,
         num_tile_positions=3,
         num_scan_positions=3,
-        save_dir_path=workspace_tmp_path,
-        verbose=False,
+        grid_bounds_um={"x": [-0.5, 2.5], "y": [-0.5, 2.5]},
+        tile_bounds_um=tile_footprints_um(
+            positions, scan_displacements_um=0, camera_scan_extent_um=1, tile_width_um=1
+        ),
+        angle_deg=30,
+        camera_zstage_orientation="positive",
     )
-
-    ao_positions = ao_grid_positions(stage_positions, 3, 3)
-    expected_grid_indices = np.asarray([0, 3, 6, 1, 4, 7, 2, 5, 8])
-    expected_first_coefficients = expected_grid_indices.astype(float) + 1.0
-    assert completed
-    assert optimization_count == len(ao_positions)
-    assert optimization_acceptance == [
-        config["acq_config"]["AO"]["metric_acceptance"]
-    ] * len(ao_positions)
-    assert optimization_start_states == [ao_dict["mirror_state"]] * len(ao_positions)
-    np.testing.assert_allclose(
-        np.stack(optimization_start_coefficients),
-        np.zeros((len(ao_positions), 2)),
-    )
-    np.testing.assert_allclose(
-        mirror.positions_modal_array[:, 0],
-        expected_first_coefficients,
-    )
-    np.testing.assert_allclose(
-        mirror.positions_modal_array[:, 1],
-        -expected_first_coefficients,
-    )
-    np.testing.assert_allclose(
-        mirror.positions_voltage_array[:, 0],
-        expected_first_coefficients,
-    )
-    np.testing.assert_allclose(
-        mirror.positions_voltage_array[:, 1],
-        expected_first_coefficients + 0.1,
-    )
-    np.testing.assert_allclose(
-        mirror.positions_voltage_array[:, 2],
-        expected_first_coefficients + 0.2,
-    )
+    output = workspace_tmp_path / "grid"
+    results, voltages = measure_ao_grid(controller, devices, plan, output)
+    coeffs = np.stack([result["optimal_coeffs"][-1] for result in results])
+    assert len(coeffs) == 9 and np.ptp(coeffs[:, 2]) > 0.1
+    for result in results:
+        np.testing.assert_array_equal(
+            result["starting_coeffs"], np.zeros_like(coeffs[0])
+        )
+        assert result["metadata"]["mode_acceptance"] == ao["metric_acceptance"]
+    expected = np.asarray([0, 3, 6, 1, 4, 7, 2, 5, 8])
+    before_modal[position_indices] = coeffs[expected]
+    before_voltage[position_indices] = voltages[expected]
+    np.testing.assert_allclose(mirror.positions_modal_array, before_modal)
+    np.testing.assert_allclose(mirror.positions_voltage_array, before_voltage)
+    geometry = json.loads((output / "ao_grid_geometry.json").read_text())
+    assert geometry["position_indices"] == position_indices
+    assert geometry["tile_ao_indices"] == expected.tolist()
+    assert geometry["correction_scope"] == "entire_tile"
+    assert geometry["ao_positions"][0]["physical_stage_command_um"] == {
+        "x": 0.0,
+        "y": 0.0,
+        "z": 45.0,
+    }
+    for position in geometry["ao_positions"]:
+        assert position["stage_readback_um"] == pytest.approx(
+            position["physical_stage_command_um"], abs=0.1
+        )
 
 
-def test_ao_grid_inherits_matching_coarse_grid_point_from_previous_z(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("policy", [USE_START, PREVIOUS_AO, PREVIOUS_Z])
+def test_grid_uses_acquisition_correction_policy(
+    mock_instrument,
+    mock_microscope,
     workspace_tmp_path,
     opm_config_factory,
-    demo_core: CMMCorePlus,
-) -> None:
-    """Initialize each later-Z AO point from the same coarse-grid XY point."""
-    config = opm_config_factory(
-        mode="projection",
-        updates={
-            "acq_config": {
-                "AO": {
-                    "mirror_state": "last optimized",
-                    "num_scan_positions": 2,
-                    "num_tile_positions": 2,
-                }
-            }
-        },
+    policy,
+):
+    """Use measured coarse-grid results across layers and timepoints, including ties."""
+    ao = ao_settings("grid at timepoints", policy)
+    ao.update(
+        starting_correction="last optimized",
+        num_scan_positions=2,
+        num_tile_positions=2,
+        mode_delta=0.5,
     )
-    ao_dict = create_ao_grid_event(config).action.data["AO"]["ao_dict"]
-    stage_positions = [
+    controller = mock_instrument(
+        opm_config_factory(
+            mode="projection", camera_shape=(32, 16), updates={"acq_config": {"AO": ao}}
+        )
+    )
+    # Twenty imaging tiles per depth; only four AO measurements. The central
+    # X tile equally overlaps both cells and must use the first cell.
+    positions = [
         {"x": x, "y": y, "z": 40.0}
         for x in (0.0, 10.0, 20.0, 30.0, 40.0)
         for y in (0.0, 10.0, 20.0, 30.0)
     ]
-    acquisition_grid_size = len(stage_positions)
-    mirror = SimpleNamespace(
-        positions_modal_array=np.zeros((2 * acquisition_grid_size, 2)),
-        positions_voltage_array=np.zeros((2 * acquisition_grid_size, 3)),
-        current_coeffs=np.zeros(2),
-        current_voltage=np.zeros(3),
-        optimized_modal_coeffs=np.asarray([9.0, -9.0]),
+    n_tiles = len(positions)
+    xyz = [(x, y, z) for z in (40.0, 50.0) for y in (5.0, 25.0) for x in (7.5, 32.5)]
+    controller.mmc.setZPosition(40)
+    controller.mmc.waitForSystem()
+    devices = mock_microscope(
+        controller, grid_phantom(xyz, controller.mmc.getZPosition())
     )
-    starts: list[np.ndarray | None] = []
-    optimization_count = 0
-
-    def _record_optimization(**kwargs) -> bool:
-        nonlocal optimization_count
-        starting_coefficients = kwargs["starting_mirror_coefficients"]
-        starts.append(
-            None
-            if starting_coefficients is None
-            else np.asarray(starting_coefficients).copy()
+    set_grid_aberration(devices, xyz)
+    mirror = devices.mirror
+    mirror.n_positions = 2 * n_tiles
+    seed = np.zeros_like(mirror.current_coeffs)
+    seed[2] = -0.1
+    assert mirror.set_modal_coefficients(seed)
+    mirror.update_optimized_array()
+    plans = [
+        plan_ao_grid(
+            [{**p, "z": z} for p in positions],
+            position_indices=list(range(i * n_tiles, (i + 1) * n_tiles)),
+            num_tile_positions=2,
+            num_scan_positions=2,
+            grid_bounds_um={"x": [-5.0, 45.0], "y": [-5.0, 35.0]},
+            tile_bounds_um=tile_footprints_um(
+                positions,
+                scan_displacements_um=0,
+                camera_scan_extent_um=10,
+                tile_width_um=10,
+            ),
+            angle_deg=30,
+            camera_zstage_orientation="positive",
         )
-        optimization_count += 1
-        mirror.current_coeffs = np.asarray(
-            [optimization_count, -optimization_count], dtype=float
-        )
-        mirror.current_voltage = np.asarray(
-            [optimization_count, optimization_count + 0.1, optimization_count + 0.2],
-            dtype=float,
-        )
-        return True
-
-    monkeypatch.setattr(
-        sensorless_ao,
-        "CMMCorePlus",
-        SimpleNamespace(instance=lambda: demo_core),
-    )
-    monkeypatch.setattr(sensorless_ao.AOMirror, "instance", lambda: mirror)
-    monkeypatch.setattr(sensorless_ao, "run_ao_optimization", _record_optimization)
-    z0_dir = workspace_tmp_path / "z0"
-    z1_dir = workspace_tmp_path / "z1"
-    z0_dir.mkdir()
-    z1_dir.mkdir()
-
-    z0_result = sensorless_ao.run_ao_grid_mapping(
-        ao_dict=ao_dict,
-        stage_positions=stage_positions,
-        position_indices=list(range(acquisition_grid_size)),
-        num_tile_positions=2,
-        num_scan_positions=2,
-        save_dir_path=z0_dir,
-        verbose=False,
-    )
-    z1_result = sensorless_ao.run_ao_grid_mapping(
-        ao_dict=ao_dict,
-        stage_positions=[{**position, "z": 50.0} for position in stage_positions],
-        position_indices=list(range(acquisition_grid_size, 2 * acquisition_grid_size)),
-        previous_grid_coefficients=z0_result.modal_coefficients,
-        previous_grid_reference_state=z0_result.reference_state,
-        num_tile_positions=2,
-        num_scan_positions=2,
-        save_dir_path=z1_dir,
-        verbose=False,
-    )
-
-    coarse_grid_size = len(z0_result.modal_coefficients)
-    assert coarse_grid_size == 4
-    assert coarse_grid_size < acquisition_grid_size
-    np.testing.assert_allclose(
-        np.stack(starts[:coarse_grid_size]),
-        np.tile(np.asarray([9.0, -9.0]), (coarse_grid_size, 1)),
-    )
-    np.testing.assert_allclose(
-        np.stack(starts[coarse_grid_size:]),
-        z0_result.modal_coefficients,
-    )
-    coarse_positions = ao_grid_positions(stage_positions, 2, 2)
-    acquisition_to_ao = nearest_ao_grid_indices(stage_positions, coarse_positions)
-    np.testing.assert_allclose(
-        mirror.positions_modal_array[:acquisition_grid_size],
-        z0_result.modal_coefficients[acquisition_to_ao],
-    )
-    np.testing.assert_allclose(
-        mirror.positions_modal_array[acquisition_grid_size:],
-        z1_result.modal_coefficients[acquisition_to_ao],
-    )
-
-
-@pytest.mark.parametrize(
-    "policy",
-    [
-        "use starting correction",
-        "previous AO result",
-        "corresponding position in previous Z layer",
-    ],
-)
-def test_grid_uses_acquisition_correction_policy(
-    monkeypatch,
-    workspace_tmp_path,
-    opm_config_factory,
-    demo_core,
-    policy,
-):
-    """Use the same policy within a grid, across layers, and across timepoints."""
-    from opm_v2.utils.ao_policy import PREVIOUS_AO, PREVIOUS_Z, AOCorrectionHistory
-
-    config = opm_config_factory(
-        mode="projection",
-        updates={
-            "acq_config": {
-                "AO": {
-                    "starting_correction": "system flat",
-                    "sequential_correction": policy,
-                }
-            }
-        },
-    )
-    ao_dict = create_ao_grid_event(config).action.data["AO"]["ao_dict"]
-    mirror = SimpleNamespace(
-        current_coeffs=np.zeros(2),
-        current_voltage=np.zeros(3),
-        positions_modal_array=np.zeros((4, 2)),
-        positions_voltage_array=np.zeros((4, 3)),
-    )
-    history = AOCorrectionHistory(mirror, ao_dict)
-    starts = []
-
-    def optimize(**kwargs):
-        starts.append(kwargs["starting_mirror_coefficients"].copy())
-        mirror.current_coeffs = np.full(2, len(starts), dtype=float)
-        mirror.current_voltage = np.full(3, len(starts), dtype=float)
-        return True
-
-    monkeypatch.setattr(
-        sensorless_ao, "CMMCorePlus", SimpleNamespace(instance=lambda: demo_core)
-    )
-    monkeypatch.setattr(sensorless_ao.AOMirror, "instance", lambda: mirror)
-    monkeypatch.setattr(sensorless_ao, "run_ao_optimization", optimize)
-    for time_idx in range(2):
-        for z_idx in range(2):
-            output = workspace_tmp_path / f"t{time_idx}_z{z_idx}"
-            output.mkdir()
-            sensorless_ao.run_ao_grid_mapping(
-                ao_dict=ao_dict,
-                stage_positions=[
-                    {"x": x + z_idx, "y": 0, "z": z_idx * 10} for x in (0, 10)
-                ],
-                position_indices=[z_idx * 2, z_idx * 2 + 1],
-                num_scan_positions=2,
-                num_tile_positions=1,
-                save_dir_path=output,
-                correction_history=history,
-                time_idx=time_idx,
-                z_idx=z_idx,
-                verbose=False,
+        for i, z in enumerate((40.0, 50.0))
+    ]
+    expected = np.asarray([0, 0, 2, 2, 0, 0, 2, 2, 0, 0, 2, 2, 1, 1, 3, 3, 1, 1, 3, 3])
+    latest = seed
+    for t in range(2):
+        previous_layer = None
+        for z, plan in enumerate(plans):
+            before_modal, before_voltage = (
+                mirror.positions_modal_array.copy(),
+                mirror.positions_voltage_array.copy(),
             )
-    expected = (
-        list(range(8))
-        if policy == PREVIOUS_AO
-        else [0, 0, 1, 2, 0, 0, 5, 6]
-        if policy == PREVIOUS_Z
-        else [0] * 8
-    )
-    np.testing.assert_array_equal(np.asarray(starts)[:, 0], expected)
+            results, voltages = measure_ao_grid(
+                controller,
+                devices,
+                plan,
+                workspace_tmp_path / f"t{t}_z{z}",
+                time_idx=t,
+                z_idx=z,
+            )
+            coeffs = np.stack([result["optimal_coeffs"][-1] for result in results])
+            assert len(results) == 4
+            for i, result in enumerate(results):
+                initial = (
+                    latest
+                    if policy == PREVIOUS_AO
+                    else previous_layer[i]
+                    if policy == PREVIOUS_Z and z
+                    else seed
+                )
+                np.testing.assert_allclose(result["starting_coeffs"], initial)
+                metadata = result["metadata"]["initialization"]
+                assert metadata["sequential_correction"] == policy
+                assert metadata["starting_correction"] == "last optimized"
+                assert metadata["time_idx"] == t and metadata["z_idx"] == z
+                latest = coeffs[i]
+            indices = plan["position_indices"]
+            before_modal[indices] = coeffs[expected]
+            before_voltage[indices] = voltages[expected]
+            np.testing.assert_allclose(mirror.positions_modal_array, before_modal)
+            np.testing.assert_allclose(mirror.positions_voltage_array, before_voltage)
+            previous_layer = coeffs

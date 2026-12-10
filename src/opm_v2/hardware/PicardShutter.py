@@ -37,17 +37,7 @@ _instance_shutter = None
 
 
 class PicardShutter:
-    """Control a Picard shutter while retaining the process singleton.
-
-    Parameters
-    ----------
-    shutter_id : int or None
-        Physical shutter identifier.
-    verbose : bool
-        Whether to print driver status.
-    simulate : bool
-        Whether to use the in-memory backend.
-    """
+    """Control a Picard shutter while retaining the process singleton."""
 
     @classmethod
     def instance(cls) -> PicardShutter:
@@ -94,44 +84,46 @@ class PicardShutter:
         Raises
         ------
         RuntimeError
-            If the physical driver cannot be loaded.
+            If the physical driver or USB connection cannot be initialized.
         ValueError
             If physical mode is selected without a shutter identifier.
         """
         global _instance_shutter
         if _instance_shutter is not None:
             raise RuntimeError("PicardShutter is already initialized; use instance()")
-        _instance_shutter = self
-
         self.shutter_id = shutter_id
         self.verbose = verbose
-        self.simulate = simulate
         self.shutter: Any | None = None
         self.state = "Closed"
         self.is_connected = False
 
-        if self.simulate:
-            self.is_connected = True
-            return
-        _load_piusb()
-        if PiUsbNet is None:
-            raise RuntimeError(
-                "PiUsbNet could not be loaded. Install the Picard driver or "
-                "construct PicardShutter with simulate=True."
-            ) from _piusb_import_error
-        if shutter_id is None:
-            raise ValueError("shutter_id is required for a physical Picard shutter")
+        if simulate:
+            from opm_v2.simulation.peripherals import PicardDriver
+
+            self._driver = PicardDriver()
+        else:
+            _load_piusb()
+            if PiUsbNet is None:
+                raise RuntimeError(
+                    "PiUsbNet could not be loaded. Install the Picard driver or "
+                    "construct PicardShutter with simulate=True."
+                ) from _piusb_import_error
+            if shutter_id is None:
+                raise ValueError("shutter_id is required for a physical Picard shutter")
+            self._driver = PiUsbNet
 
         try:
-            self.shutter = PiUsbNet.Shutter()
+            self.shutter = self._driver.Shutter()
             self.shutter.StateChanged += self._shutter_state_changed
             self.shutter.Open(self.shutter_id)
             self.is_connected = bool(self.shutter.IsConnected)
-            if not self.is_connected and self.verbose:
-                print("Shutter not found")
-        except PiUsbNet.UsbDeviceException as exc:
-            if self.verbose:
-                print(f"PiUsbNet exception: {exc}")
+            if not self.is_connected:
+                raise RuntimeError(f"Picard shutter {shutter_id} is not connected")
+        except self._driver.UsbDeviceException as exc:
+            raise RuntimeError(
+                f"Could not connect to Picard shutter {shutter_id}"
+            ) from exc
+        _instance_shutter = self
 
     def _shutter_state_changed(self, _sender: Any, args: Any) -> None:
         """Store and optionally print a hardware state-change event.
@@ -146,10 +138,6 @@ class PicardShutter:
         self.state = str(args.State)
         if self.verbose:
             print(f"Shutter state: {args.State}")
-
-    def printShutterState(self) -> None:
-        """Print the current shutter state."""
-        print(self.state if self.simulate else self.shutter.State)
 
     def openShutter(self) -> None:
         """Open the shutter."""
@@ -170,32 +158,31 @@ class PicardShutter:
         Raises
         ------
         RuntimeError
-            If a physical shutter is not connected.
+            If a physical shutter is not connected or its USB command fails.
+        TimeoutError
+            If readback does not confirm the requested state.
         """
-        if self.simulate:
-            self.state = state
-            return
         if self.shutter is None:
             raise RuntimeError("Picard shutter is not connected")
 
-        new_state = getattr(PiUsbNet.ShutterState, state)
+        new_state = getattr(self._driver.ShutterState, state)
         try:
             self.shutter.State = new_state
-            start_time = time.time()
-            while self.shutter.State != new_state and time.time() - start_time < 10.0:
+            start_time = time.monotonic()
+            while (
+                self.shutter.State != new_state and time.monotonic() - start_time < 10.0
+            ):
                 time.sleep(1.0)
+            if self.shutter.State != new_state:
+                raise TimeoutError(f"Picard shutter state change timeout: {state}")
             self.state = state
-            if self.shutter.State != new_state and self.verbose:
-                print("Shutter change state timeout")
-        except PiUsbNet.UsbDeviceException as exc:
-            if self.verbose:
-                print(f"PiUsbNet exception: {exc}")
+        except self._driver.UsbDeviceException as exc:
+            raise RuntimeError(f"Picard shutter state change failed: {exc}") from exc
 
     def shutDown(self) -> None:
         """Close and release the shutter connection."""
         self.closeShutter()
         self.is_connected = False
         self.shutter = None
-        if not self.simulate:
-            time.sleep(0.1)
+        time.sleep(0.1)
         gc.collect()

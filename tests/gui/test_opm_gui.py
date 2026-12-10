@@ -3,64 +3,111 @@
 from __future__ import annotations
 
 import json
-from math import prod
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 from pymmcore_gui._qt.QtCore import Qt
-from pymmcore_gui._qt.QtWidgets import QComboBox, QDoubleSpinBox, QSpinBox
+from pymmcore_gui._qt.QtWidgets import QComboBox, QDoubleSpinBox, QFormLayout, QSpinBox
+from tests._fixtures import channel_widgets, wait_for_acquisition
+from tests._specimen import grid_phantom
+from useq import MDASequence
 
-from opm_v2._app import ConfigStore, OPMAppController, launch_opm_app
 from opm_v2._update_config_widget import OPMSettingsV2
-from opm_v2.engine.opm_custom_events import (
-    ACTION_AO_GRID,
-    ACTION_AO_OPTIMIZE,
-    ACTION_ASI_SETUP_SCAN,
-    ACTION_FLUIDICS,
-    ACTION_O2O3_AUTOFOCUS,
-)
-from opm_v2.engine.opm_engine import OPMEngineV2
-from opm_v2.utils.laser_modes import is_simultaneous
+
+
+def _select_combo(qtbot, combo, index):
+    """Select an option through the widget's keyboard event handler."""
+    combo.setFocus()
+    qtbot.keyClick(combo, Qt.Key.Key_Home)
+    for _ in range(index):
+        qtbot.keyClick(combo, Qt.Key.Key_Down)
+
+
+def _edit_number(qtbot, control, value):
+    """Commit typed input through the native spin box editor."""
+    control.setFocus()
+    control.lineEdit().selectAll()
+    qtbot.keyClicks(control.lineEdit(), str(value))
+    qtbot.keyClick(control.lineEdit(), Qt.Key.Key_Return)
+
+
+def test_initial_channel_power_sliders_match_saved_endpoints(
+    qtbot, workspace_tmp_path, opm_config_factory
+):
+    """Opening settings preserves the full slider range and saved laser powers."""
+    config = opm_config_factory(
+        mode="projection",
+        active_channels=(0, 1),
+        channel_powers=(0, 100),
+    )
+    path = opm_config_factory.write(config, workspace_tmp_path / "powers.json")
+    settings = OPMSettingsV2(path)
+    qtbot.addWidget(settings)
+
+    for channel, value in (("405", 0), ("488", 100)):
+        assert getattr(settings, f"sldr_{channel}_power").value() == value
+        assert getattr(settings, f"spbx_{channel}_power").value() == value
+    assert (
+        json.loads(path.read_text())["acq_config"]["DAQ"]["channel_powers"]
+        == (config["acq_config"]["DAQ"]["channel_powers"])
+    )
 
 
 @pytest.mark.parametrize("write_succeeds", [True, False])
 def test_projection_dispatch_commits_displayed_range(
+    mock_app,
+    mock_microscope,
     workspace_tmp_path,
     qtbot,
     opm_config_factory,
     monkeypatch,
     write_succeeds,
+    camera_frame_recorder,
+    read_tensorstore_array,
 ):
     """Starting MDA must use the displayed range, even with a stale snapshot."""
-    config_path = opm_config_factory.write(
-        opm_config_factory(mode="projection", scan_range_um=10),
-        workspace_tmp_path / "projection_range.json",
+    controller, config_path = mock_app(
+        opm_config_factory(mode="projection", scan_range_um=10)
     )
-    settings = OPMSettingsV2(config_path)
-    qtbot.addWidget(settings)
-    controller = object.__new__(OPMAppController)
-    controller.config_store = ConfigStore(config_path)
-    controller.config = controller.config_store.data
-    controller.opm_settings_widget = settings
-    controller.opm_engine = MagicMock()
-    controller._opm_scan_footprint_active = False
-    monkeypatch.setattr(settings, "_write_config", lambda: write_succeeds)
+    devices = mock_microscope(
+        controller, grid_phantom([(0, 0, 0)], controller.mmc.getZPosition())
+    )
+    settings = controller.opm_settings_widget
+    controller.mda_widget.setValue(MDASequence(stage_positions=[(0, 0, 0)]))
+    controller.mda_widget.save_info.setValue(workspace_tmp_path / "projection.ome.zarr")
+    if not write_succeeds:
+        write_text = Path.write_text
+
+        def refuse_config_write(path, *args, **kwargs):
+            if path == config_path:
+                raise OSError("configuration is read-only")
+            return write_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", refuse_config_write)
     settings.spbx_proj_image_range.setKeyboardTracking(False)
     settings.spbx_proj_image_range.lineEdit().setText("100")
     assert controller.config["acq_config"]["DAQ"]["scan_range_um"] == 10
-    planned = []
-
-    def capture_plan(optimize_now, mode, output):
-        planned.append((mode, controller.config["acq_config"]["DAQ"]["scan_range_um"]))
-        return None, None
-
-    monkeypatch.setattr(controller, "create_opm_events", capture_plan)
-    monkeypatch.setattr(controller, "timestamped_output_path", lambda path: path)
-    controller.custom_execute_mda(workspace_tmp_path / "projection.ome.zarr")
-    assert planned == [("projection", 100)]
+    with wait_for_acquisition(controller, qtbot):
+        # Dispatch without shifting keyboard focus away from the pending edit.
+        settings.run_button.click()
+    assert controller.mmc.mda.status.finish_reason.name == "COMPLETED"
+    assert controller.config["acq_config"]["DAQ"]["scan_range_um"] == 100
     assert settings.spbx_mirror_image_range.value() == 100
+    assert _read_config(config_path)["acq_config"]["DAQ"]["scan_range_um"] == (
+        100 if write_succeeds else 10
+    )
+    assert devices.frames
+    for frame in devices.frames:
+        np.testing.assert_allclose(
+            frame.clock.galvos[[0, -1], 0],
+            np.array([-50, 50]) * devices.daq.image_mirror_calibration,
+        )
+        assert frame.roi[3] == int(100 / controller.mmc.getPixelSizeUm())
+    camera_frame_recorder.assert_matches_dataset(
+        controller.data_handler.path, read_tensorstore_array
+    )
 
 
 def _read_config(path: Path) -> dict[str, Any]:
@@ -77,42 +124,6 @@ def _read_config(path: Path) -> dict[str, Any]:
         Parsed OPM configuration.
     """
     return json.loads(path.read_text())
-
-
-def _read_json_after_close(path: Path, qtbot) -> dict[str, Any]:
-    """Wait for a finalized JSON document to become readable on Windows.
-
-    Parameters
-    ----------
-    path : Path
-        JSON document written during ome-writers finalization.
-    qtbot : pytestqt.qtbot.QtBot
-        Qt test helper used to process queued finalization callbacks.
-
-    Returns
-    -------
-    dict[str, Any]
-        Parsed finalized JSON document.
-    """
-    documents: list[dict[str, Any]] = []
-
-    def json_is_available() -> bool:
-        """Attempt one non-blocking read of the finalized document.
-
-        Returns
-        -------
-        bool
-            Whether a complete JSON document was read.
-        """
-        try:
-            document = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return False
-        documents[:] = [document]
-        return True
-
-    qtbot.waitUntil(json_is_available, timeout=5000)
-    return documents[0]
 
 
 def _nested_value(config: dict[str, Any], keys: tuple[str, ...]) -> Any:
@@ -150,53 +161,6 @@ def _combo_items(combo: QComboBox) -> list[str]:
         Selectable values in display order.
     """
     return [combo.itemText(index) for index in range(combo.count())]
-
-
-def _channel_widgets(settings: OPMSettingsV2) -> list[tuple[Any, ...]]:
-    """Return each custom channel's slider, value, exposure, and state controls.
-
-    Parameters
-    ----------
-    settings : OPMSettingsV2
-        Custom OPM settings widget.
-
-    Returns
-    -------
-    list[tuple[Any, ...]]
-        Controls ordered according to the configuration channel arrays.
-    """
-    return [
-        (
-            settings.sldr_405_power,
-            settings.spbx_405_power,
-            settings.spbx_405_exp,
-            settings.chx_405_state,
-        ),
-        (
-            settings.sldr_488_power,
-            settings.spbx_488_power,
-            settings.spbx_488_exp,
-            settings.chx_488_state,
-        ),
-        (
-            settings.sldr_561_power,
-            settings.spbx_561_power,
-            settings.spbx_561_exp,
-            settings.chx_561_state,
-        ),
-        (
-            settings.sldr_638_power,
-            settings.spbx_638_power,
-            settings.spbx_638_exp,
-            settings.chx_638_state,
-        ),
-        (
-            settings.sldr_705_power,
-            settings.spbx_705_power,
-            settings.spbx_705_exp,
-            settings.chx_705_state,
-        ),
-    ]
 
 
 def test_picard_shutter_button_shows_and_emits_state(
@@ -300,9 +264,8 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
                 "o2o3_mode": "per timepoint",
                 "AO": {
                     "active_channel_id": "561nm",
-                    "channel_id": "561nm",
                     "ao_mode": "once at start",
-                    "mirror_state": "zeros",
+                    "starting_correction": "zeros",
                     "metric": "brightness",
                     "metric_acceptance": "accept all",
                     "modes_to_optimize": "high order first",
@@ -326,7 +289,7 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
     assert settings.cmbx_o2o3_mode.currentText() == "per timepoint"
     assert settings.cmbx_ao_active_channel.currentText() == "561nm"
     assert settings.cmbx_ao_mode.currentText() == "once at start"
-    assert settings.cmbx_ao_mirror.currentText() == "zeros"
+    assert settings.cmbx_ao_starting_correction.currentText() == "zeros"
     assert settings.cmbx_ao_metric.currentText() == "brightness"
     assert settings.cmbx_ao_accept.currentText() == "accept all"
     assert settings.cmbx_ao_modes.currentText() == "high order first"
@@ -337,6 +300,13 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
     assert settings.spbx_num_tile_positions.value() == 4
     assert settings.spbx_stage_image_range.value() == 321.0
     assert settings.spbx_scan_step_size.value() == 1.25
+    form = settings.layout_ao_main
+    fields = [
+        form.itemAt(row, QFormLayout.ItemRole.FieldRole).widget()
+        for row in range(form.rowCount())
+    ]
+    assert len(fields) == len(settings.widgets["AO"])
+    assert set(fields) == set(settings.widgets["AO"].values())
 
     persisted = _read_config(config_path)
     assert persisted["acq_config"]["DAQ"]["channel_states"] == [
@@ -420,14 +390,13 @@ def test_every_custom_combo_box_option_persists(
     )
     settings = OPMSettingsV2(config_path)
     qtbot.addWidget(settings)
+    settings.show()
 
     combo_specs = [
         (settings.cmbx_opm_mode, ("acq_config", "opm_mode"), str),
         (settings.cmbx_laser_mode, ("acq_config", "DAQ", "laser_mode"), str),
         (settings.cmbx_o2o3_mode, ("acq_config", "o2o3_mode"), str),
-        (settings.cmbx_fluidics_mode, ("acq_config", "fluidics"), str),
         (settings.cmbx_ao_mode, ("acq_config", "AO", "ao_mode"), str),
-        (settings.cmbx_ao_mirror, ("acq_config", "AO", "mirror_state"), str),
         (
             settings.cmbx_ao_starting_correction,
             ("acq_config", "AO", "starting_correction"),
@@ -468,12 +437,10 @@ def test_every_custom_combo_box_option_persists(
     } == {
         "cmbx_opm_mode",
         "cmbx_o2o3_mode",
-        "cmbx_fluidics_mode",
         "cmbx_laser_blanking",
         "cmbx_laser_mode",
         "cmbx_ao_active_channel",
         "cmbx_ao_mode",
-        "cmbx_ao_mirror",
         "cmbx_ao_starting_correction",
         "cmbx_ao_sequential_correction",
         "cmbx_ao_metric",
@@ -484,14 +451,13 @@ def test_every_custom_combo_box_option_persists(
     }
     for combo, config_keys, transform in combo_specs:
         for index, option in enumerate(_combo_items(combo)):
-            combo.setCurrentIndex(index)
+            _select_combo(qtbot, combo, index)
             assert _nested_value(_read_config(config_path), config_keys) == transform(
                 option
             )
 
-    settings.cmbx_fluidics_mode.setCurrentText("none")
     for index, option in enumerate(_combo_items(settings.cmbx_laser_blanking)):
-        settings.cmbx_laser_blanking.setCurrentIndex(index)
+        _select_combo(qtbot, settings.cmbx_laser_blanking, index)
         persisted = _read_config(config_path)
         assert persisted["acq_config"]["DAQ"]["laser_blanking"] is (option == "on")
 
@@ -506,6 +472,9 @@ def test_every_custom_numeric_channel_and_boolean_control_persists(
     )
     settings = OPMSettingsV2(config_path)
     qtbot.addWidget(settings)
+    settings.show()
+    settings.cmbx_ao_mode.setCurrentText("optimize now")
+    settings.cmbx_ao_daq_mode.setCurrentText("2d")
 
     numeric_specs = {
         "spbx_active_channel_power": ("acq_config", "AO", "active_channel_power"),
@@ -577,7 +546,7 @@ def test_every_custom_numeric_channel_and_boolean_control_persists(
     for widget_name, config_keys in numeric_specs.items():
         control = getattr(settings, widget_name)
         for value in (control.minimum(), control.maximum()):
-            control.setValue(value)
+            _edit_number(qtbot, control, value)
             scale = control.property("config_scale") or 1.0
             persisted_value = _nested_value(_read_config(config_path), config_keys)
             assert persisted_value == control.value() * scale
@@ -595,10 +564,13 @@ def test_every_custom_numeric_channel_and_boolean_control_persists(
     } == expected_slider_names
 
     for channel_index, (slider, power, exposure, checkbox) in enumerate(
-        _channel_widgets(settings)
+        channel_widgets(settings)
     ):
-        for value in (slider.minimum(), slider.maximum()):
-            slider.setValue(value)
+        for key, value in (
+            (Qt.Key.Key_Home, slider.minimum()),
+            (Qt.Key.Key_End, slider.maximum()),
+        ):
+            qtbot.keyClick(slider, key)
             persisted = _read_config(config_path)["acq_config"]["DAQ"]
             assert power.value() == value
             assert persisted["channel_powers"][channel_index] == value
@@ -607,339 +579,17 @@ def test_every_custom_numeric_channel_and_boolean_control_persists(
             (exposure, "channel_exposures_ms"),
         ):
             for value in (control.minimum(), control.maximum()):
-                control.setValue(value)
+                _edit_number(qtbot, control, value)
                 persisted = _read_config(config_path)["acq_config"]["DAQ"]
                 assert persisted[config_key][channel_index] == control.value()
-        power.setValue(37.25)
+        _edit_number(qtbot, power, 37.25)
         persisted = _read_config(config_path)["acq_config"]["DAQ"]
         assert slider.value() == 37
         assert power.value() == 37.25
         assert persisted["channel_powers"][channel_index] == 37.25
         for checked in (False, True):
-            checkbox.setChecked(checked)
+            qtbot.mouseClick(checkbox, Qt.MouseButton.LeftButton)
+            if checkbox.isChecked() != checked:
+                qtbot.mouseClick(checkbox, Qt.MouseButton.LeftButton)
             persisted = _read_config(config_path)["acq_config"]["DAQ"]
             assert persisted["channel_states"][channel_index] is checked
-
-
-def run_custom_gui_selection_reaches_engine_and_tensorstore(
-    gui_integration_scenario,
-    demo_core,
-    workspace_tmp_path,
-    qtbot,
-    offline_icons,
-    opm_config_factory,
-    read_tensorstore_array,
-    camera_frame_recorder,
-    opm_config_from_scenario,
-    sequence_for_scenario,
-) -> None:
-    """Run one configured OPM mode and its options through persisted pixels."""
-    scenario = gui_integration_scenario
-    mode = scenario["mode"]
-    ao_options = scenario["ao_options"]
-    simultaneous = is_simultaneous(scenario.get("laser_mode"))
-    config = opm_config_from_scenario(scenario)
-    config_path = opm_config_factory.write(
-        config, workspace_tmp_path / f"{scenario['name']}_gui.json"
-    )
-
-    with pytest.warns(RuntimeWarning, match="not MMQApplication"):
-        window = launch_opm_app(
-            config_path=config_path,
-            mm_config=False,
-            mmcore=demo_core,
-            exec_app=False,
-            simulate_hardware=True,
-        )
-    qtbot.addWidget(window)
-    started_events = []
-    demo_core.mda.events.eventStarted.connect(started_events.append)
-
-    try:
-        qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
-        controller = window.opm_controller
-        settings = controller.opm_settings_widget
-        # Keep GUI-to-storage scenarios deterministic with DemoCamera.  The
-        # camera-start/ASI-start hardware-sequence hook has an isolated engine
-        # test; DemoCamera intermittently returns 13/14 stage-sequence frames.
-        controller.opm_engine.use_hardware_sequencing = False
-
-        alternate_mode = "mirror" if mode == "stage" else "stage"
-        settings.cmbx_opm_mode.setCurrentText(alternate_mode)
-        settings.cmbx_opm_mode.setCurrentText(mode)
-        combo_values = {
-            settings.cmbx_laser_mode: scenario.get("laser_mode", "interleaved"),
-            settings.cmbx_o2o3_mode: scenario["o2o3_mode"],
-            settings.cmbx_fluidics_mode: scenario["fluidics"],
-            settings.cmbx_ao_mode: scenario["ao_mode"],
-            settings.cmbx_ao_starting_correction: ao_options["starting_correction"],
-            settings.cmbx_ao_sequential_correction: ao_options["sequential_correction"],
-            settings.cmbx_ao_metric: ao_options["metric"],
-            settings.cmbx_ao_accept: ao_options["metric_acceptance"],
-            settings.cmbx_ao_modes: ao_options["modes_to_optimize"],
-            settings.cmbx_ao_daq_mode: ao_options["daq_mode"],
-            settings.cmbx_ao_active_channel: ao_options["active_channel_id"],
-            settings.cmbx_ao_camera_mode: ao_options["lightsheet_mode"],
-        }
-        for combo, value in combo_values.items():
-            alternate_index = (combo.findText(value) + 1) % combo.count()
-            combo.setCurrentIndex(alternate_index)
-            combo.setCurrentText(value)
-        settings.cmbx_laser_blanking.setCurrentText(
-            "on" if scenario["laser_blanking"] else "off"
-        )
-        settings.spbx_mirror_image_range.setValue(
-            scenario["scan_range_um"] + scenario["scan_axis_step_um"]
-        )
-        settings.spbx_mirror_image_range.setValue(scenario["scan_range_um"])
-        settings.spbx_scan_step_size.setValue(
-            max(settings.spbx_scan_step_size.minimum(), 1.0)
-        )
-        settings.spbx_scan_step_size.setValue(scenario["scan_axis_step_um"])
-
-        expected_states = [False] * len(config["OPM"]["channel_ids"])
-        expected_powers = [0.0] * len(expected_states)
-        expected_exposures = [0.0] * len(expected_states)
-        configured_channels = dict(
-            zip(
-                scenario["active_channels"],
-                zip(
-                    scenario["channel_powers"],
-                    scenario["channel_exposures_ms"],
-                    strict=True,
-                ),
-                strict=True,
-            )
-        )
-        for channel_index, (_, power, exposure, checkbox) in enumerate(
-            _channel_widgets(settings)
-        ):
-            checkbox.setChecked(False)
-            power.setValue(0.0)
-            exposure.setValue(0.0)
-            if channel_index in configured_channels:
-                channel_power, channel_exposure = configured_channels[channel_index]
-                power.setValue(channel_power)
-                exposure.setValue(channel_exposure)
-                checkbox.setChecked(True)
-                expected_states[channel_index] = True
-                expected_powers[channel_index] = channel_power
-                expected_exposures[channel_index] = channel_exposure
-
-        settings.spbx_roi_crop_x.setValue(scenario["camera_shape"][0])
-        settings.spbx_roi_crop_y.setValue(scenario["camera_shape"][1])
-        settings.spbx_excess_start_frames.setValue(
-            scenario.get("excess_start_frames", 0)
-        )
-        settings.spbx_excess_end_frames.setValue(scenario.get("excess_end_frames", 0))
-
-        persisted = _read_config(config_path)
-        assert persisted["acq_config"]["opm_mode"] == mode
-        assert persisted["acq_config"]["DAQ"]["laser_mode"] == scenario.get(
-            "laser_mode", "interleaved"
-        )
-        assert (
-            persisted["acq_config"]["DAQ"]["scan_range_um"] == scenario["scan_range_um"]
-        )
-        assert (
-            persisted["acq_config"]["DAQ"]["scan_axis_step_um"]
-            == scenario["scan_axis_step_um"]
-        )
-        assert persisted["acq_config"]["DAQ"]["channel_states"] == expected_states
-        assert persisted["acq_config"]["DAQ"]["channel_powers"] == expected_powers
-        assert (
-            persisted["acq_config"]["DAQ"]["channel_exposures_ms"] == expected_exposures
-        )
-        assert (
-            persisted["acq_config"]["camera_roi"]["crop_x"]
-            == scenario["camera_shape"][0]
-        )
-        assert (
-            persisted["acq_config"]["camera_roi"]["crop_y"]
-            == scenario["camera_shape"][1]
-        )
-        assert persisted["acq_config"]["o2o3_mode"] == scenario["o2o3_mode"]
-        assert persisted["acq_config"]["fluidics"] == scenario["fluidics"]
-        for option, value in {
-            "ao_mode": scenario["ao_mode"],
-            **ao_options,
-        }.items():
-            assert persisted["acq_config"]["AO"][option] == value
-
-        sequence = sequence_for_scenario(scenario)
-        controller.mda_widget.value = lambda: sequence
-        requested_output = workspace_tmp_path / "data.zarr"
-        controller.confirm_fluidics_ready = lambda: True
-        controller.mda_widget.prepare_mda = lambda: requested_output
-        with qtbot.waitSignal(demo_core.mda.events.sequenceFinished, timeout=30000):
-            qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(
-            lambda: controller.data_handler.is_finalized,
-            timeout=5000,
-        )
-
-        matches = list(
-            workspace_tmp_path.glob(
-                f"*_{requested_output.stem}/{requested_output.name}"
-            )
-        )
-        assert len(matches) == 1
-        output = matches[0]
-        stored_array = read_tensorstore_array(output / "0")
-        assert tuple(stored_array.shape) == tuple(scenario["expected_shape"])
-        assert isinstance(demo_core.mda.engine, OPMEngineV2)
-
-        root_metadata = _read_json_after_close(output / "zarr.json", qtbot)
-        opm_metadata = root_metadata["attributes"]["opm_v2"]
-        assert (
-            opm_metadata["acquisition_order"] == scenario["expected_acquisition_order"]
-        )
-        storage_axes = [
-            axis["name"]
-            for axis in root_metadata["attributes"]["ome"]["multiscales"][0]["axes"]
-            if axis["name"] not in {"y", "x"}
-        ]
-        qtbot.waitUntil(
-            lambda: len(camera_frame_recorder.frames) == prod(stored_array.shape[:-2]),
-            timeout=5000,
-        )
-        camera_frame_recorder.assert_matches_store(stored_array, storage_axes)
-        stored_frames = root_metadata["attributes"]["ome_writers"]["frame_metadata"]
-        assert stored_frames
-        assert len(stored_frames) == len(camera_frame_recorder.frames)
-        if mode == "mirror":
-            arrival_order = [
-                tuple(event.index.get(axis, 0) for axis in ("t", "p", "z", "c"))
-                for event in camera_frame_recorder.events
-            ]
-            assert arrival_order == sorted(arrival_order)
-        stored_config = opm_metadata["configuration"]
-        assert stored_config["acq_config"] == controller.config["acq_config"]
-        if simultaneous:
-            assert all(
-                frame["event_metadata"]["DAQ"]["laser_mode"] == "simultaneous 488/637"
-                for frame in stored_frames
-            )
-            daq_events = [
-                event
-                for event in started_events
-                if getattr(event.action, "name", None) == "DAQ"
-            ]
-            assert daq_events
-            assert all(
-                event.action.data["DAQ"]["laser_mode"] == "simultaneous 488/637"
-                for event in daq_events
-            )
-        expected_policies = {
-            key: ao_options[key]
-            for key in ("starting_correction", "sequential_correction")
-        }
-        for key, expected in expected_policies.items():
-            assert stored_config["acq_config"]["AO"][key] == expected
-        # Verify the GUI selections reached actual dispatched AO actions, as well
-        # as the persisted acquisition config. Demo mode skips mirror optimization;
-        # coefficient inheritance is exercised by test_ao_initialization and
-        # test_sensorless_ao with real engine/optimizer boundaries.
-        ao_payloads = []
-        for event in started_events:
-            action = event.action
-            if getattr(action, "name", None) == ACTION_AO_OPTIMIZE:
-                ao_payloads.append(action.data["AO"])
-            elif getattr(action, "name", None) == ACTION_AO_GRID:
-                ao_payloads.append(action.data["AO"]["ao_dict"])
-        if scenario["ao_mode"] != "none":
-            assert ao_payloads
-        for payload in ao_payloads:
-            for key, expected in expected_policies.items():
-                assert payload[key] == expected
-        assert {frame["event_metadata"]["DAQ"]["mode"] for frame in stored_frames} == {
-            scenario["expected_daq_mode"]
-        }
-        assert all(
-            frame["event_metadata"]["DAQ"]["channel_states"] == expected_states
-            for frame in stored_frames
-        )
-        if mode == "stage":
-            stage_speed_mm_s = demo_core.mda.engine.simulated_asi_state[
-                "scan_axis_speed_mm_s"
-            ]
-            actual_exposure_ms = (
-                scenario["scan_axis_step_um"]
-                / 1000
-                / stage_speed_mm_s
-                / (1 if simultaneous else sum(expected_states))
-                * 1000
-            )
-            stored_exposures = [actual_exposure_ms] * len(expected_states)
-        else:
-            stored_exposures = expected_exposures
-        assert all(
-            frame["event_metadata"]["DAQ"]["exposure_channels_ms"] == stored_exposures
-            for frame in stored_frames
-        )
-        assert all(
-            frame["event_metadata"]["DAQ"]["laser_powers"] == expected_powers
-            for frame in stored_frames
-        )
-        assert {
-            frame["event_metadata"]["DAQ"]["blanking"] for frame in stored_frames
-        } == {scenario["laser_blanking"] or scenario["fluidics"] != "none"}
-        assert {
-            frame["event_metadata"]["DAQ"]["current_channel"] for frame in stored_frames
-        } == (
-            {"488 + 637"}
-            if simultaneous
-            else {
-                config["OPM"]["channel_ids"][channel]
-                for channel in scenario["active_channels"]
-            }
-        )
-        assert {
-            frame["event_metadata"]["Camera"]["exposure_ms"] for frame in stored_frames
-        } == (
-            {actual_exposure_ms}
-            if mode == "stage"
-            else set(scenario["channel_exposures_ms"])
-        )
-        assert all(
-            frame["event_metadata"]["Camera"]["camera_crop_x"]
-            == scenario["camera_shape"][0]
-            for frame in stored_frames
-        )
-        expected_crop_y = (
-            int(scenario["scan_range_um"] / round(demo_core.getPixelSizeUm(), 3))
-            if mode == "projection"
-            else scenario["camera_shape"][1]
-        )
-        assert all(
-            frame["event_metadata"]["Camera"]["camera_crop_y"] == expected_crop_y
-            for frame in stored_frames
-        )
-        actions = controller.opm_engine.simulated_custom_actions
-        if mode == "stage":
-            assert ACTION_ASI_SETUP_SCAN in actions
-            # This deterministic GUI/storage test disables camera hardware
-            # sequencing, so setup/teardown keeps the simulated ASI state idle.
-            assert controller.opm_engine.simulated_asi_transitions == ["Idle"]
-            assert {
-                frame["event_metadata"]["OPM"]["excess_scan_start_positions"]
-                for frame in stored_frames
-            } == {scenario.get("excess_start_frames", 0)}
-            assert {
-                frame["event_metadata"]["OPM"]["excess_scan_end_positions"]
-                for frame in stored_frames
-            } == {scenario.get("excess_end_frames", 0)}
-        else:
-            assert ACTION_ASI_SETUP_SCAN not in actions
-            assert controller.opm_engine.simulated_asi_state == {}
-        if scenario["fluidics"] not in {"none", "1"}:
-            assert ACTION_FLUIDICS in actions
-        if scenario["o2o3_mode"] != "none":
-            assert ACTION_O2O3_AUTOFOCUS in actions
-        if "grid" in scenario["ao_mode"]:
-            assert ACTION_AO_GRID in actions
-        elif scenario["ao_mode"] != "none":
-            assert ACTION_AO_OPTIMIZE in actions
-    finally:
-        demo_core.mda.events.eventStarted.disconnect(started_events.append)
-        window.close()

@@ -1,380 +1,299 @@
-"""Exercise OPM acquisition failures through the real pymmcore-plus runner."""
-
-from __future__ import annotations
+"""Exercise camera failures and tile recovery through the real acquisition stack."""
 
 import json
 from threading import Event
-from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
-from pymmcore_plus.core._sequencing import SequencedEvent
-from pymmcore_plus.mda import MDAEngine, MDARunner
-from pymmcore_plus.mda._runner import FinishReason
-from useq import CustomAction, MDAEvent
+from pymmcore_gui._qt.QtCore import Qt
+from pymmcore_plus.core import SequencedEvent
+from tests._fixtures import (
+    CameraFrameRecorder,
+    run_saved_acquisition,
+    wait_for_acquisition,
+)
+from useq import GridFromEdges, MDASequence
 
-from opm_v2.engine.opm_custom_events import (
-    ACTION_DAQ,
-    ACTION_O2O3_AUTOFOCUS,
-    ACTION_STAGE_MOVE,
-    TILE_RETRY_ATTEMPT_METADATA_KEY,
-    create_daq_event,
-    create_o2o3_autofocus_event,
-    create_stage_event,
-)
-from opm_v2.engine.opm_engine import (
-    IncompleteHardwareSequenceError,
-    OPMEngineV2,
-)
+from opm_v2.engine.opm_custom_events import TILE_RETRY_ATTEMPT_METADATA_KEY
+from opm_v2.engine.opm_engine import IncompleteHardwareSequenceError
 from opm_v2.handlers.opm_data_handler import OpmDataHandler
 
 
-def _runner_engine(
-    demo_core,
+def _interrupt_camera_tiles(
+    core, monkeypatch, *, failure, persistent=False, received_frames=1
+):
+    """Shorten the native camera sequence or leave it waiting for a missing frame."""
+    start = core.startSequenceAcquisition
+    stop = core.stopSequenceAcquisition
+    running = core.isSequenceRunning
+    requests = []
+    stalled = False
+
+    def start_sequence(*args):
+        nonlocal stalled
+        requests.append(int(args[-3]))
+        interrupted = persistent or len(requests) == 1
+        if interrupted:
+            args = (*args[:-3], received_frames, *args[-2:])
+        start(*args)
+        stalled = interrupted and failure == "timeout"
+
+    def stop_sequence(*args):
+        nonlocal stalled
+        stalled = False
+        return stop(*args)
+
+    monkeypatch.setattr(core, "startSequenceAcquisition", start_sequence)
+    monkeypatch.setattr(core, "stopSequenceAcquisition", stop_sequence)
+    monkeypatch.setattr(
+        core, "isSequenceRunning", lambda *args: stalled or running(*args)
+    )
+    return requests
+
+
+@pytest.mark.parametrize("mode", ["mirror", "stage", "timelapse"])
+@pytest.mark.parametrize("persistent", [False, True], ids=["recover", "abort"])
+@pytest.mark.parametrize("failure", ["short", "timeout"])
+def test_incomplete_camera_tile_restarts_real_device_clock(
+    mode,
+    persistent,
+    failure,
+    mock_app,
+    mock_microscope,
     opm_config_factory,
-    simulated_acquisition_hardware,
     workspace_tmp_path,
-) -> OPMEngineV2:
-    """Build an OPM engine with real dispatch and deterministic hardware seams.
-
-    Returns
-    -------
-    OPMEngineV2
-        Engine using real OPM event dispatch and mocked device-facing methods.
-    """
-    config = opm_config_factory(
-        mode="stage",
-        active_channels=(0,),
-        channel_powers=(10.0,),
-        channel_exposures_ms=(10.0,),
-        camera_shape=(32, 16),
-    )
-    engine = OPMEngineV2(
-        demo_core,
-        workspace_tmp_path / "unused-config.json",
-        config=config,
-        simulate_hardware=True,
-    )
-    assert engine.opmDAQ is simulated_acquisition_hardware.daq
-    engine._tile_retry_prepare = MagicMock()
-    engine._tile_setup_events = {
-        ACTION_STAGE_MOVE: create_stage_event({"x": 100, "y": 200, "z": 30}),
-        ACTION_DAQ: MDAEvent(action=CustomAction(name=ACTION_DAQ, data={})),
-    }
-    engine._restart_hardware_tile = MagicMock()
-    return engine
-
-
-def _acquisition_events(
-    demo_core,
-) -> tuple[
-    MDAEvent,
-    MDAEvent,
-    SequencedEvent,
-    MDAEvent,
-    MDAEvent,
-]:
-    """Return a failed tile followed by the dangerous downstream commands.
-
-    Returns
-    -------
-    tuple
-        Initial stage/DAQ setup, hardware tile, next move, and autofocus event.
-    """
-    current_x, current_y = demo_core.getXYPosition()
-    current_z = demo_core.getZPosition()
-    initial_stage = create_stage_event({"x": current_x, "y": current_y, "z": current_z})
-    daq = create_daq_event(
-        mode="stage",
-        channel_states=(True, False, False, False, False),
-        channel_powers=(10.0, 0.0, 0.0, 0.0, 0.0),
-        channel_exposures_ms=(10.0, 10.0, 10.0, 10.0, 10.0),
-        camera_center=(256, 256),
-        camera_crop=(32, 16),
-    )
-    image_events = tuple(
-        MDAEvent(index={"p": 0, "z": plane, "c": 0}) for plane in range(3)
-    )
-    tile = SequencedEvent(events=image_events)
-    next_stage = create_stage_event(
-        {"x": current_x + 1, "y": current_y + 1, "z": current_z}
-    )
-    autofocus = create_o2o3_autofocus_event(
-        exposure_ms=10,
-        camera_center=(100, 200),
-        camera_crop=(40, 60),
-        camera_id="OrcaFusionBT",
-    )
-    return initial_stage, daq, tile, next_stage, autofocus
-
-
-def _short_camera_sequence(tile: SequencedEvent):
-    """Return one frame and the missing-frame sentinels emitted upstream.
-
-    Yields
-    ------
-    tuple or None
-        One camera payload followed by two missing-frame sentinels.
-    """
-    yield ("partial-frame", tile.events[0], {})
-    yield None
-    yield None
-
-
-def _timed_out_camera_sequence(tile: SequencedEvent):
-    """Return one frame and then reproduce a camera timeout.
-
-    Yields
-    ------
-    tuple
-        The camera payload received before the timeout.
-
-    Raises
-    ------
-    TimeoutError
-        Always, after yielding the partial tile.
-    """
-    yield ("partial-frame", tile.events[0], {})
-    raise TimeoutError("camera sequence stopped before tile completion")
-
-
-@pytest.mark.parametrize(
-    ("failure_kind", "expected_error", "error_match"),
-    [
-        (
-            "missing-frame sentinels",
-            IncompleteHardwareSequenceError,
-            "expected 3 frames, received 1",
-        ),
-        (
-            "camera timeout",
-            TimeoutError,
-            "camera sequence stopped before tile completion",
-        ),
-    ],
-)
-def test_repeated_stage_scan_failure_aborts_before_move_or_autofocus(
-    demo_core,
-    opm_config_factory,
-    simulated_acquisition_hardware,
-    workspace_tmp_path,
-    failure_kind,
-    expected_error,
-    error_match,
-) -> None:
-    """Reproduce both field failure forms and forbid later hardware commands."""
-    engine = _runner_engine(
-        demo_core,
-        opm_config_factory,
-        simulated_acquisition_hardware,
-        workspace_tmp_path,
-    )
-    initial_xy = demo_core.getXYPosition()
-    initial_z = demo_core.getZPosition()
-    initial_stage, daq, tile, next_stage, autofocus = _acquisition_events(demo_core)
-    runner = MDARunner()
-    runner.set_engine(engine)
-    started: list[MDAEvent] = []
-    runner.events.eventStarted.connect(started.append)
-    failure = (
-        _short_camera_sequence
-        if failure_kind == "missing-frame sentinels"
-        else _timed_out_camera_sequence
-    )
-
-    with (
-        patch.object(engine, "setup_event", wraps=engine.setup_event) as setup_event,
-        patch.object(
-            engine, "teardown_event", wraps=engine.teardown_event
-        ) as teardown_event,
-        patch.object(
-            engine, "teardown_sequence", wraps=engine.teardown_sequence
-        ) as teardown_sequence,
-        patch.object(
-            MDAEngine,
-            "exec_event",
-            side_effect=[
-                failure(tile),
-                failure(tile),
-            ],
-        ),
-        pytest.raises(expected_error, match=error_match),
-    ):
-        runner.run(iter((initial_stage, daq, tile, next_stage, autofocus)))
-
-    assert runner.status.finish_reason is FinishReason.ERRORED
-    assert started == [initial_stage, daq, tile]
-    assert engine.simulated_custom_actions == [ACTION_STAGE_MOVE, ACTION_DAQ]
-    assert demo_core.getXYPosition() == pytest.approx(initial_xy)
-    assert demo_core.getZPosition() == pytest.approx(initial_z)
-    assert setup_event.call_args_list == [
-        call(initial_stage),
-        call(daq),
-        call(tile),
-    ]
-    engine._restart_hardware_tile.assert_called_once_with(tile, 1, received_frames=1)
-    assert teardown_event.call_args_list == [
-        call(initial_stage),
-        call(daq),
-        call(tile),
-    ]
-    teardown_sequence.assert_called_once()
-
-
-def test_successful_tile_retry_allows_runner_to_reach_move_and_autofocus(
-    demo_core,
-    opm_config_factory,
-    simulated_acquisition_hardware,
-    workspace_tmp_path,
-) -> None:
-    """Prove the abort assertion is tied to incompleteness, not test wiring."""
-    engine = _runner_engine(
-        demo_core,
-        opm_config_factory,
-        simulated_acquisition_hardware,
-        workspace_tmp_path,
-    )
-    initial_stage, daq, tile, next_stage, autofocus = _acquisition_events(demo_core)
-    runner = MDARunner()
-    runner.set_engine(engine)
-    started: list[MDAEvent] = []
-    executed_actions: list[str] = []
-    runner.events.eventStarted.connect(started.append)
-    opm_exec_event = OPMEngineV2.exec_event.__get__(engine)
-
-    def _exec_event(event: MDAEvent):
-        if isinstance(event, SequencedEvent):
-            return opm_exec_event(event)
-        if isinstance(event.action, CustomAction):
-            executed_actions.append(event.action.name)
-        return ()
-
-    engine.exec_event = _exec_event
-
-    def _complete_camera_sequence():
-        for image_event in tile.events:
-            yield (f"frame-{image_event.index['z']}", image_event, {})
-
-    with patch.object(
-        MDAEngine,
-        "exec_event",
-        side_effect=[
-            _short_camera_sequence(tile),
-            _complete_camera_sequence(),
-        ],
-    ):
-        runner.run(iter((initial_stage, daq, tile, next_stage, autofocus)))
-
-    assert runner.status.finish_reason is FinishReason.COMPLETED
-    assert started == [initial_stage, daq, tile, next_stage, autofocus]
-    assert executed_actions == [
-        ACTION_STAGE_MOVE,
-        ACTION_DAQ,
-        ACTION_STAGE_MOVE,
-        ACTION_O2O3_AUTOFOCUS,
-    ]
-    engine._restart_hardware_tile.assert_called_once_with(tile, 1, received_frames=1)
-
-
-def test_real_runner_waits_for_lagging_writer_before_retry_snapshot(
-    demo_core,
-    opm_config_factory,
-    simulated_acquisition_hardware,
-    workspace_tmp_path,
+    camera_frame_recorder,
     read_tensorstore_array,
-) -> None:
-    """Exercise retry through the real asynchronous MDA output relay."""
-    engine = _runner_engine(
-        demo_core,
-        opm_config_factory,
-        simulated_acquisition_hardware,
-        workspace_tmp_path,
+    qtbot,
+    monkeypatch,
+    thread_errors,
+    caplog,
+):
+    config = opm_config_factory(
+        mode=mode,
+        active_channels=(1, 3),
+        camera_shape=(32, 16),
+        scan_range_um=0 if mode == "timelapse" else 4,
+        scan_axis_step_um=2,
+        updates={
+            "acq_config": {"o2o3_mode": "per xyz position" if persistent else "none"}
+        },
     )
-    initial_stage, daq, tile, _, _ = _acquisition_events(demo_core)
-    output = workspace_tmp_path / "async-retry.ome.zarr"
-
-    class LaggedDataHandler(OpmDataHandler):
-        """Hold one failed-pass callback until retry preparation begins."""
-
-        def __init__(self, **kwargs) -> None:
-            super().__init__(**kwargs)
-            self.release_second_callback = Event()
-            self.frame_callback_count = 0
-            self.next_frame_at_prepare: int | None = None
-
-        def frameReady(self, frame, event, meta) -> None:
-            self.frame_callback_count += 1
-            if self.frame_callback_count == 2:
-                if not self.release_second_callback.wait(timeout=2):
-                    raise TimeoutError("test did not reach retry preparation")
-            super().frameReady(frame, event, meta)
-
-        def prepare_tile_retry(
-            self,
-            events,
-            attempt,
-            received_frames=None,
-        ) -> None:
-            self.next_frame_at_prepare = self._next_frame
-            self.release_second_callback.set()
-            super().prepare_tile_retry(events, attempt, received_frames)
-
-    handler = LaggedDataHandler(
-        path=output,
-        index_sizes={"p": 1, "z": 3, "c": 1},
-        delete_existing=True,
-        acquisition_order=("p", "z", "c"),
-        events=tile.events,
-    )
-    engine._tile_retry_prepare = handler.prepare_tile_retry
-
-    def restart_tile(
-        event: SequencedEvent,
-        attempt: int,
-        received_frames: int | None = None,
-    ) -> None:
-        handler.prepare_tile_retry(event.events, attempt, received_frames)
-        for image_event in event.events:
-            image_event.metadata[TILE_RETRY_ATTEMPT_METADATA_KEY] = attempt
-
-    engine._restart_hardware_tile = MagicMock(side_effect=restart_tile)
-
-    def failed_attempt():
-        yield (np.full((2, 2), 1, dtype=np.uint16), tile.events[0], {})
-        yield (np.full((2, 2), 2, dtype=np.uint16), tile.events[1], {})
-        yield None
-
-    def successful_attempt():
-        for plane, value in enumerate((10, 20, 30)):
-            yield (
-                np.full((2, 2), value, dtype=np.uint16),
-                tile.events[plane],
-                {},
+    controller, _ = mock_app(config)
+    devices = mock_microscope(controller)
+    core = controller.mmc
+    sequence = (
+        MDASequence(
+            grid_plan=GridFromEdges(
+                top=4, bottom=0, left=0, right=10 if persistent else 0
             )
-
-    runner = MDARunner()
-    runner.set_engine(engine)
-    with patch.object(
-        MDAEngine,
-        "exec_event",
-        side_effect=[failed_attempt(), successful_attempt()],
-    ):
-        runner.run(iter((initial_stage, daq, tile)), output=handler)
-
-    assert runner.status.finish_reason is FinishReason.COMPLETED
-    assert handler.next_frame_at_prepare is not None
-    assert handler.next_frame_at_prepare < 2
-    engine._restart_hardware_tile.assert_called_once_with(tile, 1, received_frames=2)
-
-    array = read_tensorstore_array(output / "0")
-    for plane, value in enumerate((10, 20, 30)):
-        assert np.all(array[0, plane, 0] == value)
-
-    metadata = json.loads((output / "zarr.json").read_text())
-    frame_metadata = metadata["attributes"]["ome_writers"]["frame_metadata"]
-    assert len(frame_metadata) == 3
-    assert len({tuple(item["storage_index"]) for item in frame_metadata}) == 3
-    assert all(
-        item["event_metadata"][TILE_RETRY_ATTEMPT_METADATA_KEY] == 1
-        for item in frame_metadata
+        )
+        if mode == "stage"
+        else MDASequence(
+            stage_positions=[(0, 0, 0), (0, 10, 0)] if persistent else [(0, 0, 0)],
+            time_plan={"loops": 2, "interval": 0} if mode == "timelapse" else None,
+        )
     )
+    controller.mda_widget.setValue(sequence)
+    controller.mda_widget.save_info.setValue(workspace_tmp_path / "retry.ome.zarr")
+
+    requests = _interrupt_camera_tiles(
+        core, monkeypatch, failure=failure, persistent=persistent
+    )
+    if failure == "timeout":
+        controller.opm_engine.timeout_base = 0.5
+        controller.opm_engine.timeout_first_frame = 5
+
+    started = []
+    core.mda.events.eventStarted.connect(started.append)
+    try:
+        with wait_for_acquisition(controller, qtbot):
+            qtbot.mouseClick(
+                controller.opm_settings_widget.run_button, Qt.MouseButton.LeftButton
+            )
+    finally:
+        core.mda.events.eventStarted.disconnect(started.append)
+    assert requests == [4, 4]
+    assert (
+        "Acquisition timed out"
+        if failure == "timeout"
+        else "Incomplete OPM hardware sequence"
+    ) in caplog.text
+    if mode == "stage":
+        assert len(devices.scan_starts) == 2
+        assert [scan["start_um"] for scan in devices.scan_starts] == [0, 0]
+        assert [scan["stop_um"] for scan in devices.scan_starts] == [4, 4]
+        assert devices.properties[(devices.xy, "ScanState")] == "Idle"
+    else:
+        assert not devices.scan_starts
+    if persistent:
+        assert core.mda.status.finish_reason.name == "ERRORED"
+        (error,) = thread_errors
+        assert isinstance(
+            error,
+            TimeoutError if failure == "timeout" else IncompleteHardwareSequenceError,
+        )
+        assert error.opm_received_frames == 1
+        assert not controller.data_handler._is_finalized
+        assert len(devices.frames) == 2
+        assert all(event.index["p"] == 0 for event in camera_frame_recorder.events)
+        # Neither the next tile nor its autofocus may run after a failed retry.
+        assert isinstance(started[-1], SequencedEvent)
+        assert all(event.index["p"] == 0 for event in started[-1].events)
+        assert devices.drivers.shutter.device.requests.count("Open") == 1
+        assert not devices.daq.running() and not devices.drivers.daq.digital.any()
+        assert controller.opm_settings_widget.run_button.isEnabled()
+        return
+
+    qtbot.waitUntil(lambda: controller.data_handler._is_finalized, timeout=5000)
+    qtbot.waitUntil(lambda: len(devices.frames) == 5, timeout=5000)
+    assert core.mda.status.finish_reason.name == "COMPLETED"
+    assert not thread_errors
+    assert [list(np.flatnonzero(frame.clock.rising)) for frame in devices.frames] == [
+        [1],
+        [1],
+        [3],
+        [1],
+        [3],
+    ]
+    np.testing.assert_array_equal(
+        devices.frames[0].clock.galvos, devices.frames[1].clock.galvos
+    )
+    output = controller.data_handler.path
+    attrs = json.loads((output / "zarr.json").read_text())["attributes"]
+    frames = attrs["ome_writers"]["frame_metadata"]
+    assert len(frames) == 4
+    assert all(
+        frame["event_metadata"][TILE_RETRY_ATTEMPT_METADATA_KEY] == 1
+        for frame in frames
+    )
+    retained = CameraFrameRecorder(
+        frames=camera_frame_recorder.frames[1:],
+        events=camera_frame_recorder.events[1:],
+    )
+    retained.assert_matches_dataset(output, read_tensorstore_array)
+    assert not devices.daq.running()
+
+
+def test_real_runner_waits_for_lagging_writer_before_next_tile(
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    workspace_tmp_path,
+    camera_frame_recorder,
+    read_tensorstore_array,
+    qtbot,
+    monkeypatch,
+    thread_errors,
+):
+    """Delay an emitted camera frame while the real engine prepares a complete retry."""
+    config = opm_config_factory(
+        mode="mirror",
+        active_channels=(1, 3),
+        camera_shape=(32, 16),
+        scan_range_um=4,
+        scan_axis_step_um=2,
+        updates={"acq_config": {"o2o3_mode": "per xyz position"}},
+    )
+    controller, _ = mock_app(config)
+    devices = mock_microscope(controller)
+    core = devices.core
+    requests = _interrupt_camera_tiles(
+        core, monkeypatch, failure="short", received_frames=2
+    )
+
+    # A transient camera bias on the failed pass makes stale pixels detectable.
+    pop = core.popNextImageAndMD
+
+    def biased_readout(*args, **kwargs):
+        image, metadata = pop(*args, **kwargs)
+        if len(requests) == 1:
+            image += 17
+        return image, metadata
+
+    monkeypatch.setattr(core, "popNextImageAndMD", biased_readout)
+
+    blocked, release = Event(), Event()
+    real_write = OpmDataHandler.frameReady
+    real_prepare = OpmDataHandler.prepare_tile_retry
+    callbacks = 0
+    preparations = []
+    waits = []
+
+    def frame_ready(handler, frame, event, metadata):
+        nonlocal callbacks
+        callbacks += 1
+        if callbacks == 2:
+            blocked.set()
+            assert release.wait(10), "Queued write was not released during retry"
+        return real_write(handler, frame, event, metadata)
+
+    def prepare(handler, events, attempt, received_frames=None):
+        assert blocked.wait(10), "The second output callback was not queued"
+        preparations.append((attempt, received_frames, handler.get_preview_state()[0]))
+        wait = handler._write_condition.wait
+
+        def release_writer(timeout=None):
+            waits.append(timeout)
+            release.set()
+            return wait(timeout)
+
+        # The production writer must actually enter its condition wait before
+        # the blocked relay callback is allowed to commit the second frame.
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(handler._write_condition, "wait", release_writer)
+                return real_prepare(handler, events, attempt, received_frames)
+        finally:
+            release.set()
+
+    monkeypatch.setattr(OpmDataHandler, "frameReady", frame_ready)
+    monkeypatch.setattr(OpmDataHandler, "prepare_tile_retry", prepare)
+    run_saved_acquisition(
+        controller,
+        qtbot,
+        MDASequence(stage_positions=[(0, 0, 0), (0, 10, 0)]),
+        workspace_tmp_path / "async-retry.ome.zarr",
+    )
+
+    assert requests == [4, 4, 4]
+    assert preparations == [(1, 2, 1)]
+    assert waits
+    assert core.mda.status.finish_reason.name == "COMPLETED"
+    assert not thread_errors
+    assert devices.drivers.shutter.device.requests.count("Open") == 2
+    assert len(devices.frames) == 10
+    assert [event.index["p"] for event in camera_frame_recorder.events] == [0] * 6 + [
+        1
+    ] * 4
+    np.testing.assert_allclose(
+        [frame.xyz_um[1] for frame in devices.frames], [0] * 6 + [10] * 4, atol=0.02
+    )
+    for failed, retried in zip(
+        camera_frame_recorder.frames[:2], camera_frame_recorder.frames[2:4], strict=True
+    ):
+        assert not np.array_equal(failed, retried)
+    retained = CameraFrameRecorder(
+        frames=camera_frame_recorder.frames[2:],
+        events=camera_frame_recorder.events[2:],
+    )
+    output = controller.data_handler.path
+    retained.assert_matches_dataset(output, read_tensorstore_array)
+    series = json.loads((output / "OME" / "zarr.json").read_text())["attributes"][
+        "ome"
+    ]["series"]
+    for p, name in enumerate(series):
+        records = json.loads((output / name / "zarr.json").read_text())["attributes"][
+            "ome_writers"
+        ]["frame_metadata"]
+        assert (
+            len(records)
+            == len({tuple(record["storage_index"]) for record in records})
+            == 4
+        )
+        assert all(
+            record["event_metadata"].get(TILE_RETRY_ATTEMPT_METADATA_KEY, 0)
+            == (1 if p == 0 else 0)
+            for record in records
+        )
+    assert not devices.daq.running()

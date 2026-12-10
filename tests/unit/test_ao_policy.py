@@ -1,7 +1,6 @@
 """Test acquisition-scoped AO initialization without physical hardware."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -11,7 +10,7 @@ from opm_v2.utils.ao_policy import (
     PREVIOUS_Z,
     USE_START,
     AOCorrectionHistory,
-    correction_settings,
+    initial_correction,
 )
 
 
@@ -27,29 +26,6 @@ def _mirror():
         current_coeffs=np.array([0.2, 0.3]),
         optimized_modal_coeffs=np.array([0.4, 0.5]),
         optimized_reference_state="factory_flat",
-        update_positions_array=MagicMock(),
-    )
-
-
-@pytest.mark.parametrize(
-    "mode,starting,expected",
-    [
-        ("at xyz positions", "system flat", USE_START),
-        ("at xyz positions", "last optimized", PREVIOUS_AO),
-        ("grid at start", "system flat", PREVIOUS_Z),
-        ("grid at timepoints", "last optimized", PREVIOUS_Z),
-    ],
-)
-def test_legacy_policy_migration(mode, starting, expected):
-    """Preserve existing behavior until explicit policies are saved."""
-    settings = correction_settings({"ao_mode": mode, "mirror_state": starting})
-    assert settings == {
-        "starting_correction": starting,
-        "sequential_correction": expected,
-    }
-    assert (
-        correction_settings({**settings, "mirror_state": "zeros", "ao_mode": "none"})
-        == settings
     )
 
 
@@ -87,6 +63,11 @@ def test_starting_snapshot_is_independent_of_later_mirror_updates(starting, refe
     np.testing.assert_array_equal(
         history.initializer()["starting_mirror_coefficients"], expected
     )
+
+
+def test_unknown_initial_correction_is_rejected():
+    with pytest.raises(ValueError, match="Invalid starting mirror state"):
+        initial_correction(_mirror(), "unknown")
 
 
 def test_previous_ao_chains_across_positions_and_timepoints():

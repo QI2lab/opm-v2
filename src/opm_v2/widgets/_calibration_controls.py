@@ -33,6 +33,20 @@ class StageExplorerCalibrationControls(QObject):
         *,
         title: str = "Coverslip",
     ) -> None:
+        """Add a surface-calibration menu to the explorer toolbar.
+
+        Parameters
+        ----------
+        explorer : StageExplorer
+            Explorer that owns the controls and point markers.
+        title : str
+            Toolbar menu label.
+
+        Raises
+        ------
+        RuntimeError
+            If the toolbar cannot create its tool button.
+        """
         super().__init__(explorer)
         self._explorer = explorer
         self._points_visual: Markers | None = None
@@ -58,7 +72,13 @@ class StageExplorerCalibrationControls(QObject):
         button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
 
     def set_points(self, points: list[tuple[float, float, float]]) -> None:
-        """Display calibration points in stage-world coordinates."""
+        """Display calibration points in stage-world coordinates.
+
+        Parameters
+        ----------
+        points : list of tuple of float
+            XYZ calibration points in micrometers; their XY coordinates are drawn.
+        """
         if self._points_visual is None:
             self._points_visual = Markers(
                 parent=self._explorer._stage_viewer.view.scene,

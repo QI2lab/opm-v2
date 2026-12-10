@@ -1,20 +1,27 @@
 """Run the wavefront-sensor closed-loop setup.
 
-Required modules :
--os
--matplotlib
--PySide2
--sys
--time.
+The WaveKit SDK is loaded only by the standalone entry point.
 """
+
+from __future__ import annotations
 
 import ctypes
 import os
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from qtpy import QtCore, QtWidgets, uic
+from qtpy.QtCore import QIODevice, Qt
+
+if TYPE_CHECKING:
+    from numpy.typing import ArrayLike, NDArray
+
+wkpy = None
 
 WAVEKIT_PYTHON_ROOT = Path(r"C:\Users\qi2lab\Documents\github\wavekit_python")
 WAVEKIT_PACKAGE_DIR = WAVEKIT_PYTHON_ROOT / "wavekit_py"
@@ -75,13 +82,6 @@ def setup_wavekit_paths() -> None:
     os.environ["PATH"] = str(WAVEKIT_DLL_DIR) + os.pathsep + os.environ["PATH"]
 
 
-setup_wavekit_paths()
-
-# from matplotlib.backends.backend_qt6agg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
-from PyQt5 import QtCore, QtWidgets, uic
-from PyQt5.QtCore import QIODevice, Qt
-
 exp_ms = 8000
 include_curvature = False
 include_tilt = False
@@ -99,11 +99,8 @@ output_file_path = Path(r"F:\Alignment\20260708") / Path(
     output_prefix + "_closed_loop_output.wcs"
 )
 
-import io_thirdparty_load_library as wavekit_library
-import wavekit_py as wkpy
 
-
-def load_wavekit_dll():
+def load_wavekit_dll() -> ctypes.CDLL:
     """Load the WaveKit DLL while its containing directory is active.
 
     Returns
@@ -124,12 +121,9 @@ def load_wavekit_dll():
         raise Exception(
             "IO_Error",
             f"---CAN NOT GET DLLS--- {WAVEKIT_DLL_PATH}: {exc}",
-        )
+        ) from exc
     finally:
         os.chdir(current_dir)
-
-
-wavekit_library.load_dll = load_wavekit_dll
 
 
 def print_wavekit_diagnostics() -> None:
@@ -145,7 +139,7 @@ def print_wavekit_diagnostics() -> None:
 class Interface(QtWidgets.QMainWindow):
     """Display and control the WaveKit closed-loop correction workflow."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         """Initialize the closed-loop user interface and its hardware state.
 
         Parameters
@@ -157,14 +151,12 @@ class Interface(QtWidgets.QMainWindow):
         super().__init__(parent)
 
         # Load interface
-        # loader = QtWidgets.QUiLoader()
         file = QtCore.QFile(str(CLOSED_LOOP_UI_PATH))
         file.open(QIODevice.OpenModeFlag.ReadOnly)
         self.window = uic.loadUi(file, parent)
         file.close()
         self.window.show()
         self.window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        # self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
 
         # Init variable
         self.backup_path = str(INTERACTION_MATRIX_FILE_PATH)
@@ -180,11 +172,7 @@ class Interface(QtWidgets.QMainWindow):
         """Initialize plots, canvases, status indicators, and controls."""
         fg_color = "white"
 
-        # Init variable
-        self.image_cb = None
-        self.image_canvas = None
-        self.command_canvas = None
-        self.command_plot = None
+        self.image_plot = None
 
         # Create figure containing image
         self.image_figure, (self.image_ax, self.image_cb_ax) = plt.subplots(
@@ -205,8 +193,7 @@ class Interface(QtWidgets.QMainWindow):
         self.image_cb_ax.set_visible(False)
 
         # Create figure containing plot
-        self.command_figure = plt.figure("Command")
-        self.command_ax = self.command_figure.add_subplot(1, 1, 1)
+        self.command_figure, self.command_ax = plt.subplots()
         self.command_ax.axes.tick_params(color=fg_color, labelcolor=fg_color)
         self.command_figure.suptitle(
             r"$\Delta$ Positions of mirror actuators", fontsize=16, color=fg_color
@@ -312,7 +299,7 @@ class Interface(QtWidgets.QMainWindow):
         self.window.WFCFilePath.setText(self.wfc_path)
         self.window.WFCconnectButton.setEnabled(True)
 
-    def error(self, message) -> None:
+    def error(self, message: str) -> None:
         """Briefly display an error in the window status bar.
 
         Parameters
@@ -349,7 +336,7 @@ class Interface(QtWidgets.QMainWindow):
         except Exception as e:
             self.error(str(e))
 
-    def on_haso_connection(self, connected) -> None:
+    def on_haso_connection(self, connected: bool) -> None:
         """Update controls after the HASO connection state changes.
 
         Parameters
@@ -382,7 +369,7 @@ class Interface(QtWidgets.QMainWindow):
         except Exception as e:
             self.error(str(e))
 
-    def on_wfc_connection(self, connected) -> None:
+    def on_wfc_connection(self, connected: bool) -> None:
         """Update controls after the WFC connection state changes.
 
         Parameters
@@ -409,7 +396,7 @@ class Interface(QtWidgets.QMainWindow):
         self.on_loop_running(True)
         self.closed_loop()
 
-    def on_loop_running(self, running) -> None:
+    def on_loop_running(self, running: bool) -> None:
         """Update controls for the closed-loop running state.
 
         Parameters
@@ -431,63 +418,27 @@ class Interface(QtWidgets.QMainWindow):
                 interaction_matrix_file_path=self.backup_path,
             )
 
-            """Get command dynamic range
-            """
             prefs = corr_data_manager.get_actuator_prefs(0)
             self.command_min = prefs.min_value * 0.01
             self.command_max = prefs.max_value * 0.01
 
-            """Compute reference slopes target tilt and focus
-            """
             hasoengine = wkpy.HasoEngine(config_file_path=self.haso_path)
-            """Get computed slopes
-            """
             slopes = hasoengine.compute_slopes(self.image, False)[1]
-
-            """Create ref_hasoslopeserence slopes
-            """
             ref_hasoslopes = wkpy.HasoSlopes(hasoslopes=slopes)
-
             processor_list = wkpy.SlopesPostProcessorList()
-
-            if include_tilt:
-                if include_curvature:
-                    processor_list.insert_filter(0, True, True, True, True, True, True)
-                else:
-                    processor_list.insert_filter(0, True, True, False, True, True, True)
-            else:
-                if include_curvature:
-                    processor_list.insert_filter(
-                        0, False, False, True, True, True, True
-                    )
-                else:
-                    processor_list.insert_filter(
-                        0, False, False, False, True, True, True
-                    )
-            processor_list.insert_filter(0, False, False, False, False, False, False)
-
+            # Retain uncorrected tilt/curvature in the reference, then
+            # subtract that reference from each complete measured wavefront.
+            processor_list.insert_filter(
+                0, include_tilt, include_tilt, include_curvature, True, True, True
+            )
             hasodata = wkpy.HasoData(hasoslopes=ref_hasoslopes)
             hasodata.apply_slopes_post_processor_list(processor_list)
-            ref_hasoslopes = hasodata.get_hasoslopes()[0]  # Get only computed slopes
-
+            ref_hasoslopes = hasodata.get_hasoslopes()[0]
             processor_list.delete_processor(0)
             processor_list.insert_substractor(0, ref_hasoslopes, "")
-
-            hasodata.set_hasoslopes(slopes)
-            hasodata.apply_slopes_post_processor_list(processor_list)
-            delta_hasoslopes = hasodata.get_hasoslopes()[0]
-
-            """Set wavefrontcorrector pref_hasoslopeserences
-            """
             self.wfc.set_temporization(100)
-
-            """Compute command matrix
-            """
             corr_data_manager.set_command_matrix_prefs(32, False)
             corr_data_manager.compute_command_matrix()
-
-            """Loop with RMS printing
-            """
             compute_phase_set = wkpy.ComputePhaseSet(
                 type_phase=wkpy.E_COMPUTEPHASESET.ZONAL
             )
@@ -498,7 +449,7 @@ class Interface(QtWidgets.QMainWindow):
             self.image_cb_ax.set_visible(True)
             self.command_ax.set_visible(True)
 
-            for x in range(nb_iter):
+            for _ in range(nb_iter):
                 self.image = self.camera.get_raw_image()
 
                 slopes = hasoengine.compute_slopes(self.image, False)[1]
@@ -506,23 +457,15 @@ class Interface(QtWidgets.QMainWindow):
                 hasodata.apply_slopes_post_processor_list(processor_list)
                 delta_hasoslopes = hasodata.get_hasoslopes()[0]
                 phase = wkpy.Compute.phase_zonal(compute_phase_set, hasodata)
-                delta_commands, applied_gain = (
-                    corr_data_manager.compute_closed_loop_iteration(
-                        delta_hasoslopes, False, loop_smoothing, gain
-                    )
+                delta_commands, _gain = corr_data_manager.compute_closed_loop_iteration(
+                    delta_hasoslopes, False, loop_smoothing, gain
                 )
                 self.wfc.move_to_relative_positions(delta_commands)
 
-                rms, pv, max_, min_ = phase.get_statistics()
+                rms, pv, *_ = phase.get_statistics()
 
                 self.display(phase.get_data()[0].copy(), delta_commands, rms, pv)
 
-                """
-                1sec wait between iterations
-                You can improve calculations performance by removing this waiting instruction
-                (but the display refresh of this demo is not optimized for the full performance)
-                If you do so, you can improve the display refresh by either using threads or by flushing events
-                """
                 time.sleep(0.1)
 
             self.on_loop_running(False)
@@ -534,7 +477,7 @@ class Interface(QtWidgets.QMainWindow):
             self.error(str(e))
             self.on_loop_running(False)
 
-    def display(self, data, command, rms, pv) -> None:
+    def display(self, data: NDArray, command: ArrayLike, rms: float, pv: float) -> None:
         """Display the current wavefront and actuator corrections.
 
         Parameters
@@ -548,22 +491,22 @@ class Interface(QtWidgets.QMainWindow):
         pv : float
             Peak-to-valley wavefront error.
         """
-        image_plot = self.image_ax.imshow(data, interpolation="none")
-        self.image_ax.invert_yaxis()
-        self.image_cb = self.image_figure.colorbar(image_plot, cax=self.image_cb_ax)
+        if self.image_plot is None:
+            self.image_plot = self.image_ax.imshow(
+                data, interpolation="none", origin="lower"
+            )
+            self.image_figure.colorbar(self.image_plot, cax=self.image_cb_ax)
+        else:
+            self.image_plot.set_data(data)
+            self.image_plot.autoscale()
         self.image_canvas.draw()
 
+        command = np.asarray(command)
         self.command_ax.clear()
         self.command_ax.bar(range(len(command)), command)
-        ymin = self.command_min
-        ymax = self.command_max
-        for x in command:
-            if x > ymax:
-                ymax = x
-            if x < ymin:
-                ymin = x
-
-        self.command_ax.set_ylim([ymin, ymax])
+        self.command_ax.set_ylim(
+            min(self.command_min, command.min()), max(self.command_max, command.max())
+        )
         self.command_canvas.draw()
 
         self.window.RMSValue.setText(str(rms))
@@ -571,13 +514,19 @@ class Interface(QtWidgets.QMainWindow):
 
         self.repaint()
 
-    def main(self) -> None:
-        """Display the main window."""
-        # self.show()
+
+def main() -> None:
+    """Load the vendor runtime and launch the standalone calibration GUI."""
+    global wkpy
+    setup_wavekit_paths()
+    import io_thirdparty_load_library as wavekit_library
+    import wavekit_py as wkpy
+
+    wavekit_library.load_dll = load_wavekit_dll
+    app = QtWidgets.QApplication(sys.argv)
+    _interface = Interface()
+    app.exec()
 
 
 if __name__ == "__main__":
-    app = QtWidgets.QApplication(sys.argv)
-    interface = Interface()
-    interface.main()
-    app.exec()
+    main()

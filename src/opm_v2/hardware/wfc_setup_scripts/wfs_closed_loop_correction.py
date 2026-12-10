@@ -1,166 +1,130 @@
-"""Run the WaveKit wavefront-sensor closed-loop correction example."""
+"""Measure a reference wavefront and save the best measured closed-loop state."""
 
-import msvcrt
+from __future__ import annotations
 
-# ! /usr/bin/python
-# TODO: Update paths
-# ----
-""" WARNING ! This example is Hardware dependant.
-Please ensure that hardware is connected,
-And use your own Haso configuration file and acquisition system.
-"""
-""" WARNING ! If you have no Correction data backup file,
-Please exit this example and run the correction_data example
-"""
-# ----
-
-print(
-    "WARNING ! If you have no Correction data backup file, \nPlease exit this example and run the correction_data example"
-)
-
-"""Import Imagine Optic's Python interface
-"""
-import sys
-
-sys.path.append("./../..")
+import argparse
+from itertools import count
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import wavekit_py as wkpy
 
-"""Get configuration file path
-"""
-wfs_config_file_path = Path(
-    r"C:\Users\qi2lab\Documents\github\opm_v2\src\opm_v2\hardware\wfc_configuration_files\WFS_HASO4_VIS_7635.dat"
-)
-wfc_config_file_path = Path(
-    r"C:\Users\qi2lab\Documents\github\opm_v2\src\opm_v2\hardware\wfc_configuration_files\WaveFrontCorrector_mirao52-e_0329.dat"
-)
-wfc_correction_file_path = Path(
-    r"F:\Alignment\20260706\20260706_straight_interaction_matrix.aoc"
-)
-output_prefix = "20260706_straight_with_curvature_and_tilt"
-output_file_path = Path(r"F:\Alignment\20260706") / Path(
-    output_prefix + "_closed_loop_output.wcs"
-)
+from opm_v2.hardware._wavekit import connected_corrector, connected_haso
+from opm_v2.utils.script_io import load_json
 
-print("Haso configuration file path set to :" + str(wfs_config_file_path))
-print("Corrector configuration file path set to :" + str(wfc_config_file_path))
-print("Correction data backup file path set to :" + str(wfc_correction_file_path))
-print("Output file set to :" + str(output_file_path))
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator, Sequence
 
 
-"""Create camera, wavefrontcorrector and corrdatamanager objects
-"""
-camera = wkpy.Camera(config_file_path=str(wfs_config_file_path))
-wavefront_corrector = wkpy.WavefrontCorrector(
-    config_file_path=str(wfc_config_file_path)
-)
-corr_data_manager = wkpy.CorrDataManager(
-    haso_config_file_path=str(wfs_config_file_path),
-    interaction_matrix_file_path=str(wfc_correction_file_path),
-)
-"""Connect hardware
-"""
-camera_exposure = 8000
-camera.connect()
-camera.set_parameter_value("exposure_duration_us", camera_exposure)
-wavefront_corrector.connect(True)
-if output_file_path.exists():
-    best_positions = np.asarray(
-        wavefront_corrector.get_positions_from_file(str(output_file_path)),
-        dtype=np.float32,
+def correct_wavefront(
+    driver: Any,
+    wfs_config: Path,
+    wfc_config: Path,
+    interaction_matrix: Path,
+    output_file: Path,
+    iterations: Iterable[int],
+) -> None:
+    """Run the reference-based WaveKit loop and restore its lowest measured RMS.
+
+    Existing output voltages provide the initial mirror state; otherwise start
+    at zero. Stop on Ctrl+C or when the supplied iterations end.
+    """
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    manager = driver.CorrDataManager(
+        haso_config_file_path=str(wfs_config),
+        interaction_matrix_file_path=str(interaction_matrix),
     )
-    print(
-        f"Initial wavefront corrector positions: {wavefront_corrector.get_current_positions()}"
-    )
-    wavefront_corrector.move_to_absolute_positions(best_positions)
-    print(
-        f"Starting wavefront corrector positions: {wavefront_corrector.get_current_positions()}"
-    )
-else:
-    wavefront_corrector.move_to_absolute_positions(np.zeros(52, dtype=np.float32))
-
-"""Acquire an image
-"""
-image = camera.snap_raw_image()
-start_subpupil = wkpy.uint2D(20, 16)
-ref_hasoslopes = wkpy.HasoSlopes(
-    image=image,
-    config_file_path=str(wfs_config_file_path),
-    start_subpupil=start_subpupil,
-)
-wkpy.SlopesPostProcessor.apply_filter(
-    ref_hasoslopes, False, False, False, False, False, False
-)
-wavefront_corrector.set_temporization(100)
-
-corr_data_manager.set_command_matrix_prefs(32, False)
-corr_data_manager.compute_command_matrix()
-
-loop_smoothing = wkpy.LoopSmoothing(level="HIGH")
-gain = 0.8
-best_value = None
-best_commands = []
-
-"""Loop
-"""
-try:
-    while True:
-        image = camera.snap_raw_image()
-        hasoslopes = wkpy.HasoSlopes(
-            image=image,
-            config_file_path=str(wfs_config_file_path),
-            start_subpupil=start_subpupil,
-        )
-        delta_hasoslopes = wkpy.SlopesPostProcessor.apply_substractor(
-            hasoslopes, ref_hasoslopes
-        )
-        phase = wkpy.Phase(
-            hasoslopes=delta_hasoslopes,
-            type_=wkpy.E_COMPUTEPHASESET.ZONAL,
-            filter_=[True, True, True, False, False],
-        )
-
-        if best_value == None:
-            print(
-                "Starting RMS value : "
-                + str(np.round(phase.get_statistics().rms, 5))
-                + "\t(Press any key or Ctrl+C to stop the closed loop)"
+    with (
+        connected_haso(driver, wfs_config) as camera,
+        connected_corrector(driver, wfc_config) as corrector,
+    ):
+        camera.set_parameter_value("exposure_duration_us", 8000)
+        positions = (
+            np.asarray(
+                corrector.get_positions_from_file(str(output_file)), dtype=np.float32
             )
-            best_value = np.round(phase.get_statistics().rms, 5)
-        else:
-            if np.round(phase.get_statistics().rms, 5) < best_value:
-                best_value = np.round(phase.get_statistics().rms, 5)
-                print("New best value : " + str(best_value))
-                best_commands = wavefront_corrector.get_current_positions()
-
-        delta_commands, applied_gain = corr_data_manager.compute_closed_loop_iteration(
-            delta_hasoslopes, False, loop_smoothing, gain
+            if output_file.exists()
+            else np.zeros(corrector.nb_actuators, dtype=np.float32)
         )
-        wavefront_corrector.move_to_relative_positions(delta_commands)
+        corrector.move_to_absolute_positions(positions)
+
+        reference = driver.HasoSlopes(
+            image=camera.snap_raw_image(),
+            config_file_path=str(wfs_config),
+            start_subpupil=driver.uint2D(20, 16),
+        )
+        corrector.set_temporization(100)
+        manager.set_command_matrix_prefs(32, False)
+        manager.compute_command_matrix()
+        smoothing = driver.LoopSmoothing(level="HIGH")
+        best_value = np.inf
+        best_commands = corrector.get_current_positions()
+        try:
+            for _ in iterations:
+                slopes = driver.HasoSlopes(
+                    image=camera.snap_raw_image(),
+                    config_file_path=str(wfs_config),
+                    start_subpupil=driver.uint2D(20, 16),
+                )
+                delta_slopes = driver.SlopesPostProcessor.apply_substractor(
+                    slopes, reference
+                )
+                phase = driver.Phase(
+                    hasoslopes=delta_slopes,
+                    type_=driver.E_COMPUTEPHASESET.ZONAL,
+                    filter_=[True, True, True, False, False],
+                )
+                rms = round(phase.get_statistics().rms, 5)
+                if rms < best_value:
+                    best_value = rms
+                    best_commands = corrector.get_current_positions()
+                    print("Best RMS:", best_value)
+                delta, _gain = manager.compute_closed_loop_iteration(
+                    delta_slopes, False, smoothing, 0.8
+                )
+                corrector.move_to_relative_positions(delta)
+        except KeyboardInterrupt:
+            pass
+        corrector.move_to_absolute_positions(
+            np.asarray(best_commands, dtype=np.float32)
+        )
+        corrector.save_current_positions_to_file(str(output_file))
+
+
+def _until_keypress() -> Iterator[int]:
+    """Continue the console loop until the operator presses a key."""
+    import msvcrt
+
+    for index in count():
+        yield index
         if msvcrt.kbhit():
-            break
-except KeyboardInterrupt:
-    pass
+            return
 
-print(best_commands)
-print(wavefront_corrector.get_current_positions())
-wavefront_corrector.move_to_absolute_positions(
-    np.asarray(best_commands, dtype=np.float32)
-)
-wavefront_corrector.save_current_positions_to_file(str(output_file_path))
 
-"""End of loop
-"""
-camera.stop()
-camera.disconnect()
-del loop_smoothing
-del phase
-del delta_hasoslopes
-del ref_hasoslopes
-del hasoslopes
-del image
-del corr_data_manager
-del wavefront_corrector
-del camera
+def main(argv: Sequence[str] | None = None) -> None:
+    """Run the configured WFS closed loop, optionally for a finite iteration count."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output_file", type=Path)
+    parser.add_argument("--config", type=Path, default=Path("opm_config.json"))
+    parser.add_argument(
+        "--iterations", type=int, help="Stop after this many measurements"
+    )
+    args = parser.parse_args(argv)
+    if args.iterations is not None and args.iterations <= 0:
+        parser.error("--iterations must be positive")
+    config = load_json(args.config)["AOMirror"]
+    import wavekit_py as driver
+
+    print("Press any key or Ctrl+C to stop the closed loop.")
+    correct_wavefront(
+        driver,
+        Path(config["haso_config_path"]),
+        Path(config["wfc_config_path"]),
+        Path(config["wfc_correction_path"]),
+        args.output_file,
+        _until_keypress() if args.iterations is None else range(args.iterations),
+    )
+
+
+if __name__ == "__main__":
+    main()

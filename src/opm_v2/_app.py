@@ -5,21 +5,23 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from typing import Any
 
     from pymmcore_gui._qt.QtAds import CDockWidget
+    from pymmcore_gui._qt.QtGui import QAction
     from pymmcore_gui._qt.QtWidgets import QWidget
     from pymmcore_gui.widgets.image_preview._ndv_preview import NDVPreview
     from pymmcore_widgets import MDAWidget
     from pymmcore_widgets.control._rois.roi_model import ROI
 
     from opm_v2.handlers.opm_data_handler import OpmDataHandler
+    from opm_v2.simulation.microscope import SimulatedMicroscope
 
 
 import json
+from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,10 +37,11 @@ from pymmcore_gui._qt.QtCore import QEvent, QObject, Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import (
     QApplication,
     QHeaderView,
-    QMessageBox,
     QTabBar,
 )
 from pymmcore_gui.actions import ActionInfo, CoreAction, QCoreAction, WidgetActionInfo
+from pymmcore_gui.actions.core_actions import snap_image, toggle_live
+from pymmcore_gui.widgets._toolbars import OCToolBar
 from pymmcore_plus import CMMCorePlus
 from pymmcore_plus.core import DeviceProperty
 
@@ -52,16 +55,17 @@ from opm_v2.engine.setup_events import (
     setup_optimizenow,
 )
 from opm_v2.hardware.AOMirror import AOMirror
-from opm_v2.hardware.ElveFlow import OB1Controller
-from opm_v2.hardware.mock_nidaq import MockOPMNIDAQ
+from opm_v2.hardware.camera import apply_camera_settings, camera_roi_from_center
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.PicardShutter import PicardShutter
+from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
 from opm_v2.utils.coverslip import (
     COVERSLIP_METADATA_KEY,
     CoverslipPlane,
     fit_coverslip_plane,
 )
 from opm_v2.utils.laser_modes import COMBINED_CHANNELS
+from opm_v2.utils.script_io import create_run_directory
 from opm_v2.widgets._calibration_controls import StageExplorerCalibrationControls
 from opm_v2.widgets._stage_explorer import StageExplorer
 
@@ -79,12 +83,20 @@ class _BoundedLivePreviewTimer(QObject):
     """Drain a finite camera-buffer snapshot on each live-preview tick."""
 
     def __init__(self, preview: NDVPreview) -> None:
+        """Attach a bounded timer filter to the supplied live-preview widget."""
         parent = preview if isinstance(preview, QObject) else None
         super().__init__(parent)
         self._preview = preview
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Replace the upstream unbounded live-buffer drain loop.
+
+        Parameters
+        ----------
+        watched : QObject
+            Object receiving the event.
+        event : QEvent
+            Qt event, handled only for the preview timer.
 
         Returns
         -------
@@ -130,11 +142,12 @@ def _disconnect_system_configuration_callback(
         pass
 
 
-def _initialize_snap_action_safely(action: QCoreAction) -> None:
-    """Initialize the upstream Snap action with deletion-safe cleanup."""
+def _initialize_camera_action_safely(action: QCoreAction) -> None:
+    """Enable an upstream camera action with deletion-safe cleanup."""
     mmc = action.mmc
 
     def _on_load() -> None:
+        """Enable the action only when a camera is configured."""
         action.setEnabled(bool(mmc.getCameraDevice()))
 
     mmc.events.systemConfigurationLoaded.connect(_on_load)
@@ -149,40 +162,65 @@ def _initialize_live_action_safely(action: QCoreAction) -> None:
     mmc = action.mmc
     action.setAutoRepeat(False)
 
-    def _on_load() -> None:
-        action.setEnabled(bool(mmc.getCameraDevice()))
-
-    mmc.events.systemConfigurationLoaded.connect(_on_load)
-    action.destroyed.connect(
-        lambda: _disconnect_system_configuration_callback(mmc, _on_load)
-    )
+    _initialize_camera_action_safely(action)
 
     def _on_change() -> None:
+        """Reflect the current camera sequence state in the Live action."""
         action.setChecked(mmc.isSequenceRunning())
 
     mmc.events.sequenceAcquisitionStarted.connect(_on_change)
     mmc.events.continuousSequenceAcquisitionStarted.connect(_on_change)
     mmc.events.sequenceAcquisitionStopped.connect(_on_change)
-    _on_load()
 
 
-def _install_safe_core_action_initializers() -> None:
-    """Replace two unsafe pymmcore-gui teardown hooks before actions are created."""
-    ActionInfo.for_key(CoreAction.SNAP).on_created = _initialize_snap_action_safely
+def _install_camera_action_hooks() -> None:
+    """Install OPM preview preparation and deletion-safe camera action hooks."""
+    ActionInfo.for_key(CoreAction.SNAP).on_created = _initialize_camera_action_safely
+    ActionInfo.for_key(CoreAction.SNAP).on_triggered = _snap_with_opm_preview
     ActionInfo.for_key(
         CoreAction.TOGGLE_LIVE
     ).on_created = _initialize_live_action_safely
+    ActionInfo.for_key(
+        CoreAction.TOGGLE_LIVE
+    ).on_triggered = _toggle_live_with_opm_preview
 
 
-def _stage_explorer_world_fov_w_h(stage_explorer: StageExplorer) -> tuple[float, float]:
-    """Return camera FOV extents in physical stage-world X and Y.
+def _snap_with_opm_preview(action: QCoreAction, checked: bool) -> None:
+    """Arm illumination for the native Snap action and release it afterwards."""
+    controller = getattr(action.parent(), "opm_controller", None)
+    if controller is None:
+        snap_image(action, checked)
+        return
+    if not controller.bootstrap_complete or controller._acquisition_is_running():
+        return
+    if action.mmc.isSequenceRunning():
+        action.mmc.stopSequenceAcquisition()
+    try:
+        controller.setup_preview_mode_callback()
+        snap_image(action, checked)
+    except Exception as exc:
+        controller.warning("SNAP FAILED", str(exc))
+    finally:
+        controller.opm_nidaq.reset_outputs()
 
-    Returns
-    -------
-    tuple[float, float]
-        Axis-aligned physical stage X and Y extents in micrometers.
-    """
-    return stage_explorer.camera_fov_size_um()
+
+def _toggle_live_with_opm_preview(action: QCoreAction, checked: bool) -> None:
+    """Prepare the DAQ before the native action starts the camera."""
+    controller = getattr(action.parent(), "opm_controller", None)
+    if controller is None:
+        toggle_live(action, checked)
+        return
+    if not controller.bootstrap_complete or controller._acquisition_is_running():
+        action.setChecked(False)
+        return
+    try:
+        if not action.mmc.isSequenceRunning():
+            controller.setup_preview_mode_callback()
+        toggle_live(action, checked)
+    except Exception as exc:
+        controller.opm_nidaq.reset_outputs()
+        action.setChecked(action.mmc.isSequenceRunning())
+        controller.warning("LIVE START/STOP FAILED", str(exc))
 
 
 def _stage_explorer_display_footprint_w_h(
@@ -195,15 +233,18 @@ def _stage_explorer_display_footprint_w_h(
     with the configured symmetric mirror sweep; physical stage Y still comes from
     the acquisition camera ROI.
 
+    Parameters
+    ----------
+    stage_explorer : StageExplorer
+        Explorer attached to the active OPM window.
+
     Returns
     -------
     tuple[float, float]
         Physical stage-world X and Y footprint in micrometers.
     """
     camera_footprint = stage_explorer.camera_fov_size_um()
-    controller = getattr(stage_explorer, "_opm_controller", None) or getattr(
-        stage_explorer.window(), "opm_controller", None
-    )
+    controller = _stage_explorer_controller(stage_explorer)
     if controller is None:
         return camera_footprint
 
@@ -231,9 +272,7 @@ def _refresh_stage_explorer_display_footprint(stage_explorer: StageExplorer) -> 
     """Refresh ROI cells using the active OPM acquisition footprint."""
     overlap = stage_explorer.roi_manager.scan_overlap
     mode = stage_explorer.roi_manager.scan_mode
-    controller = getattr(stage_explorer, "_opm_controller", None) or getattr(
-        stage_explorer.window(), "opm_controller", None
-    )
+    controller = _stage_explorer_controller(stage_explorer)
     # Camera previews must follow ROI and pixel-affine changes through the
     # widget's native signals. A fixed camera-sized override freezes that FOV.
     display_footprint = None
@@ -258,13 +297,7 @@ def _refresh_stage_explorer_display_footprint(stage_explorer: StageExplorer) -> 
 def _position_with_coverslip_plane(
     position: useq.AbsolutePosition, plane: CoverslipPlane | None
 ) -> useq.AbsolutePosition:
-    """Attach a selected ROI's coverslip plane to its nested sequence.
-
-    Returns
-    -------
-    useq.AbsolutePosition
-        Position carrying the plane in nested sequence metadata.
-    """
+    """Copy the position with plane in nested sequence metadata, if supplied."""
     if plane is None:
         return position
     sequence = position.sequence or useq.MDASequence()
@@ -278,13 +311,7 @@ def _position_with_coverslip_plane(
 def _position_on_coverslip_plane(
     position: useq.AbsolutePosition, plane: CoverslipPlane | None
 ) -> useq.AbsolutePosition:
-    """Apply a plane directly to an exported literal XY position.
-
-    Returns
-    -------
-    useq.AbsolutePosition
-        Position with its predicted Z coordinate.
-    """
+    """Copy the position with Z evaluated on plane when both XY and plane exist."""
     if plane is None or position.x is None or position.y is None:
         return position
     return position.model_copy(update={"z": plane.z_at(position.x, position.y)})
@@ -293,13 +320,7 @@ def _position_on_coverslip_plane(
 def _stage_explorer_controller(
     stage_explorer: StageExplorer,
 ) -> OPMAppController | None:
-    """Return the OPM controller attached to a Stage Explorer instance.
-
-    Returns
-    -------
-    OPMAppController or None
-        Attached application controller when available.
-    """
+    """Return the Explorer's or its window's OPM controller, if attached."""
     return getattr(stage_explorer, "_opm_controller", None) or getattr(
         stage_explorer.window(), "opm_controller", None
     )
@@ -308,13 +329,7 @@ def _stage_explorer_controller(
 def _coverslip_planes_by_roi(
     stage_explorer: StageExplorer,
 ) -> WeakKeyDictionary[object, CoverslipPlane]:
-    """Return Explorer-owned calibration state keyed by upstream ROI identity.
-
-    Returns
-    -------
-    WeakKeyDictionary
-        Coverslip planes associated with live upstream ROI objects.
-    """
+    """Return the Explorer's calibration map, weakly keyed by ROI objects."""
     planes = getattr(stage_explorer, "_opm_coverslip_planes_by_roi", None)
     if planes is None:
         planes = WeakKeyDictionary()
@@ -325,13 +340,7 @@ def _coverslip_planes_by_roi(
 def _coverslip_plane_for_roi(
     stage_explorer: StageExplorer, roi: ROI
 ) -> CoverslipPlane | None:
-    """Return the plane calibrated for one Stage Explorer ROI.
-
-    Returns
-    -------
-    CoverslipPlane or None
-        Plane associated with the ROI, when it has been calibrated.
-    """
+    """Return the ROI's calibrated plane, or None before calibration."""
     return _coverslip_planes_by_roi(stage_explorer).get(roi)
 
 
@@ -359,7 +368,13 @@ def _restore_coverslip_live_mode(stage_explorer: StageExplorer) -> None:
 
 
 def _start_coverslip_calibration(stage_explorer: StageExplorer) -> None:
-    """Begin point collection in the non-projection Standard live mode."""
+    """Begin point collection in the non-projection Standard live mode.
+
+    Parameters
+    ----------
+    stage_explorer : StageExplorer
+        Explorer attached to the active OPM window.
+    """
     controller = _stage_explorer_controller(stage_explorer)
     if controller is None:
         return
@@ -520,46 +535,13 @@ def _configure_live_preview(preview_dock: CDockWidget | None) -> None:
         preview._opm_bounded_timer_filter = timer_filter
 
 
-def _stage_explorer_region_position(
-    stage_explorer: StageExplorer, roi: ROI
-) -> useq.AbsolutePosition:
-    """Return one selected ROI as a physical Stage Explorer region.
-
-    Returns
-    -------
-    useq.AbsolutePosition
-        Position containing the selected ROI grid.
-
-    Raises
-    ------
-    ValueError
-        If the selected ROI produces no positions.
-    """
-    controller = _stage_explorer_controller(stage_explorer)
-    z_position = controller.mmc.getZPosition() if controller is not None else None
-    positions = stage_explorer.positions_from_rois(
-        [roi],
-        preserve_regions=True,
-        z_pos=z_position,
-        transform=partial(
-            _transform_stage_explorer_position,
-            stage_explorer=stage_explorer,
-        ),
-    )
-    if not positions:
-        raise ValueError("The selected Stage Explorer ROI produced no positions.")
-    return positions[0]
-
-
 def _transform_stage_explorer_position(
     position: useq.AbsolutePosition, roi: ROI, *, stage_explorer: StageExplorer
 ) -> useq.AbsolutePosition:
-    """Apply an ROI's OPM coverslip model to a generic widget position.
+    """Apply the Explorer's calibrated plane for roi to an exported position.
 
-    Returns
-    -------
-    useq.AbsolutePosition
-        Position with the selected ROI's coverslip model applied.
+    Preserve the plane in nested grid metadata for ROI exports; evaluate Z
+    directly for literal positions. Return the original position without a plane.
     """
     plane = _coverslip_plane_for_roi(stage_explorer, roi)
     if position.sequence and position.sequence.grid_plan:
@@ -583,8 +565,8 @@ def _equalize_stage_explorer_xy_speed(mmc: CMMCorePlus) -> float | None:
     xy_stage = mmc.getXYStageDevice()
     if not xy_stage:
         return None
-    x_property = "MotorSpeedX-S(mm/s)"
-    y_property = "MotorSpeedY-S(mm/s)"
+    x_property = XY_SPEED_PROPERTIES["x"]
+    y_property = XY_SPEED_PROPERTIES["y"]
     if not mmc.hasProperty(xy_stage, y_property):
         return None
 
@@ -607,33 +589,12 @@ def _stage_explorer_accelerated_speeds(mmc: CMMCorePlus) -> dict[str, float]:
     if not xy_stage or point_move_speed is None:
         return {}
 
-    speed_keys = {
-        "MotorSpeedX-S(mm/s)": "move_speed_x_mm_s",
-        "MotorSpeedY-S(mm/s)": "move_speed_y_mm_s",
-    }
     accelerated: dict[str, float] = {}
-    for property_name, event_key in speed_keys.items():
+    for axis, property_name in XY_SPEED_PROPERTIES.items():
         if mmc.hasProperty(xy_stage, property_name):
-            speed_property = DeviceProperty(
-                xy_stage,
-                property_name,
-                mmc,
+            accelerated[f"move_speed_{axis}_mm_s"] = constrain_stage_speed(
+                DeviceProperty(xy_stage, property_name, mmc), 4.0 * point_move_speed
             )
-            speed = 4.0 * point_move_speed
-            has_limits = speed_property.hasLimits()
-            if type(has_limits) is bool and has_limits:
-                lower, upper = speed_property.range()
-                speed = min(max(speed, float(lower)), float(upper))
-            numeric_allowed = []
-            for value in speed_property.allowedValues():
-                try:
-                    numeric_allowed.append(float(value))
-                except (TypeError, ValueError):
-                    continue
-            if numeric_allowed:
-                at_or_below = [value for value in numeric_allowed if value <= speed]
-                speed = max(at_or_below) if at_or_below else min(numeric_allowed)
-            accelerated[event_key] = speed
 
     return accelerated
 
@@ -645,6 +606,11 @@ def _stage_explorer_channel_preset(mmc: CMMCorePlus) -> tuple[str, str]:
     ``Channel`` but does not necessarily designate it as MMCore's special
     channel group.  Prefer the designation when present, then fall back to the
     explicitly defined ``Channel`` group used by the Config Groups widget.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        Core providing the current channel configuration.
 
     Returns
     -------
@@ -678,6 +644,11 @@ def _stage_explorer_channel_preset(mmc: CMMCorePlus) -> tuple[str, str]:
 
 def _stage_explorer_blending_session_key(stage_explorer: StageExplorer) -> tuple:
     """Return settings that must remain compatible within one preview mosaic.
+
+    Parameters
+    ----------
+    stage_explorer : StageExplorer
+        Explorer attached to the active OPM window.
 
     Returns
     -------
@@ -781,11 +752,7 @@ def _stage_explorer_scratch_output(controller: OPMAppController) -> AcquisitionS
         dir=scratch_parent,
         ignore_cleanup_errors=True,
     )
-    retained_dirs = getattr(controller, "_stage_explorer_scratch_dirs", None)
-    if retained_dirs is None:
-        retained_dirs = []
-        controller._stage_explorer_scratch_dirs = retained_dirs
-    retained_dirs.append(scratch_dir)
+    controller._stage_explorer_scratch_dirs.append(scratch_dir)
     return AcquisitionSettings(
         root_path=scratch_dir.name,
         format="scratch",
@@ -794,20 +761,26 @@ def _stage_explorer_scratch_output(controller: OPMAppController) -> AcquisitionS
 
 
 def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
-    """Scan the selected ROI with the active Micro-Manager channel preset."""
-    controller = getattr(stage_explorer, "_opm_controller", None) or getattr(
-        stage_explorer.window(), "opm_controller", None
-    )
+    """Scan the selected ROI with the active Micro-Manager channel preset.
+
+    Parameters
+    ----------
+    stage_explorer : StageExplorer
+        Explorer attached to the active OPM window.
+    """
+    controller = _stage_explorer_controller(stage_explorer)
     if controller is None:
         return
-    if controller.mmc.mda.is_running():
+    if controller._acquisition_is_running() or controller._opm_acquisition_active:
         return
     selected_rois = stage_explorer.roi_manager.selected_rois()
     if not selected_rois:
         return
 
     try:
-        position = _stage_explorer_region_position(stage_explorer, selected_rois[0])
+        (position,) = stage_explorer.positions_from_rois(
+            [selected_rois[0]], z_pos=controller.mmc.getZPosition()
+        )
     except ValueError as exc:
         controller.warning("STAGE EXPLORER PREVIEW", str(exc))
         return
@@ -827,31 +800,45 @@ def _scan_stage_explorer_roi(stage_explorer: StageExplorer) -> None:
             f"Accelerated stage speeds: {accelerated}",
             "Output: preview only (not saved)",
         )
-        controller.data_handler = None
-        controller.suspend_live_preview_for_mda()
-        _prepare_stage_explorer_blended_preview(stage_explorer)
-        stage_explorer.set_mda_capture_active(True)
-        scratch_output = _stage_explorer_scratch_output(controller)
-        controller.info(
-            "STAGE EXPLORER STORAGE",
-            f"Disk-backed scratch: {scratch_output.root_path}",
-        )
-        controller._opm_mda_thread = controller.mmc.run_mda(
-            sequence, output=scratch_output
-        )
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         controller.warning("STAGE EXPLORER PREVIEW", str(exc))
-    except Exception:
+        return
+
+    scratch_count = len(controller._stage_explorer_scratch_dirs)
+    try:
+        with controller._mda_handoff(None, opm_acquisition=False):
+            _prepare_stage_explorer_blended_preview(stage_explorer)
+            stage_explorer.set_mda_capture_active(True)
+            scratch_output = _stage_explorer_scratch_output(controller)
+            controller.info(
+                "STAGE EXPLORER STORAGE",
+                f"Disk-backed scratch: {scratch_output.root_path}",
+            )
+            controller._opm_mda_thread = controller.mmc.run_mda(
+                sequence, output=scratch_output
+            )
+    except Exception as exc:
         stage_explorer.set_mda_capture_active(False)
-        controller.opm_nidaq.clear_tasks()
-        controller.restore_live_preview_after_mda(force=True)
-        raise
+        if len(controller._stage_explorer_scratch_dirs) > scratch_count:
+            controller._cleanup(
+                "remove failed preview scratch data",
+                controller._stage_explorer_scratch_dirs.pop().cleanup,
+            )
+        controller.warning("STAGE EXPLORER PREVIEW", str(exc))
 
 
 def _connect_stage_explorer_to_mda(
     stage_explorer: StageExplorer | None = None, mda_widget: MDAWidget | None = None
 ) -> None:
-    """Configure one GUI-owned Stage Explorer through its public widget API."""
+    """Configure one GUI-owned Stage Explorer through its public widget API.
+
+    Parameters
+    ----------
+    stage_explorer : StageExplorer or None
+        Explorer to configure, if present.
+    mda_widget : MDAWidget or None
+        Acquisition widget receiving exported positions, if present.
+    """
     if stage_explorer is None or mda_widget is None:
         return
     if getattr(stage_explorer, "_opm_integration_configured", False):
@@ -863,7 +850,7 @@ def _connect_stage_explorer_to_mda(
     if controller is None:
         return
 
-    if controller.mmc.isSequenceRunning() is True:
+    if controller.mmc.isSequenceRunning() or controller.mmc.mda.is_running():
         was_polling = bool(stage_explorer.poll_stage_position)
         if controller._stage_explorer_polling_was_enabled is None:
             controller._stage_explorer_polling_was_enabled = was_polling
@@ -881,7 +868,7 @@ def _connect_stage_explorer_to_mda(
     stage_explorer.set_scan_handler(_scan_stage_explorer_roi)
     stage_explorer.set_snap_lifecycle(
         prepare=lambda: _prepare_stage_explorer_blended_preview(stage_explorer),
-        cleanup=controller.opm_nidaq.clear_tasks,
+        cleanup=controller.opm_nidaq.reset_outputs,
     )
     stage_explorer.set_roi_position_transform(
         partial(
@@ -897,6 +884,7 @@ def _connect_stage_explorer_to_mda(
     _install_stage_explorer_coverslip_controls(stage_explorer)
 
     def _on_send_to_mda(positions: list, clear: bool) -> None:
+        """Import exported positions, replacing the previous plan when requested."""
         if clear:
             mda_widget.stage_positions.setValue(positions)
         else:
@@ -932,7 +920,7 @@ def _create_opm_settings_widget(parent: MicroManagerGUI) -> OPMSettingsV2:
 
 def _ensure_opm_widget_registered() -> None:
     """Register the OPM settings widget with pymmcore-gui exactly once."""
-    _install_safe_core_action_initializers()
+    _install_camera_action_hooks()
     WidgetActionInfo.for_key(
         WidgetAction.STAGE_EXPLORER
     ).create_widget = _create_opm_stage_explorer
@@ -992,13 +980,7 @@ def enhance_main_window(main_window: MicroManagerGUI) -> OPMSettingsV2:
 
 
 class ConfigStore:
-    """Provide a reloadable wrapper around an OPM JSON configuration.
-
-    Parameters
-    ----------
-    path : Path
-        Path to the JSON configuration file.
-    """
+    """Provide a reloadable wrapper around an OPM JSON configuration."""
 
     def __init__(self, path: Path) -> None:
         """Create a config store and immediately load the JSON file.
@@ -1048,11 +1030,19 @@ class _WindowCloseFilter(QObject):
     """Run OPM teardown before Micro-Manager resets its hardware core."""
 
     def __init__(self, controller: OPMAppController, parent: MicroManagerGUI) -> None:
+        """Parent the close filter to the window managed by the controller."""
         super().__init__(parent)
         self._controller = controller
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Defer a close event until any active acquisition stops safely.
+
+        Parameters
+        ----------
+        watched : QObject
+            Object receiving the event.
+        event : QEvent
+            Qt event to filter before window shutdown.
 
         Returns
         -------
@@ -1067,13 +1057,7 @@ class _WindowCloseFilter(QObject):
 
 
 class OPMAppController:
-    """Manage MMGUI, OPM hardware, live-state updates, and MDA execution.
-
-    Parameters
-    ----------
-    config_path : Path
-        Path to the OPM JSON configuration file.
-    """
+    """Manage MMGUI, OPM hardware, live-state updates, and MDA execution."""
 
     debug = staticmethod(partial(debug, enabled=DEBUGGING))
     info = staticmethod(info)
@@ -1121,6 +1105,8 @@ class OPMAppController:
             if simulate_hardware is None
             else bool(simulate_hardware)
         )
+        self._demo_config_dir: TemporaryDirectory | None = None
+        self._simulation: SimulatedMicroscope | None = None
 
         self.win = None
         self.mmc = None
@@ -1129,7 +1115,6 @@ class OPMAppController:
         self.opm_ao_mirror = None
         self.opm_nidaq = None
         self.opm_picard_shutter = None
-        self.ob1_controller = None
         self.opm_engine = None
         self.data_handler = None
         self._picard_state_timer = None
@@ -1140,13 +1125,14 @@ class OPMAppController:
         self._stage_explorer_scratch_dirs: list[TemporaryDirectory] = []
         self._opm_mda_thread = None
         self._suspended_live_preview = None
-        self._live_action_was_enabled = None
+        self._live_exposure_before_mda: float | None = None
+        self._suspended_hardware_controls: dict[QAction | QWidget, bool] = {}
+        self._core_signal_connections: list[tuple[Any, Callable[..., Any]]] = []
         self._opm_acquisition_active = False
         self._opm_scan_footprint_active = False
         self._updating_live_state = False
         self._window_close_filter = None
         self._shutdown_poll_timer = None
-        self._shutdown_requested = False
         self._shutdown_in_progress = False
         self._shutdown_complete = False
         self.bootstrap_complete = False
@@ -1175,11 +1161,23 @@ class OPMAppController:
     def finish_bootstrap(self) -> None:
         """Attach OPM UI and hardware after pymmcore-gui restores its layout."""
         self.initialize_hardware()
+        if self.simulate_hardware:
+            from opm_v2.simulation.config import demo_specimen
+            from opm_v2.simulation.microscope import SimulatedMicroscope
+
+            self._simulation = SimulatedMicroscope(
+                self.mmc,
+                self.config,
+                self.opm_nidaq,
+                self.opm_ao_mirror,
+                self.opm_picard_shutter,
+                sample=demo_specimen(self.mmc, self.config),
+            )
+            self._simulation.configure_live_powers()
         self.opm_settings_widget = enhance_main_window(self.win)
         self.opm_engine = OPMEngineV2(
             self.mmc,
             self.config_path,
-            simulate_hardware=self.simulate_hardware,
             config=self.config,
             post_teardown=self.prepare_live_preview_after_mda,
         )
@@ -1191,6 +1189,28 @@ class OPMAppController:
         """Create Micro-Manager GUI using its public bootstrap and widget APIs."""
         _ensure_opm_widget_registered()
         mm_config = self._mm_config
+        if self.simulate_hardware:
+            if self._provided_mmcore is not None:
+                core = self._provided_mmcore
+                if any(
+                    core.getDeviceLibrary(device)
+                    not in {"DemoCamera", "Utilities", "SequenceTester"}
+                    for device in core.getLoadedDevices()
+                    if device != "Core"
+                ):
+                    raise ValueError(
+                        "Simulation requires a demo-only Micro-Manager core"
+                    )
+            if mm_config is None or (
+                mm_config is False and self._provided_mmcore is None
+            ):
+                mm_config = (
+                    False if self._provided_mmcore is not None else "MMConfig_demo.cfg"
+                )
+            if mm_config is not False and str(mm_config) != "MMConfig_demo.cfg":
+                raise ValueError(
+                    "Simulation requires the Micro-Manager demo configuration"
+                )
         if mm_config is None:
             mm_config = (
                 False
@@ -1204,15 +1224,20 @@ class OPMAppController:
         )
         self.mmc = self.win.mmcore
         self.win.opm_controller = self
+        if self.simulate_hardware:
+            self._prepare_demo()
         self._window_close_filter = _WindowCloseFilter(self, self.win)
         self.win.installEventFilter(self._window_close_filter)
 
         self.mda_widget = self.win.get_widget(WidgetAction.MDA_WIDGET)
+        # The native widget plans acquisitions; OPM owns Run and safe STOP.
+        self.mda_widget.control_btns.hide()
         header = self.mda_widget.stage_positions._table.horizontalHeader()
         if header is not None:
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
             header.setMinimumSectionSize(75)
         self.disable_native_mda_channels()
+        self.configure_absolute_mda_z_bounds()
         self.configure_transposed_mda_grid_bounds()
 
         if DEBUGGING:
@@ -1222,6 +1247,21 @@ class OPMAppController:
             "GUI CREATED",
             f"MM config: {mm_config}",
         )
+
+    def _prepare_demo(self) -> None:
+        """Configure demo devices and keep their settings separate from the instrument."""
+        from opm_v2.simulation.config import (
+            load_demo_live_controls,
+            prepare_demo_config,
+        )
+
+        self._demo_config_dir = TemporaryDirectory(prefix="opm-demo-")
+        directory = Path(self._demo_config_dir.name)
+        self.config_store.replace(prepare_demo_config(self.mmc, self.config, directory))
+        self.config_path = self.config_store.path = directory / "opm_config.json"
+        self.config_path.write_text(json.dumps(self.config, indent=4))
+        if "OPM-live-mode" not in self.mmc.getLoadedDevices():
+            load_demo_live_controls(self.mmc, "0-Standard")
 
     def _acquisition_is_running(self) -> bool:
         """Return whether an MDA runner or its application-owned thread is active.
@@ -1260,7 +1300,6 @@ class OPMAppController:
         if self._shutdown_complete:
             return True
 
-        self._shutdown_requested = True
         self._stop_app_timers()
         if self._acquisition_is_running():
             if self.opm_engine is not None:
@@ -1298,11 +1337,11 @@ class OPMAppController:
             QTimer.singleShot(0, self.win.close)
 
     def _cleanup(self, label: str, callback: Callable[..., Any]) -> None:
-        """Run one best-effort shutdown operation without skipping later ones."""
+        """Run one best-effort resource cleanup without skipping later ones."""
         try:
             callback()
         except Exception as exc:
-            self.warning("OPM SHUTDOWN WARNING", f"{label}: {exc}")
+            self.warning("OPM CLEANUP WARNING", f"{label}: {exc}")
 
     def shutdown(self) -> None:
         """Release every application-owned resource exactly once."""
@@ -1319,28 +1358,41 @@ class OPMAppController:
             if self._shutdown_poll_timer is not None:
                 self._shutdown_poll_timer.stop()
 
+            for signal, callback in self._core_signal_connections:
+                self._cleanup(
+                    "disconnect core signal", partial(signal.disconnect, callback)
+                )
+            self._core_signal_connections.clear()
+
             if self.mmc is not None and self.mmc.isSequenceRunning():
                 self._cleanup(
                     "stop live camera sequence",
                     self.mmc.stopSequenceAcquisition,
                 )
+                self._cleanup("clear camera buffer", self.mmc.clearCircularBuffer)
+            viewer_cleanup = getattr(self.win, "_opm_acquisition_viewer_cleanup", None)
+            if viewer_cleanup is not None:
+                self._cleanup("release acquisition viewers", viewer_cleanup.dispose_all)
             if self.data_handler is not None:
+                if self._opm_mda_thread is not None:
+                    self._cleanup(
+                        "finalize acquisition writer",
+                        self.data_handler.finalize_pending,
+                    )
                 self._cleanup("close acquisition writer", self.data_handler.close)
                 self.data_handler = None
             if self.opm_nidaq is not None:
-                self._cleanup("clear NI-DAQ tasks", self.opm_nidaq.clear_tasks)
+                self._cleanup("reset NI-DAQ outputs", self.opm_nidaq.reset_outputs)
             if self.opm_picard_shutter is not None:
                 self._cleanup(
                     "close Picard shutter",
                     self.opm_picard_shutter.shutDown,
                 )
-            if (
-                self.ob1_controller is not None
-                and self.ob1_controller.board is not None
-            ):
-                self._cleanup("close OB1 controller", self.ob1_controller.close_board)
             if self.opm_ao_mirror is not None:
                 self._cleanup("disconnect AO mirror", self.opm_ao_mirror.disconnect)
+            if self._simulation is not None:
+                self._cleanup("release simulated devices", self._simulation.close)
+                self._simulation = None
 
             scratch_count = len(self._stage_explorer_scratch_dirs)
             if scratch_count:
@@ -1354,11 +1406,13 @@ class OPMAppController:
                     f"remove Stage Explorer scratch data {scratch_dir.name}",
                     scratch_dir.cleanup,
                 )
+            if self._demo_config_dir is not None:
+                self._cleanup("remove demo settings", self._demo_config_dir.cleanup)
+                self._demo_config_dir = None
 
             AOMirror.reset_instance()
             OPMNIDAQ.reset_instance()
             PicardShutter.reset_instance()
-            OB1Controller.reset_instance()
             self._opm_mda_thread = None
             self.info("OPM SHUTDOWN COMPLETE", "Application resources released.")
         finally:
@@ -1385,6 +1439,29 @@ class OPMAppController:
             channel_checkbox.setChecked(False)
             channel_checkbox.setEnabled(False)
             channel_checkbox.setToolTip(explanation)
+
+    def configure_absolute_mda_z_bounds(self) -> None:
+        """Expose only native absolute Z bounds; OPM owns the slab spacing."""
+        z_plan = self.mda_widget.z_plan
+        z_plan.setMode("top_bottom")
+        z_plan.setGoUp(True)
+        for button in (z_plan._btn_range, z_plan._button_above_below):
+            button.hide()
+            button.setEnabled(False)
+        explanation = (
+            "OPM determines slab spacing and order from the acquisition geometry."
+        )
+        for control in (
+            z_plan.step,
+            z_plan.steps,
+            z_plan._use_suggested_btn,
+            *z_plan._direction_group.buttons(),
+        ):
+            control.setEnabled(False)
+            control.setToolTip(explanation)
+        z_plan.setToolTip(
+            "Absolute top/bottom bounds of a top-level grid. " + explanation
+        )
 
     def configure_transposed_mda_grid_bounds(self) -> None:
         """Map camera-oriented grid controls onto the physical XY stage axes."""
@@ -1436,7 +1513,19 @@ class OPMAppController:
         top: bool | None = None,
         left: bool | None = None,
     ) -> None:
-        """Mark or visit one camera-oriented bound using swapped stage axes."""
+        """Mark or visit one camera-oriented bound using swapped stage axes.
+
+        Parameters
+        ----------
+        bounds_control : widget
+            Grid bounds editor with mark/visit mode and four coordinate controls.
+        _checked : bool
+            Unused clicked signal argument.
+        top : bool or None
+            True selects top (physical X), False bottom, None leaves X unchanged.
+        left : bool or None
+            True selects left (physical Y), False right, None leaves Y unchanged.
+        """
         xy_stage = self.mmc.getXYStageDevice()
         current_x = float(self.mmc.getXPosition(xy_stage))
         current_y = float(self.mmc.getYPosition(xy_stage))
@@ -1481,20 +1570,9 @@ class OPMAppController:
         # AO mirror
         # ------------------------------------------------------------------------------#
 
-        self.opm_ao_mirror = AOMirror(
-            wfc_config_file_path=Path(self.config["AOMirror"]["wfc_config_path"]),
-            haso_config_file_path=Path(self.config["AOMirror"]["haso_config_path"]),
-            interaction_matrix_file_path=Path(
-                self.config["AOMirror"]["wfc_correction_path"]
-            ),
-            system_flat_file_path=Path(self.config["AOMirror"]["wfc_flat_path"]),
-            n_modes=32,
-            n_positions=1,
-            modes_to_ignore=[],
-            simulate=self.simulate_hardware,
+        self.opm_ao_mirror = AOMirror.from_config(
+            self.config["AOMirror"], simulate=self.simulate_hardware
         )
-        self.opm_ao_mirror.apply_system_flat_voltage()
-
         self.debug(
             "AO MIRROR INITIALIZED",
             f"System flat: {self.config['AOMirror']['wfc_flat_path']}",
@@ -1505,28 +1583,26 @@ class OPMAppController:
         # NIDAQ
         # ------------------------------------------------------------------------------#
 
-        daq_type = MockOPMNIDAQ if self.simulate_hardware else OPMNIDAQ
-        self.opm_nidaq = daq_type(
+        self.opm_nidaq = OPMNIDAQ(
             name=str(self.config["NIDAQ"]["name"]),
             scan_type=str(self.config["NIDAQ"]["scan_type"]),
             exposure_ms=float(self.config["Camera"]["exposure_ms"]),
             laser_blanking=bool(self.config["acq_config"]["DAQ"]["laser_blanking"]),
             image_mirror_calibration=float(
-                str(self.config["NIDAQ"]["image_mirror_calibration"])
+                self.config["NIDAQ"]["image_mirror_calibration"]
             ),
             projection_mirror_calibration=float(
-                str(self.config["NIDAQ"]["projection_mirror_calibration"])
+                self.config["NIDAQ"]["projection_mirror_calibration"]
             ),
             image_mirror_neutral_v=float(
-                str(self.config["NIDAQ"]["image_mirror_neutral_v"])
+                self.config["NIDAQ"]["image_mirror_neutral_v"]
             ),
             projection_mirror_neutral_v=float(
-                str(self.config["NIDAQ"]["projection_mirror_neutral_v"])
+                self.config["NIDAQ"]["projection_mirror_neutral_v"]
             ),
-            image_mirror_step_um=float(
-                str(self.config["NIDAQ"]["image_mirror_step_um"])
-            ),
+            image_mirror_step_um=float(self.config["NIDAQ"]["image_mirror_step_um"]),
             verbose=bool(self.config["NIDAQ"]["verbose"]),
+            simulate=self.simulate_hardware,
         )
         self.opm_nidaq.reset()
 
@@ -1552,21 +1628,6 @@ class OPMAppController:
             "Startup state: closed",
         )
 
-        # ------------------------------------------------------------------------------#
-        # Fluidics
-        # ------------------------------------------------------------------------------#
-
-        if bool(self.config["OPM"].get("fluidics_enabled", False)):
-            self.ob1_controller = OB1Controller(
-                port=str(self.config["OB1"]["port"]),
-                to_OB1_pin=int(self.config["OB1"]["to_OB1_pin"]),
-                from_OB1_pin=int(self.config["OB1"]["from_OB1_pin"]),
-                simulate=self.simulate_hardware,
-            )
-            self.debug("FLUIDICS INITIALIZED", "OB1 controller enabled")
-        else:
-            self.debug("FLUIDICS SKIPPED", "config['OPM']['fluidics_enabled'] is false")
-
     def connect_signals(self) -> None:
         """Connect Micro-Manager and OPM widget signals to controller methods."""
         self.opm_settings_widget.settings_changed.connect(self.update_config_snapshot)
@@ -1574,11 +1635,6 @@ class OPMAppController:
         self.opm_settings_widget.stop_requested.connect(self.request_opm_stop)
         self.opm_settings_widget.picard_shutter_requested.connect(
             self.set_picard_shutter_open
-        )
-        self.mmc.mda.events.sequenceFinished.connect(self._on_mda_sequence_finished)
-        self.mmc.mda.events.sequenceStarted.connect(self._on_mda_sequence_started)
-        self.mmc.mda.events.sequenceFinished.connect(
-            self.opm_settings_widget.set_acquisition_idle
         )
         self.sync_picard_shutter_button()
         self._picard_state_timer = QTimer(self.win)
@@ -1617,22 +1673,48 @@ class OPMAppController:
         )
         self._schedule_stage_explorer_configuration()
 
-        # Changes to the mm config
-        self.mmc.events.configSet.connect(self.update_live_state)
+        # Track Core connections because the provided core can outlive this window.
+        events = self.mmc.events
+        mda_events = self.mmc.mda.events
+        self._core_signal_connections = [
+            (mda_events.sequenceFinished, self._on_mda_sequence_finished),
+            (mda_events.sequenceStarted, self._on_mda_sequence_started),
+            (
+                mda_events.sequenceFinished,
+                self.opm_settings_widget.set_acquisition_idle,
+            ),
+            (events.configSet, self._on_live_controls_changed),
+            (events.exposureChanged, self._on_live_controls_changed),
+            (events.exposureChanged, self._schedule_live_preview_refresh_interval),
+            (
+                events.continuousSequenceAcquisitionStarting,
+                self.setup_preview_mode_callback,
+            ),
+            (
+                events.continuousSequenceAcquisitionStarted,
+                self._on_live_sequence_started,
+            ),
+            (events.sequenceAcquisitionStopped, self._on_live_sequence_stopped),
+        ]
+        for device, prop in (
+            (self.config["Camera"]["camera_id"], "Exposure"),
+            ("ImageGalvoMirrorRange", "Position"),
+            ("OPM-live-mode", "Label"),
+            ("ImageCameraCrop", "Label"),
+            ("Laser", "Label"),
+        ):
+            self._core_signal_connections.append(
+                (
+                    events.devicePropertyChanged(device, prop),
+                    self._on_live_controls_changed,
+                )
+            )
+        for signal, callback in self._core_signal_connections:
+            signal.connect(callback)
         self.update_live_state()
 
-        # Connect live preview
-        self.mmc.events.continuousSequenceAcquisitionStarting.connect(
-            self.setup_preview_mode_callback
-        )
-        self.mmc.events.continuousSequenceAcquisitionStarted.connect(
-            self._on_live_sequence_started
-        )
-        self.mmc.events.exposureChanged.connect(
-            self._schedule_live_preview_refresh_interval
-        )
-        self.mmc.events.sequenceAcquisitionStopped.connect(
-            self._on_live_sequence_stopped
+        self.opm_settings_widget.cmbx_ao_starting_correction.currentIndexChanged.connect(
+            self.update_ao_mirror_state
         )
 
         self.debug(
@@ -1641,7 +1723,8 @@ class OPMAppController:
             "OPM run button -> OPM acquisition",
             "OPM STOP button -> cooperative software-boundary stop",
             "Picard shutter button -> O2-O3 shutter state",
-            "mmc.events.configSet -> update_live_state",
+            "MMCore live settings -> camera and DAQ update",
+            "AO starting correction -> update_ao_mirror_state",
             "continuousSequenceAcquisitionStarting -> setup_preview_mode_callback",
             "Live start/stop -> suspend/restore Stage Explorer polling",
         )
@@ -1705,16 +1788,17 @@ class OPMAppController:
         if viewers_manager is not None:
             viewers_manager._follow_acquisition = enabled
 
+    def _existing_stage_explorer(self) -> StageExplorer | None:
+        """Return the Explorer dock's widget without creating it."""
+        try:
+            return self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
+        except (KeyError, RuntimeError):
+            return None
+
     def _set_stage_explorer_frame_updates(self, enabled: bool) -> None:
         """Use the widget's idempotent MDA frame subscription property."""
-        try:
-            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
-        except (KeyError, RuntimeError):
-            return
-        if explorer is None:
-            return
-        _connect_stage_explorer_to_mda(explorer, self.mda_widget)
-        explorer.mda_frame_updates_enabled = enabled
+        if (explorer := self._configure_stage_explorer()) is not None:
+            explorer.mda_frame_updates_enabled = enabled
 
     def _set_stage_explorer_position_polling(self, enabled: bool) -> None:
         """Suspend Explorer's serial position queries during an OPM acquisition."""
@@ -1726,11 +1810,7 @@ class OPMAppController:
         elif self._stage_explorer_polling_was_enabled is not None:
             return
 
-        try:
-            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
-        except (KeyError, RuntimeError):
-            return
-        if explorer is None:
+        if (explorer := self._existing_stage_explorer()) is None:
             return
 
         if enabled:
@@ -1742,6 +1822,15 @@ class OPMAppController:
         self._stage_explorer_polling_was_enabled = previous
         if previous:
             explorer.poll_stage_position = False
+
+    def _set_acquisition_view_updates(self, enabled: bool) -> None:
+        """Switch native viewer updates and stage polling together for OPM MDA."""
+        self._set_mda_follow_acquisition(enabled)
+        self._set_stage_explorer_frame_updates(enabled)
+        self._set_stage_explorer_position_polling(enabled)
+        if not enabled:
+            self._opm_preview_last_frame = -1
+            self._opm_scan_footprint_active = False
 
     def _on_live_sequence_started(self) -> None:
         """Stop Stage Explorer hardware polling while Live owns the camera loop."""
@@ -1780,19 +1869,18 @@ class OPMAppController:
 
     def _on_live_sequence_stopped(self, _camera_label: str | None = None) -> None:
         """Release Live resources and restore Explorer polling."""
+        if self._acquisition_is_running() or self._opm_acquisition_active:
+            return
         if self.opm_nidaq is not None:
             try:
-                if self.opm_nidaq.running():
-                    self.opm_nidaq.stop_waveform_playback()
-                self.opm_nidaq.clear_tasks()
+                self.opm_nidaq.reset_outputs()
             except Exception as exc:
                 self.warning("LIVE STOP WARNING", f"DAQ cleanup failed: {exc}")
         try:
             self.mmc.clearCircularBuffer()
         except RuntimeError as exc:
             self.warning("LIVE STOP WARNING", f"Camera buffer cleanup failed: {exc}")
-        if not self.mmc.mda.is_running() and not self._opm_acquisition_active:
-            self._set_stage_explorer_position_polling(True)
+        self._set_stage_explorer_position_polling(True)
 
     def sync_live_button_state(self) -> None:
         """Clear a stale live-button highlight after an MDA camera sequence."""
@@ -1807,11 +1895,31 @@ class OPMAppController:
         """Prevent the live preview timer from consuming MDA camera frames."""
         if self.mmc.isSequenceRunning():
             self.mmc.stopSequenceAcquisition()
+        self._live_exposure_before_mda = self.mmc.getExposure()
+        self._set_stage_explorer_position_polling(False)
 
         live_action = self.win.get_action(CoreAction.TOGGLE_LIVE)
-        self._live_action_was_enabled = live_action.isEnabled()
         live_action.setChecked(False)
-        live_action.setEnabled(False)
+        controls = [live_action, self.win.get_action(CoreAction.SNAP)]
+        if (explorer := self._existing_stage_explorer()) is not None:
+            controls.append(explorer.toolBar().poll_stage_action)
+        controls.extend(self.win.findChildren(OCToolBar))
+        for key in (
+            WidgetAction.CONFIG_GROUPS,
+            WidgetAction.PROP_BROWSER,
+            WidgetAction.STAGE_CONTROL,
+            WidgetAction.CAMERA_ROI,
+        ):
+            controls.append(self.win.get_action(key))
+            try:
+                controls.append(self.win.get_widget(key, create=False))
+            except KeyError:
+                pass
+        self._suspended_hardware_controls = {
+            control: control.isEnabled() for control in controls
+        }
+        for control in controls:
+            control.setEnabled(False)
         viewers_manager = getattr(self.win, "_viewers_manager", None)
         preview_dock = getattr(viewers_manager, "_current_image_preview", None)
         preview = preview_dock.widget() if preview_dock is not None else None
@@ -1828,24 +1936,141 @@ class OPMAppController:
         self._suspended_live_preview = preview
 
     def restore_live_preview_after_mda(self, force: bool = False) -> None:
-        """Reconnect a suspended live preview after the OPM MDA thread exits."""
+        """Reconnect a suspended live preview after the OPM MDA thread exits.
+
+        Parameters
+        ----------
+        force : bool
+            Restore controls immediately after a failed dispatch, without waiting
+            for an acquisition thread to start.
+        """
         if not force and (
             self._opm_mda_thread is None or self._opm_mda_thread.is_alive()
         ):
             return
 
+        if (
+            self._opm_mda_thread is not None
+            and not self._opm_mda_thread.is_alive()
+            and self.data_handler is not None
+        ):
+            # The upstream relay is joined by the worker, but its stop signal
+            # can arrive before the final notification is enqueued.
+            try:
+                self.data_handler.finalize_pending()
+            except Exception as exc:
+                self.warning("ACQUISITION FINALIZATION FAILED", str(exc))
+            # A short acquisition may finish before the writer's first frame.
+            if self.data_handler.get_preview_state()[0] > self._opm_preview_last_frame:
+                self.sync_opm_mda_preview(force=True)
+
         preview = self._suspended_live_preview
         if preview is not None:
-            self.mmc.events.sequenceAcquisitionStarted.connect(
-                preview._on_streaming_start
+            self._cleanup(
+                "reconnect live preview",
+                partial(
+                    self.mmc.events.sequenceAcquisitionStarted.connect,
+                    preview._on_streaming_start,
+                ),
             )
-        if self._live_action_was_enabled is not None:
-            self.win.get_action(CoreAction.TOGGLE_LIVE).setEnabled(
-                self._live_action_was_enabled
-            )
+        for control, enabled in self._suspended_hardware_controls.items():
+            try:
+                control.setEnabled(enabled)
+            except RuntimeError:
+                # A dock may have been destroyed during the acquisition.
+                pass
         self._suspended_live_preview = None
-        self._live_action_was_enabled = None
+        self._live_exposure_before_mda = None
+        self._suspended_hardware_controls.clear()
         self._opm_mda_thread = None
+        self._set_stage_explorer_position_polling(True)
+
+    @contextmanager
+    def _mda_handoff(
+        self, handler: OpmDataHandler | None, *, opm_acquisition: bool
+    ) -> Iterator[None]:
+        """Transfer hardware ownership to one MDA, rolling back a failed dispatch.
+
+        Parameters
+        ----------
+        handler : OpmDataHandler or None
+            Writer for a saved OPM acquisition; previews and immediate AO have
+            no OPM image writer.
+        opm_acquisition : bool
+            Use OPM viewer updates and cooperative STOP rather than the native
+            Stage Explorer preview lifecycle.
+
+        Yields
+        ------
+        None
+            Hardware and controls prepared for the caller to dispatch its MDA.
+        """
+        # A finished worker may still be awaiting the GUI timer's cleanup.
+        # Finalize its writer before replacing it with the next acquisition's.
+        self.restore_live_preview_after_mda()
+        self.data_handler = handler
+        try:
+            self.opm_engine.set_config(self.config)
+            self.opm_engine.set_tile_retry_prepare(
+                handler.prepare_tile_retry if handler is not None else None
+            )
+            if handler is not None:
+                handler.set_finish_reason_getter(
+                    lambda: self.mmc.mda.status.finish_reason
+                )
+            self.suspend_live_preview_for_mda()
+            self.opm_engine.clear_safe_stop()
+            if opm_acquisition:
+                self._set_acquisition_view_updates(False)
+                self._opm_acquisition_active = True
+            self.opm_settings_widget.set_acquisition_running(True)
+            self.opm_settings_widget.stop_button.setEnabled(opm_acquisition)
+            yield
+        except Exception as exc:
+            self._rollback_mda_handoff(exc, opm_acquisition=opm_acquisition)
+            raise
+
+    def _rollback_mda_handoff(self, error: Exception, *, opm_acquisition: bool) -> None:
+        """Release hardware, writer, and controls after a dispatch failure.
+
+        Parameters
+        ----------
+        error : Exception
+            Exception that prevented the acquisition from starting.
+        opm_acquisition : bool
+            Whether OPM-specific viewer updates were suspended for the dispatch.
+        """
+        if self.mmc.isSequenceRunning():
+            self._cleanup(
+                "stop failed dispatch camera", self.mmc.stopSequenceAcquisition
+            )
+        self._cleanup("reset failed dispatch DAQ", self.opm_nidaq.reset_outputs)
+        self._cleanup("clear camera buffer", self.mmc.clearCircularBuffer)
+        self._opm_acquisition_active = False
+        self._opm_scan_footprint_active = False
+        self.opm_engine.clear_safe_stop()
+        self.opm_engine.set_tile_retry_prepare(None)
+        if opm_acquisition:
+            self._cleanup(
+                "restore acquisition viewers",
+                partial(self._set_acquisition_view_updates, True),
+            )
+            self._cleanup(
+                "restore Explorer footprint", self.refresh_stage_explorer_footprint
+            )
+        if self.data_handler is not None:
+            self._cleanup(
+                "finalize failed dispatch writer",
+                partial(self.data_handler.abort_dispatch, error),
+            )
+            self.data_handler = None
+        self._cleanup(
+            "restore live controls",
+            partial(self.restore_live_preview_after_mda, force=True),
+        )
+        self._cleanup(
+            "unlock OPM settings", self.opm_settings_widget.set_acquisition_idle
+        )
 
     def set_picard_shutter_open(self, is_open: bool) -> None:
         """Apply a Picard shutter state requested by the settings widget.
@@ -1864,6 +2089,8 @@ class OPMAppController:
                 self.opm_picard_shutter.openShutter()
             else:
                 self.opm_picard_shutter.closeShutter()
+        except (RuntimeError, TimeoutError) as exc:
+            self.warning("PICARD SHUTTER UPDATE FAILED", str(exc))
         finally:
             self.sync_picard_shutter_button()
 
@@ -1889,9 +2116,24 @@ class OPMAppController:
         config : dict
             Complete OPM configuration represented by current GUI controls.
         """
+        old_acq = self.config["acq_config"]
+        new_acq = config["acq_config"]
+        live_changed = (
+            any(
+                old_acq["camera_roi"][key] != new_acq["camera_roi"][key]
+                for key in ("center_x", "center_y", "crop_x")
+            )
+            or old_acq["DAQ"]["laser_blanking"] != new_acq["DAQ"]["laser_blanking"]
+        )
         self.config_store.replace(config)
-        if self.opm_engine is not None:
+        if (
+            self.opm_engine is not None
+            and not self._acquisition_is_running()
+            and not self._opm_acquisition_active
+        ):
             self.opm_engine.set_config(self.config)
+        if live_changed and self.mmc is not None:
+            self._on_live_controls_changed()
         # An inactive Explorer always uses the physical camera FOV, so ordinary
         # settings edits cannot change its footprint.  Retiling every ROI on
         # each spin-box update is especially expensive for a 128-pixel crop.
@@ -1900,32 +2142,36 @@ class OPMAppController:
 
     def refresh_stage_explorer_footprint(self) -> None:
         """Refresh an existing Explorer without creating its dock implicitly."""
-        try:
-            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
-        except (KeyError, RuntimeError):
-            return
-        if explorer is not None:
-            _connect_stage_explorer_to_mda(explorer, self.mda_widget)
+        if (explorer := self._configure_stage_explorer()) is not None:
             _refresh_stage_explorer_display_footprint(explorer)
 
     def _schedule_stage_explorer_configuration(self, *_args: object) -> None:
         """Configure an Explorer after pymmcore-gui has created its dock."""
         QTimer.singleShot(0, self._configure_stage_explorer)
 
-    def _configure_stage_explorer(self) -> None:
-        """Attach OPM behavior through the public Stage Explorer API."""
-        try:
-            explorer = self.win.get_widget(WidgetAction.STAGE_EXPLORER, create=False)
-        except (KeyError, RuntimeError):
-            return
+    def _configure_stage_explorer(self) -> StageExplorer | None:
+        """Attach OPM behavior and return the existing Explorer, if present."""
+        explorer = self._existing_stage_explorer()
         if explorer is not None:
             _connect_stage_explorer_to_mda(explorer, self.mda_widget)
+        return explorer
 
-    def update_live_state(
-        self, device_name: str | None = None, property_name: str | None = None
-    ) -> None:
+    def _on_live_controls_changed(self, *_args: object) -> None:
+        """Do not let GUI property signals reconfigure an active MDA camera."""
+        if (
+            not self._shutdown_in_progress
+            and not self._shutdown_complete
+            and not self._acquisition_is_running()
+            and not self._opm_acquisition_active
+        ):
+            try:
+                self.update_live_state()
+            except (RuntimeError, ValueError) as exc:
+                self.warning("LIVE CONFIGURATION FAILED", str(exc))
+
+    def update_live_state(self) -> None:
         """Apply one non-reentrant live camera and DAQ configuration update."""
-        if getattr(self, "_updating_live_state", False):
+        if self._updating_live_state:
             self.debug(
                 "LIVE STATE SKIPPED",
                 "A camera/DAQ configuration update is already in progress.",
@@ -1933,37 +2179,19 @@ class OPMAppController:
             return
         self._updating_live_state = True
         try:
-            self._update_live_state_once(device_name, property_name)
+            self._update_live_state_once()
         finally:
             self._updating_live_state = False
 
-    def _update_live_state_once(
-        self, device_name: str | None = None, property_name: str | None = None
-    ) -> None:
+    def _update_live_state_once(self) -> None:
         """Apply live camera, DAQ, and channel state after MM config changes.
 
         The callback may temporarily stop continuous sequence acquisition while
         the DAQ waveform and camera settings are updated, then restart preview.
 
-        Parameters
-        ----------
-        device_name : str or None
-            Micro-Manager device that emitted the configuration change.
-        property_name : str or None
-            Device property that changed.
         """
         daq_config = self.config["acq_config"]["DAQ"]
         camera_roi = self.config["acq_config"]["camera_roi"]
-
-        # Ignore shutter signals
-        if device_name == self.mmc.getShutterDevice() and property_name == "State":
-            return
-
-        self.debug(
-            "LIVE STATE TRIGGERED",
-            f"Device name: {device_name}",
-            f"Property name: {property_name}",
-        )
 
         if "OPM-live-mode" not in set(self.mmc.getLoadedDevices()):
             self.debug(
@@ -1971,10 +2199,6 @@ class OPMAppController:
                 "The active Micro-Manager configuration has no OPM-live-mode device.",
             )
             return
-
-        # ------------------------------------------------------------------------------#
-        # OPM live modes
-        # ------------------------------------------------------------------------------#
 
         opm_mode = self.mmc.getProperty("OPM-live-mode", "Label")
         if opm_mode == "0-Standard":
@@ -1985,40 +2209,20 @@ class OPMAppController:
             self.warning("UNKNOWN LIVE MODE", f"OPM-live-mode: {opm_mode}")
             return
 
-        # ------------------------------------------------------------------------------#
-        # Update the DAQ state
-        # ------------------------------------------------------------------------------#
-
-        # Stop / restart live preview
-        restart_sequence = False
-        if self.mmc.isSequenceRunning():
-            self.mmc.stopSequenceAcquisition()
-            restart_sequence = True
-
-        # Stop the DAQ playback
-        if self.opm_nidaq.running():
-            self.opm_nidaq.stop_waveform_playback()
-
-        # Get the current camera exposure
-        exposure_ms = round(
-            float(self.mmc.getProperty(self.config["Camera"]["camera_id"], "Exposure")),
-            1,
-        )
-
-        # The combined live preset gates both physical lasers on the same frame.
+        camera = str(self.config["Camera"]["camera_id"])
+        current_exposure_ms = round(float(self.mmc.getExposure()), 1)
+        exposure_ms = current_exposure_ms
         image_mirror_range_um = np.round(
             float(self.mmc.getProperty("ImageGalvoMirrorRange", "Position")),
             0,
         )
 
-        # Create the channel states list needed for the DAQ waveform
         active_channel_id = self.mmc.getProperty("Laser", "Label")
+        selected_channels = COMBINED_CHANNELS.get(
+            active_channel_id, (active_channel_id,)
+        )
         channel_states = [
-            (
-                channel_id in COMBINED_CHANNELS[active_channel_id]
-                if active_channel_id in COMBINED_CHANNELS
-                else active_channel_id == channel_id
-            )
+            channel_id in selected_channels
             for channel_id in self.config["OPM"]["channel_ids"]
         ]
 
@@ -2029,7 +2233,7 @@ class OPMAppController:
                 self.warning(
                     "PROJECTION EXPOSURE TOO LOW",
                     f"Requested exposure: {exposure_ms} ms",
-                    f"Defualting to {DEFAULT_PROJECTION_EXPOSURE}ms",
+                    f"Defaulting to {DEFAULT_PROJECTION_EXPOSURE} ms",
                 )
                 exposure_ms = DEFAULT_PROJECTION_EXPOSURE
         else:
@@ -2045,32 +2249,39 @@ class OPMAppController:
             simultaneous=active_channel_id in COMBINED_CHANNELS,
         )
 
-        # ------------------------------------------------------------------------------#
-        # Update the Camera state
-        # ------------------------------------------------------------------------------#
-
-        # Set / check camera ROI
-        if crop_y != self.mmc.getROI()[-1]:
-            self.mmc.clearROI()
-            self.mmc.waitForDevice(str(self.config["Camera"]["camera_id"]))
-            self.mmc.setROI(
-                int(camera_roi["center_x"] - camera_roi["crop_x"] // 2),
-                int(camera_roi["center_y"] - crop_y // 2),
-                int(camera_roi["crop_x"]),
-                crop_y,
+        roi = tuple(
+            camera_roi_from_center(
+                (camera_roi["center_x"], camera_roi["center_y"]),
+                (camera_roi["crop_x"], crop_y),
             )
-            self.mmc.waitForDevice(str(self.config["Camera"]["camera_id"]))
+        )
+        roi_changed = tuple(self.mmc.getROI()) != roi
+        # Hamamatsu returns quantized exposure readbacks; compare at the same
+        # precision used to configure the preview waveform.
+        exposure_changed = current_exposure_ms != exposure_ms
+        if (
+            not roi_changed
+            and not exposure_changed
+            and self.opm_nidaq.running()
+            and self.opm_nidaq.programmed()
+        ):
+            return
+        restart_sequence = self.mmc.isSequenceRunning()
+        if restart_sequence:
+            self.mmc.stopSequenceAcquisition()
+        elif self.opm_nidaq.running():
+            self.opm_nidaq.reset_outputs()
 
-            self.debug("CAMERA ROI UPDATED", f"Crop Y: {crop_y}")
+        apply_camera_settings(
+            self.mmc,
+            camera,
+            roi=roi if roi_changed else None,
+            exposure_ms=exposure_ms if exposure_changed else None,
+        )
+        if roi_changed:
+            self.debug("CAMERA ROI UPDATED", f"ROI: {roi}")
 
-        # Set / check camera exposure
-        if self.mmc.getExposure() != exposure_ms:
-            self.mmc.setProperty(
-                str(self.config["Camera"]["camera_id"]),
-                "Exposure",
-                exposure_ms,
-            )
-            self.mmc.waitForDevice(str(self.config["Camera"]["camera_id"]))
+        if exposure_changed:
             self.debug("CAMERA EXPOSURE UPDATED", f"Exposure: {exposure_ms} ms")
 
         self.debug(
@@ -2085,45 +2296,61 @@ class OPMAppController:
 
         # Start live preview
         if restart_sequence:
+            self.setup_preview_mode_callback()
             self.mmc.startContinuousSequenceAcquisition()
             self.debug("LIVE PREVIEW RESTARTED")
 
     def update_ao_mirror_state(self) -> None:
         """Apply the AO mirror state selected in the OPM settings widget."""
-        ao_mirror_state = self.config["acq_config"]["AO"]["mirror_state"]
-
-        if "system" in ao_mirror_state:
-            self.opm_ao_mirror.apply_system_flat_voltage()
-        elif "optimized" in ao_mirror_state:
-            self.opm_ao_mirror.apply_optimized_voltage()
-        elif "factory" in ao_mirror_state:
-            self.opm_ao_mirror.apply_factory_flat_voltage()
-        elif "zeros" in ao_mirror_state:
-            self.opm_ao_mirror.apply_zeros_voltage()
+        ao_mirror_state = (
+            self.opm_settings_widget.cmbx_ao_starting_correction.currentText()
+        )
+        try:
+            success = self.opm_ao_mirror.apply_correction(ao_mirror_state)
+        except Exception as exc:
+            self.warning("AO MIRROR UPDATE FAILED", f"{ao_mirror_state}: {exc}")
+            return
+        if not success:
+            self.warning(
+                "AO MIRROR UPDATE FAILED",
+                f"Could not apply and verify mirror state: {ao_mirror_state}",
+            )
+            return
 
         self.debug("AO MIRROR STATE UPDATED", f"Mirror state: {ao_mirror_state}")
 
-    def setup_preview_mode_callback(self) -> None:
-        """Program the OPM NIDAQ waveform before continuous preview starts."""
+    def setup_preview_mode_callback(self, *, require_channel: bool = False) -> None:
+        """Program the OPM NIDAQ waveform before continuous preview starts.
+
+        Parameters
+        ----------
+        require_channel : bool
+            Raise RuntimeError rather than returning if no laser is enabled.
+        """
         # A stopped sequence may leave frames in MMCore's circular buffer.  If
         # retained, the GUI preview drains that backlog synchronously on restart.
         self.mmc.clearCircularBuffer()
-        if self.opm_nidaq.running():
-            self.opm_nidaq.stop_waveform_playback()
-
         self.update_live_state()
-        if any(self.opm_nidaq.channel_states):
+        if not any(self.opm_nidaq.channel_states):
+            if require_channel:
+                raise RuntimeError(
+                    "The active Micro-Manager Channel preset enables no OPM laser"
+                )
+            return
+        try:
             if not self.opm_nidaq.programmed():
-                self.opm_nidaq.clear_tasks()
-                self.opm_nidaq.generate_waveforms()
-                self.opm_nidaq.program_daq_waveforms()
+                self.opm_nidaq.prepare_waveforms()
                 self.debug(
                     "PREVIEW DAQ REPROGRAMMED",
                     f"Channel states: {self.opm_nidaq.channel_states}",
                 )
             else:
                 self.debug("PREVIEW DAQ ALREADY PREPARED")
-            self.opm_nidaq.start_waveform_playback()
+            if not self.opm_nidaq.running():
+                self.opm_nidaq.start_waveform_playback()
+        except Exception:
+            self.opm_nidaq.reset_outputs()
+            raise
 
     def prepare_stage_explorer_preview(self) -> None:
         """Arm the current config-group waveform for an Explorer MDA.
@@ -2134,58 +2361,26 @@ class OPMAppController:
             If the active Micro-Manager channel preset produces no DAQ channel
             or if the waveform cannot be programmed or started.
         """
-        if self.opm_nidaq.running():
-            self.opm_nidaq.stop_waveform_playback()
-
-        # This reads the live Micro-Manager device properties: Channel, camera
-        # exposure, image-galvo range, and OPM-live-mode.  It deliberately does
-        # not use the OPM acquisition widget's channel/power/exposure arrays.
-        self.update_live_state()
-        if not any(self.opm_nidaq.channel_states):
-            raise RuntimeError(
-                "The active Micro-Manager Channel preset enables no OPM laser"
-            )
-
-        self.opm_nidaq.clear_tasks()
-        self.opm_nidaq.generate_waveforms()
-        self.opm_nidaq.program_daq_waveforms()
-        if not self.opm_nidaq.programmed():
-            raise RuntimeError("Could not program the Stage Explorer preview DAQ")
-
-        self.opm_nidaq.start_waveform_playback()
-        if not self.opm_nidaq.running():
-            raise RuntimeError("Could not start the Stage Explorer preview DAQ")
-
-        self.debug(
-            "STAGE EXPLORER PREVIEW DAQ ARMED",
-            f"Scan type: {self.opm_nidaq.scan_type}",
-            f"Channel states: {self.opm_nidaq.channel_states}",
-            f"Exposure: {self.opm_nidaq.exposure_ms} ms",
-            f"Image mirror range: {self.opm_nidaq.image_mirror_range_um} um",
-        )
+        self.setup_preview_mode_callback(require_channel=True)
 
     def prepare_live_preview_after_mda(self) -> None:
         """Prepare stopped live-preview DAQ tasks on the MDA worker thread."""
+        if self._live_exposure_before_mda is not None:
+            self.mmc.setExposure(self._live_exposure_before_mda)
         self.update_live_state()
         if not any(self.opm_nidaq.channel_states):
             return
 
-        self.opm_nidaq.clear_tasks()
-        self.opm_nidaq.generate_waveforms()
-        self.opm_nidaq.program_daq_waveforms()
-        if self.opm_nidaq.programmed():
-            self.debug(
-                "LIVE PREVIEW DAQ PREPARED",
-                "Waveform is stopped and ready for the next Live request.",
-            )
+        self.opm_nidaq.prepare_waveforms()
+        self.debug(
+            "LIVE PREVIEW DAQ PREPARED",
+            "Waveform is stopped and ready for the next Live request.",
+        )
 
     def run_opm_acquisition(self) -> None:
         """Prepare the standard MDA plan and dispatch it through OPM controls."""
-        # Capture the visible controls synchronously at the Run boundary.  The
-        # normal settings-changed signal also keeps this snapshot current, but
-        # acquisition dispatch must never rely on a queued signal when choosing
-        # between hardware-incompatible mirror and stage plans.
-        self.update_config_snapshot(self.opm_settings_widget.value())
+        if self._acquisition_is_running() or self._opm_acquisition_active:
+            return
         output = self.mda_widget.prepare_mda()
         if output is False:
             return
@@ -2213,11 +2408,7 @@ class OPMAppController:
         # NDVViewersManager enables follow mode while constructing each new MDA
         # viewer.  This callback is connected after the manager, so turn it off
         # again before the first camera frame can enqueue a GUI refresh.
-        self._set_mda_follow_acquisition(False)
-        self._set_stage_explorer_frame_updates(False)
-        self._set_stage_explorer_position_polling(False)
-        self._opm_preview_last_frame = -1
-        self._opm_scan_footprint_active = False
+        self._set_acquisition_view_updates(False)
         self.refresh_stage_explorer_footprint()
 
     def sync_stage_explorer_acquisition_footprint(self) -> None:
@@ -2245,9 +2436,7 @@ class OPMAppController:
         if not self._opm_acquisition_active:
             return
         self.sync_opm_mda_preview(force=True)
-        self._set_mda_follow_acquisition(True)
-        self._set_stage_explorer_frame_updates(True)
-        self._set_stage_explorer_position_polling(True)
+        self._set_acquisition_view_updates(True)
         self._opm_acquisition_active = False
         self._opm_scan_footprint_active = False
         self.refresh_stage_explorer_footprint()
@@ -2262,11 +2451,13 @@ class OPMAppController:
         output : Path, str, or None
             Requested MDA output or ``"memory"`` for an in-memory acquisition.
         """
+        if self._acquisition_is_running() or self._opm_acquisition_active:
+            return
+        # Read the visible controls, including pending numeric edits, at dispatch.
         self.update_config_snapshot(self.opm_settings_widget.acquisition_snapshot())
         opm_mode = self.config["acq_config"]["opm_mode"]
         ao_mode = self.config["acq_config"]["AO"]["ao_mode"]
         o2o3_mode = self.config["acq_config"]["o2o3_mode"]
-        fluidics_mode = self.config["acq_config"]["fluidics"]
         optimize_now = ("now" in ao_mode) or ("now" in o2o3_mode)
 
         if optimize_now:
@@ -2298,32 +2489,22 @@ class OPMAppController:
             )
             return
 
-        if output:
-            output = self.timestamped_output_path(output)
+        try:
+            if output and not optimize_now:
+                output = self.timestamped_output_path(output)
+            self.debug(
+                "OPM ACQUISITION SETTINGS",
+                f"OPM mode: {opm_mode}",
+                f"AO mode: {ao_mode}",
+                f"O2O3 mode: {o2o3_mode}",
+                f"Output path: {output}",
+            )
+            opm_events, handler = self.create_opm_events(optimize_now, opm_mode, output)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.warning("ACQUISITION NOT STARTED", str(exc))
+            return
 
-        if ("none" not in fluidics_mode) and not optimize_now:
-            if not self.confirm_fluidics_ready():
-                return
-            self.info("FLUIDICS ACCEPTED", "ESI sequence confirmed by user")
-
-        self.debug(
-            "OPM ACQUISITION SETTINGS",
-            f"OPM mode: {opm_mode}",
-            f"AO mode: {ao_mode}",
-            f"O2O3 mode: {o2o3_mode}",
-            f"Fluidics mode: {fluidics_mode}",
-            f"Output path: {output}",
-        )
-
-        opm_events, handler = self.create_opm_events(optimize_now, opm_mode, output)
-        self.data_handler = handler
-        if handler is not None:
-            handler.set_finish_reason_getter(lambda: self.mmc.mda.status.finish_reason)
-            self.opm_engine.set_tile_retry_prepare(handler.prepare_tile_retry)
-        else:
-            self.opm_engine.set_tile_retry_prepare(None)
-
-        if opm_events is None:
+        if not opm_events:
             self.warning("ACQUISITION NOT STARTED", "OPM events are empty")
             return
 
@@ -2333,32 +2514,11 @@ class OPMAppController:
             f"Handler: {handler}",
             "Engine: OPMEngineV2",
         )
-        self.opm_engine.set_config(self.config)
-        self.suspend_live_preview_for_mda()
-        self.opm_engine.clear_safe_stop()
-        # Disable follow mode before dispatch as well as in sequenceStarted.  The
-        # latter is required because pymmcore-gui enables it while creating the
-        # new viewer.
-        self._set_mda_follow_acquisition(False)
-        self._set_stage_explorer_frame_updates(False)
-        self._set_stage_explorer_position_polling(False)
-        self._opm_preview_last_frame = -1
-        self._opm_scan_footprint_active = False
-        self._opm_acquisition_active = True
-        self.opm_settings_widget.set_acquisition_running(True)
         try:
-            self._opm_mda_thread = self.mmc.run_mda(opm_events, output=handler)
-        except Exception:
-            self._opm_acquisition_active = False
-            self._opm_scan_footprint_active = False
-            self._set_mda_follow_acquisition(True)
-            self._set_stage_explorer_frame_updates(True)
-            self._set_stage_explorer_position_polling(True)
-            self.refresh_stage_explorer_footprint()
-            self.opm_engine.clear_safe_stop()
-            self.opm_settings_widget.set_acquisition_idle()
-            self.restore_live_preview_after_mda(force=True)
-            raise
+            with self._mda_handoff(handler, opm_acquisition=True):
+                self._opm_mda_thread = self.mmc.run_mda(opm_events, output=handler)
+        except Exception as exc:
+            self.warning("ACQUISITION NOT STARTED", str(exc))
 
     def timestamped_output_path(self, output: Path) -> Path:
         """Create a timestamped OPM acquisition output path.
@@ -2373,31 +2533,12 @@ class OPMAppController:
         Path
             Output path inside a newly created timestamped directory.
         """
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_name = output.name
         if output_name.endswith(".ome.zarr"):
             parent_stem = output_name.removesuffix(".ome.zarr")
         else:
             parent_stem = output.stem
-        new_dir = output.parent / Path(f"{timestamp}_{parent_stem}")
-        new_dir.mkdir(exist_ok=True)
-        return new_dir / Path(output.name)
-
-    def confirm_fluidics_ready(self) -> bool:
-        """Ask whether the external ESI/fluidics sequence is ready.
-
-        Returns
-        -------
-        bool
-            ``True`` when the user confirms readiness.
-        """
-        response = QMessageBox.information(
-            self.mda_widget,
-            "!WARNING! ESI MUST BE RUNNING!",
-            "IS ESI SEQUENCE LOADED AND STARTED?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-        )
-        return response is QMessageBox.StandardButton.Yes
+        return create_run_directory(output.parent, parent_stem) / output.name
 
     def create_opm_events(
         self,
@@ -2423,7 +2564,9 @@ class OPMAppController:
             acquisition can be built.
         """
         if optimize_now:
-            return setup_optimizenow(mmc=self.mmc, config=self.config)
+            return setup_optimizenow(
+                self.config, pixel_size_um=float(self.mmc.getPixelSizeUm())
+            )
 
         if not output:
             return None, None
@@ -2439,16 +2582,9 @@ class OPMAppController:
             # selection so the timelapse planner can use the current position
             # without issuing a redundant stage command.
             sequence = sequence.replace(stage_positions=())
-        supported_modes = ("timelapse", "stage", "mirror", "projection")
-        if not any(mode in opm_mode for mode in supported_modes):
-            self.warning("UNKNOWN OPM ACQUISITION MODE", f"OPM mode: {opm_mode}")
-            return None, None
-        opm_events, handler = OPMEventBuilder(self.mmc, self.config, sequence).build(
+        return OPMEventBuilder(self.mmc, self.config, sequence).build(
             output=output, mode=opm_mode
         )
-
-        self.opm_ao_mirror.output_path = output.parents[0]
-        return opm_events, handler
 
 
 def launch_opm_app(

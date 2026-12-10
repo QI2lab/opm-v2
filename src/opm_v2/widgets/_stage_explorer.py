@@ -10,63 +10,25 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import useq
-from pymmcore_gui._qt.QtCore import Qt, Signal
+from pymmcore_gui._qt.QtCore import Signal
 from pymmcore_gui._qt.QtGui import QAction, QActionGroup
-from pymmcore_gui._qt.QtWidgets import (
-    QLabel,
-    QMenu,
-    QMessageBox,
-    QSizePolicy,
-    QToolButton,
-    QVBoxLayout,
-    QWidget,
-)
-from pymmcore_plus import CMMCorePlus
-from pymmcore_widgets.control._q_stage_controller import QStageMoveAccumulator
-from pymmcore_widgets.control._rois.roi_manager import GRAY, SceneROIManager
+from pymmcore_gui._qt.QtWidgets import QMenu, QMessageBox, QToolButton
+from pymmcore_widgets import StageExplorer as BaseStageExplorer
+from pymmcore_widgets.control._rois.roi_manager import GRAY
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
-from pymmcore_widgets.control._stage_explorer._stage_explorer import (
-    AffineState,
-    ContrastSlider,
-    _StagePoller,
-)
-from pymmcore_widgets.control._stage_explorer._stage_explorer import (
-    StageExplorer as BaseStageExplorer,
-)
-from pymmcore_widgets.control._stage_explorer._stage_explorer import (
-    StageExplorerToolbar as BaseStageExplorerToolbar,
-)
 from qtpy.QtCore import Slot
 from superqt import QIconifyIcon
 from useq import OrderMode
 
-from opm_v2.widgets._stage_viewer import StageViewer
+from opm_v2.widgets._stage_viewer import MosaicRenderer
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable
 
     from pymmcore_gui._qt.QtGui import QCloseEvent
-    from pymmcore_widgets.control._stage_explorer._stage_position_marker import (
-        StagePositionMarker,
-    )
+    from pymmcore_gui._qt.QtWidgets import QWidget
+    from pymmcore_plus import CMMCorePlus
     from vispy.app.canvas import MouseEvent
-
-
-class StageExplorerToolbar(BaseStageExplorerToolbar):
-    """Add OPM's blend control to the upstream toolbar."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.blend_action = QAction(
-            QIconifyIcon("mdi:image-filter-center-focus-weak", color=GRAY),
-            "Blend Overlaps",
-            self,
-        )
-        self.blend_action.setCheckable(True)
-        actions = self.actions()
-        self.insertAction(
-            actions[actions.index(self.show_grid_action) + 1], self.blend_action
-        )
 
 
 class StageExplorer(BaseStageExplorer):
@@ -78,27 +40,17 @@ class StageExplorer(BaseStageExplorer):
     def __init__(
         self, parent: QWidget | None = None, mmcore: CMMCorePlus | None = None
     ) -> None:
-        # Upstream construction fixes the viewer and toolbar types. Initialize
-        # Qt here to supply OPM's subclasses while inheriting upstream behavior.
-        QWidget.__init__(self, parent)
-        self.setWindowTitle("Stage Explorer")
+        """Initialize the native explorer and add OPM rendering and export actions.
 
-        self._mmc = mmcore or CMMCorePlus.instance()
-        self._mmc.events.roiSet.connect(self._on_roi_changed)
-
-        self._stage_controller: QStageMoveAccumulator | None = None
-        self._set_stage_controller()
-
-        self._stage_viewer = StageViewer(self)
-        self._stage_viewer.setCursor(Qt.CursorShape.CrossCursor)
-        self.roi_manager = SceneROIManager(self._stage_viewer.canvas)
-
-        # properties
-        self._auto_zoom_to_fit: bool = False
-        self._snap_on_double_click: bool = True
-        self._poll_stage_position: bool = self._has_devices()
-        self._our_mda_running: bool = False
-        self._mda_frame_updates_enabled = False
+        Parameters
+        ----------
+        parent : QWidget or None
+            Owning Qt widget.
+        mmcore : CMMCorePlus or None
+            Core used for stage and camera operations; defaults to the shared core.
+        """
+        # The native constructor calls the ROI and stage-controller hooks.
+        self._mda_frame_updates_enabled = True
         self._display_fov_um: tuple[float, float] | None = None
         self._scan_handler: Callable[[StageExplorer], None] | None = None
         self._snap_prepare: Callable[[], None] | None = None
@@ -107,79 +59,24 @@ class StageExplorer(BaseStageExplorer):
         self._roi_position_transform: (
             Callable[[useq.AbsolutePosition, ROI], useq.AbsolutePosition] | None
         ) = None
+        self._blending_enabled = False
+        self._blend_session_key: Hashable | None = None
+        super().__init__(parent=parent, mmcore=mmcore)
+        self._mosaic_renderer = MosaicRenderer(self._stage_viewer)
+        self.set_blending_overlap(self._toolbar.scan_menu.value()[0])
 
-        # background thread for polling stage position
-        self._stage_poller = _StagePoller(self._mmc)
-        self._stage_poller.positionChanged.connect(self._on_stage_position_polled)
-
-        # marker for stage position (created when a camera is available)
-        self._stage_pos_marker: StagePositionMarker | None = None
-        self._create_stage_pos_marker()
-
-        # --- cached parameters for efficient affine calculations ---
-        self._affine_state = AffineState(self._mmc)
-
-        # toolbar and actions
-        self._toolbar = tb = StageExplorerToolbar()
-        # (also add the actions from the ROI manager)
-        self._toolbar.insertActions(
-            tb.delete_rois_action, self.roi_manager.mode_actions.actions()
+        self._blend_action = QAction(
+            QIconifyIcon("mdi:image-filter-center-focus-weak", color=GRAY),
+            "Blend Overlaps",
+            self._toolbar,
         )
-        # add stage pos label to the toolbar
-        self._stage_pos_label = QLabel()
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._toolbar.addWidget(spacer)
-        self._toolbar.addWidget(self._stage_pos_label)
-
-        # connect actions to methods
-        tb.clear_action.triggered.connect(self._on_clear_action)
-        tb.zoom_to_fit_action.triggered.connect(self._on_zoom_to_fit_action)
-        tb.auto_zoom_to_fit_action.triggered.connect(self._on_auto_zoom_to_fit_action)
-        tb.snap_action.triggered.connect(self._on_snap_action)
-        tb.poll_stage_action.triggered.connect(self._on_poll_stage_action)
-        tb.show_grid_action.triggered.connect(self._on_show_grid_action)
-        tb.blend_action.triggered.connect(self._on_blend_action)
-        tb.delete_rois_action.triggered.connect(self.roi_manager.clear)
-        tb.scan_action.triggered.connect(self._dispatch_scan_action)
-        tb.stop_scan_action.triggered.connect(self._on_stop_scan_action)
-        tb.marker_mode_action_group.triggered.connect(self._update_marker_mode)
-        tb.scan_menu.valueChanged.connect(self._on_scan_options_changed)
-
-        self._contrast_slider = ContrastSlider(self)
-        self._contrast_slider.setVisible(False)
-        self._contrast_slider.valueChanged.connect(self._on_contrast_slider_changed)
-
-        # main layout
-        main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(0)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.addWidget(self._toolbar, 0)
-        main_layout.addWidget(self._stage_viewer, 1)
-        main_layout.addWidget(self._contrast_slider, 0)
-
-        # connections core events
-        self._mmc.events.systemConfigurationLoaded.connect(self._on_sys_config_loaded)
-        self._mmc.events.imageSnapped.connect(self._on_image_snapped)
-        self.mda_frame_updates_enabled = True
-        self._mmc.mda.events.sequenceFinished.connect(self._on_sequence_finished)
-        self._mmc.events.pixelSizeChanged.connect(self._on_pixel_size_changed)
-        self._mmc.events.pixelSizeAffineChanged.connect(
-            self._on_pixel_size_affine_changed
+        self._blend_action.setCheckable(True)
+        actions = self._toolbar.actions()
+        self._toolbar.insertAction(
+            actions[actions.index(self._toolbar.show_grid_action) + 1],
+            self._blend_action,
         )
-
-        # connections vispy events
-        self._stage_viewer.canvas.events.mouse_double_click.connect(
-            self._on_mouse_double_click
-        )
-
-        # initial setup
-        self._on_roi_changed()
-        self._toolbar.snap_action.setChecked(self._snap_on_double_click)
-        self._update_actions_enabled()
-        if self._poll_stage_position:
-            self._toolbar.poll_stage_action.trigger()
-        self.zoom_to_fit()
+        self._blend_action.triggered.connect(self._on_blend_action)
 
         self._send_to_mda_action = self._toolbar.addAction(
             QIconifyIcon("mdi:send", color=GRAY),
@@ -211,9 +108,15 @@ class StageExplorer(BaseStageExplorer):
             btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
 
     def closeEvent(self, a0: QCloseEvent | None) -> None:
+        """Disconnect MDA frames and finish pending snap cleanup before closing.
+
+        Parameters
+        ----------
+        a0 : QCloseEvent or None
+            Qt close event.
+        """
         self.mda_frame_updates_enabled = False
         self._finish_pending_snap()
-        self._stop_poller()
         super().closeEvent(a0)
 
     @property
@@ -223,7 +126,13 @@ class StageExplorer(BaseStageExplorer):
 
     @mda_frame_updates_enabled.setter
     def mda_frame_updates_enabled(self, value: bool) -> None:
-        """Idempotently connect or disconnect the global MDA frame stream."""
+        """Idempotently connect or disconnect the global MDA frame stream.
+
+        Parameters
+        ----------
+        value : bool
+            Whether to receive MDA frame updates.
+        """
         value = bool(value)
         if value == self._mda_frame_updates_enabled:
             return
@@ -240,31 +149,41 @@ class StageExplorer(BaseStageExplorer):
     @property
     def blending_enabled(self) -> bool:
         """Whether incoming images are combined into a feathered mosaic."""
-        return self._stage_viewer.blending_enabled
+        return self._blending_enabled
 
     @blending_enabled.setter
     def blending_enabled(self, value: bool) -> None:
-        """Enable or disable normalized feather blending."""
+        """Enable or disable normalized feather blending.
+
+        Parameters
+        ----------
+        value : bool
+            Whether to blend overlapping images.
+        """
         enabled = bool(value)
-        self._stage_viewer.set_blending_enabled(enabled)
-        self._toolbar.blend_action.setChecked(enabled)
-
-    @property
-    def mosaic_tile_count(self) -> int:
-        """The number of unique spatial tiles in the current mosaic."""
-        return self._stage_viewer.mosaic_tile_count
-
-    @property
-    def mosaic_chunk_count(self) -> int:
-        """The number of rendered chunks in the current mosaic."""
-        return self._stage_viewer.mosaic_chunk_count
+        if enabled != self._blending_enabled:
+            self._mosaic_renderer.clear()
+            self._blend_session_key = None
+            self._blending_enabled = enabled
+        self._blend_action.setChecked(enabled)
 
     def set_blending_overlap(self, overlap: float | tuple[float, float]) -> None:
-        """Set world-X and world-Y overlap percentages used for feathering."""
-        self._stage_viewer.set_blending_overlap(overlap)
+        """Set world-X and world-Y overlap percentages used for feathering.
+
+        Parameters
+        ----------
+        overlap : float or tuple of float
+            Overlap in percent, either shared or specified as (world X, world Y).
+        """
+        self._mosaic_renderer.set_overlap(overlap)
 
     def begin_blending_session(self, key: Hashable | None = None) -> None:
         """Begin or continue a mosaic session for compatible acquisition settings.
+
+        Parameters
+        ----------
+        key : hashable or None
+            Session identifier; a different key starts a new mosaic.
 
         Raises
         ------
@@ -275,7 +194,47 @@ class StageExplorer(BaseStageExplorer):
             hash(key)
         except TypeError as exc:
             raise TypeError("Blending session keys must be hashable") from exc
-        self._stage_viewer.begin_blending_session(key)
+        if key != self._blend_session_key:
+            self._mosaic_renderer.clear()
+            self._blend_session_key = key
+
+    def add_image(
+        self, image: np.ndarray, stage_x_um: float, stage_y_um: float
+    ) -> None:
+        """Use native image rendering unless overlap blending is enabled.
+
+        For blended images, retain the upstream pixel affine, image-center
+        shift, and contrast controls while updating mosaic chunk visuals.
+        """
+        if not self._blending_enabled:
+            super().add_image(image, stage_x_um, stage_y_um)
+            return
+
+        affine = self._affine_state.system_affine
+        matrix = (
+            self._affine_state.system_affine_translated(
+                stage_x_um + affine[0, 3], stage_y_um + affine[1, 3]
+            )
+            @ self._half_img_shift
+        )
+        self._mosaic_renderer.add_image(image, matrix)
+
+        if not self._contrast_slider.isVisible():
+            self._contrast_slider.setVisible(True)
+            self._contrast_slider._max_spin._set_from_camera()
+        self._contrast_slider.update_data_range(np.min(image), np.max(image))
+
+    @Slot()
+    def _on_clear_action(self) -> None:
+        """Reset mosaic state alongside the native clear action."""
+        self._mosaic_renderer.reset()
+        super()._on_clear_action()
+
+    @Slot()
+    def _on_sys_config_loaded(self) -> None:
+        """Discard mosaic state before the native configuration refresh."""
+        self._mosaic_renderer.reset()
+        super()._on_sys_config_loaded()
 
     def camera_fov_size_um(self) -> tuple[float, float]:
         """Return the axis-aligned camera footprint in stage-world micrometers.
@@ -294,6 +253,11 @@ class StageExplorer(BaseStageExplorer):
     ) -> tuple[float, float]:
         """Transform a pixel-aligned rectangle into stage-world axis extents.
 
+        Parameters
+        ----------
+        width_px, height_px : float
+            Image rectangle dimensions in pixels.
+
         Returns
         -------
         tuple[float, float]
@@ -309,13 +273,24 @@ class StageExplorer(BaseStageExplorer):
         return float(world_width), float(world_height)
 
     def set_mda_capture_active(self, active: bool) -> None:
-        """Mark whether the current MDA belongs to this explorer."""
+        """Mark whether the current MDA belongs to this explorer.
+
+        Parameters
+        ----------
+        active : bool
+            Whether the explorer currently owns an MDA capture.
+        """
         self._our_mda_running = bool(active)
         if active:
             self.mda_frame_updates_enabled = True
 
     def set_display_fov_size_um(self, value: tuple[float, float] | None) -> None:
         """Set an optional acquisition footprint used by ROI planning and display.
+
+        Parameters
+        ----------
+        value : tuple of float or None
+            Footprint (width, height) in micrometers, or None for camera FOV.
 
         Raises
         ------
@@ -332,7 +307,13 @@ class StageExplorer(BaseStageExplorer):
         self._refresh_fov_display()
 
     def set_scan_handler(self, handler: Callable[[StageExplorer], None] | None) -> None:
-        """Set an optional application scan handler without replacing widget methods."""
+        """Set an optional application scan handler without replacing widget methods.
+
+        Parameters
+        ----------
+        handler : callable or None
+            Callback accepting this StageExplorer, or None for the default scan.
+        """
         self._scan_handler = handler
 
     def set_snap_lifecycle(
@@ -343,8 +324,12 @@ class StageExplorer(BaseStageExplorer):
     ) -> None:
         """Set synchronous hooks around double-click snaps.
 
-        ``prepare`` runs before stage motion is requested. ``cleanup`` runs after
-        the move accumulator has attempted the snap, including failure paths.
+        Parameters
+        ----------
+        prepare : callable or None
+            Hook called before requesting stage motion.
+        cleanup : callable or None
+            Hook called after the snap attempt, including failures.
         """
         self._snap_prepare = prepare
         self._snap_cleanup = cleanup
@@ -353,7 +338,13 @@ class StageExplorer(BaseStageExplorer):
         self,
         transform: Callable[[useq.AbsolutePosition, ROI], useq.AbsolutePosition] | None,
     ) -> None:
-        """Set an optional per-ROI transform used by position export."""
+        """Set an optional per-ROI transform used by position export.
+
+        Parameters
+        ----------
+        transform : callable or None
+            Map an absolute position and its ROI to an updated position.
+        """
         self._roi_position_transform = transform
 
     def positions_from_rois(
@@ -361,17 +352,21 @@ class StageExplorer(BaseStageExplorer):
         rois: Iterable[ROI] | None = None,
         *,
         flatten: bool = False,
-        preserve_regions: bool = True,
         z_pos: float | None = None,
-        transform: Callable[[useq.AbsolutePosition, ROI], useq.AbsolutePosition]
-        | None = None,
     ) -> list[useq.AbsolutePosition]:
         """Build positions from the current ROI planning state.
 
-        This is the shared conversion used by applications that need more than
-        the default Stage Explorer scan action.  It preserves single-FOV regions
-        when requested and provides a domain-neutral transform hook for per-ROI
-        Z models or metadata.
+        Preserve even single-FOV regions for ROI scans and exports, or flatten
+        the native grid into literal positions. Apply the configured ROI transform.
+
+        Parameters
+        ----------
+        rois : iterable of ROI or None
+            ROIs to export; defaults to all current ROIs.
+        flatten : bool
+            Expand nested grid plans into individual positions.
+        z_pos : float or None
+            Absolute Z coordinate in micrometers, if specified.
 
         Returns
         -------
@@ -384,9 +379,10 @@ class StageExplorer(BaseStageExplorer):
         fov_w, fov_h = self._fov_w_h()
         positions: list[useq.AbsolutePosition] = []
 
-        position_transform = transform or self._roi_position_transform
+        position_transform = self._roi_position_transform
 
         def _apply(position: useq.AbsolutePosition, roi: ROI) -> useq.AbsolutePosition:
+            """Apply the selected position transform, if configured."""
             return (
                 position_transform(position, roi)
                 if position_transform is not None
@@ -417,9 +413,9 @@ class StageExplorer(BaseStageExplorer):
                     positions.append(_apply(position, roi))
                 continue
 
-            center_x, center_y = roi.center()
-            centered = position.model_copy(update={"x": center_x, "y": center_y})
-            if flatten or not preserve_regions:
+            if flatten:
+                center_x, center_y = roi.center()
+                centered = position.model_copy(update={"x": center_x, "y": center_y})
                 positions.append(_apply(centered, roi))
                 continue
 
@@ -493,20 +489,11 @@ class StageExplorer(BaseStageExplorer):
         if np.all(np.isfinite(local_size)) and np.all(local_size > 0):
             marker.set_rect_size(float(local_size[0]), float(local_size[1]))
 
-    @Slot()
-    def _dispatch_scan_action(self) -> None:
-        """Dispatch scanning through an application handler or the normal method."""
-        if self._scan_handler is not None:
-            self._scan_handler(self)
-        else:
-            self._on_scan_action()
-
     @Slot(object)
     def _on_scan_options_changed(self, value: tuple[float, OrderMode]) -> None:
         """Update scan settings on the ROI manager so visuals refresh."""
-        overlap, mode = value
-        self.roi_manager.set_scan_options(overlap, mode)
-        self.set_blending_overlap(overlap)
+        super()._on_scan_options_changed(value)
+        self.set_blending_overlap(value[0])
 
     def _fov_w_h(self) -> tuple[float, float]:
         """Return the field of view width and height.
@@ -519,32 +506,34 @@ class StageExplorer(BaseStageExplorer):
         return self._display_fov_um or self.camera_fov_size_um()
 
     def _set_stage_controller(self) -> None:
+        """Reconnect snap cleanup when the upstream stage controller changes."""
         previous = self._stage_controller
         if previous is not None:
             try:
                 previous.moveFinished.disconnect(self._finish_pending_snap)
             except (RuntimeError, TypeError):
                 pass
-        self._stage_controller = None
-        if xy_dev := self._mmc.getXYStageDevice():
-            self._stage_controller = QStageMoveAccumulator.for_device(xy_dev, self._mmc)
+        super()._set_stage_controller()
+        if self._stage_controller is not None:
             self._stage_controller.moveFinished.connect(self._finish_pending_snap)
 
     @Slot(float)
     def _on_pixel_size_changed(self, value: float) -> None:
         """Refresh the affine state when pixel size changes."""
-        self._affine_state.refresh()
+        super()._on_pixel_size_changed(value)
         self._on_roi_changed()
 
     @Slot()
     def _on_pixel_size_affine_changed(self) -> None:
         """Refresh the affine state when pixel size affine changes."""
-        self._affine_state.refresh()
+        super()._on_pixel_size_affine_changed()
         self._on_roi_changed()
 
     @Slot(object)
     def _on_mouse_double_click(self, event: MouseEvent) -> None:
         """Move the stage to the clicked position."""
+        if self._mmc.mda.is_running():
+            return
         if not self._mmc.getXYStageDevice() or self._stage_controller is None:
             return
         if self.roi_manager.mode == "create-poly":
@@ -578,11 +567,7 @@ class StageExplorer(BaseStageExplorer):
         """Add the snapped image to the scene."""
         if self._mmc.mda.is_running() or self._mmc.isSequenceRunning():
             return
-        # get the snapped image
-        img = self._mmc.getImage()
-        # get the current stage position
-        x, y = self._mmc.getXYPosition()
-        self._add_image_and_update_widget(img, x, y)
+        super()._on_image_snapped()
 
     @Slot(object, object, object)
     def _on_frame_ready(
@@ -591,15 +576,25 @@ class StageExplorer(BaseStageExplorer):
         event: useq.MDAEvent,
         metadata: dict | None = None,
     ) -> None:
-        """Add the image to the scene when frameReady event is emitted."""
-        # TODO: better handle c and z (e.g. multi-channels?, max projection?)
+        """Add the image to the scene when frameReady event is emitted.
+
+        Parameters
+        ----------
+        image : numpy.ndarray
+            Acquired camera frame.
+        event : useq.MDAEvent
+            Frame event containing its stage position.
+        metadata : dict or None
+            Unused frame metadata from the MDA signal.
+        """
         if not self._mda_frame_updates_enabled:
             return
         if event.x_pos is None or event.y_pos is None:
             return
-        self._add_image_and_update_widget(image, event.x_pos, event.y_pos)
+        super()._on_frame_ready(image, event)
 
     def _finish_pending_snap(self) -> None:
+        """Release the prepared illumination once after stage motion or cancellation."""
         callback = self._pending_snap_cleanup
         self._pending_snap_cleanup = None
         if callback is None:
@@ -614,8 +609,12 @@ class StageExplorer(BaseStageExplorer):
         """Enable or disable normalized overlap blending."""
         self.blending_enabled = checked
 
+    @Slot()
     def _on_scan_action(self) -> None:
-        """Override to pass output='memory' so the ndv viewer gets data."""
+        """Run the OPM scan handler or a native grid scan with a memory output."""
+        if self._scan_handler is not None:
+            self._scan_handler(self)
+            return
         if not (active_rois := self.roi_manager.selected_rois()):
             return
         active_roi = active_rois[0]
@@ -628,12 +627,12 @@ class StageExplorer(BaseStageExplorer):
                 self._mmc.run_mda(seq, output="memory")
 
     def _on_send_to_mda(self) -> None:
+        """Export ROI positions and ask whether to replace or extend the MDA plan."""
         checked = self._send_mode_group.checkedAction()
         flatten = checked is not None and checked.text() == "List of Single Positions"
         z_pos = self._mmc.getZPosition()
         positions = self.positions_from_rois(
             flatten=flatten,
-            preserve_regions=not flatten,
             z_pos=z_pos,
         )
         if not positions:

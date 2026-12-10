@@ -36,13 +36,7 @@ def summarize_array(data: np.ndarray) -> dict[str, object]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        Configured parser.
-    """
+    """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("array", type=Path, help="Zarr v3 array node to inspect")
     parser.add_argument("--positions", type=Path, help="Optional position JSON")
@@ -70,13 +64,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         positions = load_json(args.positions)
         print(f"positions: {len(positions)}")
     if args.show:
-        import matplotlib.pyplot as plt
+        import ndv
 
-        planes = data.reshape((-1, *data.shape[-2:]))
-        for plane in planes:
-            plt.figure()
-            plt.imshow(plane)
-        plt.show()
+        ndv.imshow(data, channel_mode="grayscale")
     return 0
 
 

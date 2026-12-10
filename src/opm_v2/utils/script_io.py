@@ -1,15 +1,70 @@
-"""Shared file readers and writers for OPM command-line scripts."""
+"""Shared output-directory and file I/O."""
 
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+import os
+from datetime import datetime
+from itertools import count
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import tensorstore as ts
 
-if TYPE_CHECKING:
-    from pathlib import Path
+
+def local_storage_path(path: Path) -> Path:
+    """Use Windows extended-length paths for nested storage filenames."""
+    if os.name != "nt":
+        return path
+    absolute = os.path.abspath(path)
+    if absolute.startswith("\\\\?\\"):
+        return Path(absolute)
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
+
+
+def discover_ao_results(root: Path) -> list[Path]:
+    """Find sorted AO result stores below a grid acquisition directory.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the directory is missing or contains no ``ao_results.zarr`` stores.
+    """
+    if not root.exists():
+        raise FileNotFoundError(root)
+    paths = sorted(root.rglob("ao_results.zarr"))
+    if not paths:
+        raise FileNotFoundError(f"No ao_results.zarr stores found below {root}")
+    return paths
+
+
+def create_run_directory(parent: Path, name: str) -> Path:
+    """Reserve a new timestamped directory without reusing an earlier run.
+
+    Parameters
+    ----------
+    parent : Path
+        User-selected output directory.
+    name : str
+        Acquisition or optimization name.
+
+    Returns
+    -------
+    Path
+        Newly created directory; same-second collisions receive a numeric suffix.
+    """
+    parent.mkdir(parents=True, exist_ok=True)
+    stem = f"{datetime.now():%Y%m%d_%H%M%S}_{name}"
+    for index in count():
+        directory = parent / (stem if index == 0 else f"{stem}_{index:02d}")
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            continue
+        return directory
 
 
 def load_json(path: Path) -> Any:

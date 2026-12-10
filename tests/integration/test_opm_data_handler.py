@@ -42,14 +42,14 @@ def test_opm_data_handler_round_trips_pixels_and_all_extra_metadata(
     index_sizes = {"t": 1, "p": 2, "c": 2, "z": 2}
     semantic_events = [
         MDAEvent(
-            index={"p": position, "c": channel},
+            index={"p": position, "c": channel, "z": plane},
             metadata={
                 "DAQ": {
                     "current_channel": ("405nm", "561nm")[channel],
                     "image_mirror_step_um": 1.5,
                 },
                 "Stage": {
-                    "x_pos": position * 10.0,
+                    "x_pos": position * 10.0 + plane * 1.5,
                     "y_pos": position * 20.0,
                     "z_pos": 3.0,
                 },
@@ -57,6 +57,7 @@ def test_opm_data_handler_round_trips_pixels_and_all_extra_metadata(
         )
         for position in range(2)
         for channel in range(2)
+        for plane in range(2)
     ]
     handler = OpmDataHandler(
         path=output,
@@ -72,6 +73,7 @@ def test_opm_data_handler_round_trips_pixels_and_all_extra_metadata(
             "output": Path("configured/output"),
         },
     )
+    assert handler._index_sizes == index_sizes
     sequence = MDASequence()
     summary_metadata = {
         "image_infos": [
@@ -217,7 +219,17 @@ def test_opm_data_handler_round_trips_pixels_and_all_extra_metadata(
             {
                 "path": "0",
                 "coordinateTransformations": [
-                    {"type": "scale", "scale": [1.0, 1.0, 1.5, 0.2, 0.2]}
+                    {"type": "scale", "scale": [1.0, 1.0, 1.5, 0.2, 0.2]},
+                    {
+                        "type": "translation",
+                        "translation": [
+                            0.0,
+                            0.0,
+                            3.0,
+                            position * 20.0,
+                            position * 10.0,
+                        ],
+                    },
                 ],
             }
         ]
@@ -260,7 +272,7 @@ def test_opm_data_handler_validates_order_and_sequence_lifecycle(
     incomplete.sequenceStarted(sequence, {})
     with pytest.raises(RuntimeError, match="0 of 2 expected frames"):
         incomplete.sequenceFinished(sequence)
-    assert not incomplete.is_finalized
+    assert not incomplete._is_finalized
 
     errored = OpmDataHandler(
         path=workspace_tmp_path / "errored.zarr",
@@ -270,7 +282,7 @@ def test_opm_data_handler_validates_order_and_sequence_lifecycle(
     errored.sequenceStarted(sequence, {})
     errored.set_finish_reason_getter(lambda: "errored")
     errored.sequenceFinished(sequence)
-    assert not errored.is_finalized
+    assert not errored._is_finalized
 
     canceled = OpmDataHandler(
         path=workspace_tmp_path / "canceled.zarr",
@@ -285,8 +297,40 @@ def test_opm_data_handler_validates_order_and_sequence_lifecycle(
     )
     canceled.sequenceCanceled(sequence)
     canceled.sequenceFinished(sequence)
-    assert canceled.was_canceled
-    assert not canceled.is_finalized
+    assert canceled._was_canceled
+    assert not canceled._is_finalized
+
+
+@pytest.mark.parametrize("missing", [0, 1], ids=["first-frame", "middle-frame"])
+def test_dense_acquisition_rejects_a_missing_frame(workspace_tmp_path, missing):
+    """A skipped index must not count as a saved OPM image."""
+    handler = OpmDataHandler(
+        path=workspace_tmp_path / "missing.ome.zarr", index_sizes={"t": 3}
+    )
+    image = np.ones((2, 2), dtype=np.uint16)
+    handler.sequenceStarted(MDASequence(), {})
+    for index in range(missing):
+        handler.frameReady(image, MDAEvent(index={"t": index}), {})
+    with pytest.raises(ValueError, match="Missing OPM frame"):
+        handler.frameReady(image, MDAEvent(index={"t": missing + 1}), {})
+    assert handler.get_preview_state()[0] == missing
+    handler.sequenceFinished(None)
+    assert not handler._is_finalized and handler._stream is None
+
+
+def test_write_error_after_last_frame_cannot_finalize_successfully(workspace_tmp_path):
+    """Reject a duplicate even when all expected indices have been written."""
+    handler = OpmDataHandler(
+        path=workspace_tmp_path / "duplicate.ome.zarr", index_sizes={"t": 1}
+    )
+    handler.sequenceStarted(MDASequence(), {})
+    image = np.ones((2, 2), dtype=np.uint16)
+    event = MDAEvent(index={"t": 0})
+    handler.frameReady(image, event, {})
+    with pytest.raises(ValueError, match="arrived after its output position"):
+        handler.frameReady(image, event, {})
+    handler.sequenceFinished(None)
+    assert not handler._is_finalized and handler._stream is None
 
 
 def test_tile_retry_rewrites_every_pixel_and_metadata_entry(
@@ -346,6 +390,10 @@ def test_tile_retry_rewrites_every_pixel_and_metadata_entry(
             retry_event,
             {"runner_time_ms": float(value), "exposure_ms": 5.0},
         )
+        assert handler.get_preview_state() == (
+            max(2, plane + 1),
+            dict(events[plane].index),
+        )
 
     handler.sequenceFinished(sequence)
 
@@ -371,6 +419,65 @@ def test_tile_retry_rewrites_every_pixel_and_metadata_entry(
         item["event_metadata"][TILE_RETRY_ATTEMPT_METADATA_KEY] == 1
         for item in frame_metadata
     )
+
+
+@pytest.mark.parametrize(
+    "order",
+    [("t", "p", "z", "c"), ("p", "z", "t", "c"), ("t", "p", "c", "z"), ("t", "c", "z")],
+)
+def test_tile_retry_uses_ome_storage_axes(
+    order, workspace_tmp_path, read_tensorstore_array
+):
+    """Replace nonzero T/C/Z indices with and without separate position arrays."""
+    output = workspace_tmp_path / "retry-axis-order.ome.zarr"
+    sizes = dict.fromkeys(order, 2)
+    events = [
+        MDAEvent(index=dict(zip(order, indices, strict=True)))
+        for indices in product(*(range(sizes[axis]) for axis in order))
+    ]
+    handler = OpmDataHandler(
+        path=output, index_sizes=sizes, acquisition_order=order, events=events
+    )
+    sequence = MDASequence()
+    handler.sequenceStarted(sequence, {})
+    expected = {}
+
+    def write(event, value):
+        handler.frameReady(
+            np.full((2, 2), value, dtype=np.uint16), event, {"runner_time_ms": value}
+        )
+        expected[tuple(event.index.get(axis, 0) for axis in "ptcz")] = value
+
+    try:
+        for index, event in enumerate(events[:-1]):
+            write(event, index + 1)
+        tile = events[-4:]
+        handler.prepare_tile_retry(tile, attempt=1, received_frames=3)
+        for index, event in enumerate(tile):
+            retry = event.model_copy(deep=True)
+            retry.metadata[TILE_RETRY_ATTEMPT_METADATA_KEY] = 1
+            write(retry, 100 + index)
+    finally:
+        handler.sequenceFinished(sequence)
+
+    for position in range(sizes.get("p", 1)):
+        group = output / str(position) if "p" in sizes else output
+        pixels = read_tensorstore_array(group / "0")
+        metadata = json.loads((group / "zarr.json").read_text())
+        frames = metadata["attributes"]["ome_writers"]["frame_metadata"]
+        assert len(frames) == 8
+        assert len({tuple(frame["storage_index"]) for frame in frames}) == 8
+        for frame in frames:
+            t, c, z = frame["storage_index"]
+            value = expected[position, t, c, z]
+            assert tuple(frame["event_index"].get(axis, 0) for axis in "ptcz") == (
+                position,
+                t,
+                c,
+                z,
+            )
+            assert frame["delta_t"] == pytest.approx(value / 1000)
+            assert np.all(pixels[t, c, z] == value)
 
 
 def test_tile_retry_waits_for_queued_failed_pass_metadata(

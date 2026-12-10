@@ -27,6 +27,11 @@ class CoverslipPlane:
     def z_at(self, x_um: float, y_um: float) -> float:
         """Return the sample-stage Z predicted at one physical XY coordinate.
 
+        Parameters
+        ----------
+        x_um, y_um : float
+            Physical XY coordinates in micrometers.
+
         Returns
         -------
         float
@@ -63,6 +68,11 @@ class CoverslipPlane:
     @classmethod
     def from_metadata(cls, value: Mapping[str, Any]) -> CoverslipPlane:
         """Validate and construct a plane from nested useq metadata.
+
+        Parameters
+        ----------
+        value : Mapping[str, Any]
+            Serialized plane, including the origin, slopes, and optional fit data.
 
         Returns
         -------
@@ -125,6 +135,11 @@ def fit_coverslip_plane(
     points_um: Sequence[Sequence[float]],
 ) -> CoverslipPlane:
     """Fit ``z = z0 + sx*(x-x0) + sy*(y-y0)`` to physical XYZ points.
+
+    Parameters
+    ----------
+    points_um : Sequence[Sequence[float]]
+        At least three noncollinear physical XYZ focus points in micrometers.
 
     Returns
     -------

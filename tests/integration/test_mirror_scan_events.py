@@ -133,6 +133,25 @@ def test_mirror_camera_order_follows_interleaving(
     assert mirror_positions[0, 0] != mirror_positions[1, 0]
 
 
+def test_mirror_timepoints_revisit_all_stage_tiles(
+    demo_core, workspace_tmp_path, opm_config_factory, simulated_acquisition_hardware
+):
+    positions = [(1, 2, 3), (4, 5, 6)]
+    events, handler = setup_mirrorscan(
+        demo_core,
+        opm_config_factory(mode="mirror"),
+        MDASequence(stage_positions=positions, time_plan={"interval": 0, "loops": 3}),
+        workspace_tmp_path / "tiles.ome.zarr",
+    )
+    moves = [
+        event
+        for event in events
+        if getattr(event.action, "name", None) == ACTION_STAGE_MOVE
+    ]
+    assert [(event.x_pos, event.y_pos, event.z_pos) for event in moves] == positions * 3
+    handler.close()
+
+
 @pytest.mark.parametrize(("scan_steps", "expected_time_chunk"), [(5, 16), (10, 13)])
 def test_fast_single_channel_mirror_series_uses_bounded_temporal_chunks(
     demo_core,
@@ -162,8 +181,8 @@ def test_fast_single_channel_mirror_series_uses_bounded_temporal_chunks(
         workspace_tmp_path / "fast-mirror.ome.zarr",
     )
 
-    assert handler.max_time_chunk_size == 16
-    assert handler.time_chunk_concurrency == scan_steps
+    assert handler._max_time_chunk_size == 16
+    assert handler._time_chunk_concurrency == scan_steps
     frame = np.empty((128, 1900), dtype=np.uint16)
     assert handler._time_chunk_size(frame) == expected_time_chunk
 
@@ -219,7 +238,7 @@ def test_mirror_retiles_stage_explorer_region_in_physical_stage_axes(
     assert np.max(strides_um) <= maximum_stride_um + 0.01
     assert {event.metadata["Stage"]["y_pos"] for event in image_events} == {200.0}
     assert {event.metadata["Stage"]["z_pos"] for event in image_events} == {9.0}
-    assert handler.index_sizes == {"t": 1, "p": 3, "c": 1, "z": 2}
+    assert handler._index_sizes == {"t": 1, "p": 3, "c": 1, "z": 2}
 
 
 def test_mirror_applies_exported_coverslip_plane(
@@ -266,7 +285,7 @@ def test_mirror_applies_exported_coverslip_plane(
         stage = event.metadata["Stage"]
         position_z.setdefault(stage["x_pos"], stage["z_pos"])
 
-    assert position_z == pytest.approx({100.0: 9.0, 102.67: 9.27, 105.34: 9.53})
+    assert position_z == pytest.approx({100.0: 9.0, 102.67: 9.267, 105.34: 9.534})
     stage_events = [
         event
         for event in events
@@ -355,7 +374,8 @@ def test_tilted_mirror_tiles_overlap_in_both_lab_axes(
         stage = event.metadata["Stage"]
         lab_z_offset = -(stage["z_pos"] - reference_z)
         expected_raw_scan = stage["x_pos"] - lab_z_offset / np.tan(np.pi / 6)
-        assert move.x_pos == pytest.approx(expected_raw_scan)
+        assert move.x_pos == round(float(expected_raw_scan), 3)
+        assert move.x_pos == stage["physical_stage_command_um"]["x"]
 
 
 def test_timelapse_writer_uses_camera_event_order(
@@ -404,7 +424,8 @@ def test_timelapse_writer_uses_camera_event_order(
         for event in image_events
     )
     assert all(
-        event.metadata["Stage"] == {"x_pos": 0.0, "y_pos": 0.0, "z_pos": 0.0}
+        {key: event.metadata["Stage"][key] for key in ("x_pos", "y_pos", "z_pos")}
+        == {"x_pos": 0.0, "y_pos": 0.0, "z_pos": 0.0}
         for event in image_events
     )
     assert ACTION_ASI_SETUP_SCAN not in custom_actions
@@ -437,16 +458,23 @@ def test_timelapse_without_spatial_plan_uses_current_stage_without_command(
     image_events, custom_actions = split_events(events)
 
     assert ACTION_STAGE_MOVE not in custom_actions
-    assert handler.index_sizes["p"] == 1
+    assert handler._index_sizes["p"] == 1
     assert image_events
     assert all(
         event.x_pos is None and event.y_pos is None and event.z_pos is None
         for event in image_events
     )
     assert all(
-        event.metadata["Stage"]
-        == {"x_pos": current_x, "y_pos": current_y, "z_pos": current_z}
+        {key: event.metadata["Stage"][key] for key in ("x_pos", "y_pos", "z_pos")}
+        == {
+            "x_pos": round(current_x, 3),
+            "y_pos": round(current_y, 3),
+            "z_pos": round(current_z, 3),
+        }
         for event in image_events
+    )
+    assert all(
+        event.metadata["Stage"]["stage_readback_um"] is None for event in image_events
     )
 
 
@@ -482,7 +510,7 @@ def test_timelapse_explicit_positions_move_only_at_position_boundaries(
     assert [
         (event.x_pos, event.y_pos, event.z_pos) for event in stage_events
     ] == positions
-    assert handler.index_sizes["p"] == len(positions)
+    assert handler._index_sizes["p"] == len(positions)
     assert all(
         event.x_pos is None and event.y_pos is None and event.z_pos is None
         for event in image_events

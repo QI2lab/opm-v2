@@ -167,7 +167,7 @@ def test_planned_manifest_is_schema_compatible(
     assert manifest["stage_positions_zxy"] == [[30.0, 100.0, 200.0]]
     assert manifest["scan_axis_step_um"] == 2.0
     assert manifest["pixel_size_um"] == pytest.approx(demo_core.getPixelSizeUm())
-    assert handler.acquisition_metadata["acq_config"]["opm_mode"] == "mirror"
+    assert handler._acquisition_metadata["acq_config"]["opm_mode"] == "mirror"
 
 
 def test_explicit_mirror_selection_overrides_stale_stage_metadata(
@@ -206,62 +206,174 @@ def test_explicit_mirror_selection_overrides_stale_stage_metadata(
     assert image_events
     assert {event.metadata["DAQ"]["mode"] for event in image_events} == {"mirror"}
     assert manifest["mode"] == "mirror"
-    assert handler.acquisition_metadata["acq_config"]["opm_mode"] == "mirror"
+    assert handler._acquisition_metadata["acq_config"]["opm_mode"] == "mirror"
     assert config["acq_config"]["opm_mode"] == "stage"
     handler.close()
 
 
-@pytest.mark.parametrize("terminal_event", ["completed", "canceled", "errored"])
-def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
-    workspace_tmp_path,
-    terminal_event,
-) -> None:
-    """Keep one pollable log containing lifecycle events and no tile records."""
-    output = workspace_tmp_path / f"lifecycle-{terminal_event}.ome.zarr"
-    event = MDAEvent(
-        index={"t": 0, "p": 0, "c": 0, "z": 0},
-        metadata={"DAQ": {"current_channel": "488nm"}},
+@pytest.fixture
+def started_writer(workspace_tmp_path):
+    output = workspace_tmp_path / "lifecycle.ome.zarr"
+    manifest = _contract_manifest(output)
+    manifest["index_sizes"]["t"] = 2
+    events = tuple(
+        MDAEvent(
+            index={"t": t, "p": 0, "c": 0, "z": 0},
+        )
+        for t in range(2)
     )
     handler = OpmDataHandler(
         path=output,
-        index_sizes={"t": 1, "p": 1, "c": 1, "z": 1},
+        index_sizes=manifest["index_sizes"],
         delete_existing=True,
-        acquisition_order=("t", "p", "c", "z"),
-        events=(event,),
-        live_manifest=_contract_manifest(output),
+        acquisition_order=manifest["acquisition_order"],
+        events=events,
+        live_manifest=manifest,
     )
-    sequence = MDASequence()
     manifest_path, log_path = acquisition_sidecar_paths(output)
     log_path.write_text('{"event":"stale"}\n', encoding="utf-8")
-    handler.sequenceStarted(sequence, {})
+    handler.sequenceStarted(MDASequence(), {})
 
     started_records = _read_json_lines(log_path)
     assert [record["event"] for record in started_records] == ["started"]
     assert manifest_path.exists()
+    assert handler._publisher.terminal_event is None
+    try:
+        yield handler, events, log_path
+    finally:
+        handler.close()
+        if handler._publisher._log_file is not None:
+            handler._publisher._log_file.close()
 
-    if terminal_event == "completed":
+
+@pytest.mark.parametrize("terminal_event", ["completed", "canceled", "errored"])
+@pytest.mark.parametrize(
+    "lost_terminal_callback", [False, True], ids=["relay", "worker-exit"]
+)
+def test_lifecycle_log_flushes_started_and_exactly_one_terminal(
+    started_writer,
+    read_tensorstore_array,
+    terminal_event,
+    lost_terminal_callback,
+) -> None:
+    """Close and flush saved frames for every completion path."""
+    handler, events, log_path = started_writer
+    frames_saved = 2 if terminal_event == "completed" else 1
+    for event in events[:frames_saved]:
         handler.frameReady(
-            np.ones((2, 3), dtype=np.uint16),
+            np.full((2, 3), event.index["t"] + 1, dtype=np.uint16),
             event,
             {"runner_time_ms": 0.0, "exposure_ms": 1.5},
         )
-        assert [record["event"] for record in _read_json_lines(log_path)] == ["started"]
-        handler.sequenceFinished(sequence)
+    assert [record["event"] for record in _read_json_lines(log_path)] == ["started"]
+    handler.set_finish_reason_getter(lambda: terminal_event)
+    if lost_terminal_callback:
+        handler.finalize_pending()
     elif terminal_event == "canceled":
-        handler.sequenceCanceled(sequence)
-        handler.sequenceFinished(sequence)
+        handler.sequenceCanceled(None)
+        handler.sequenceFinished(None)
     else:
-        handler.set_finish_reason_getter(lambda: "errored")
-        handler.sequenceFinished(sequence)
+        handler.sequenceFinished(None)
 
     records = _read_json_lines(log_path)
     assert [record["event"] for record in records] == ["started", terminal_event]
+    assert handler._publisher.terminal_event == terminal_event
     assert {record["acquisition_id"] for record in records} == {"test-acquisition-id"}
     assert all("timestamp" in record for record in records)
     assert not any("tile" in record["event"] for record in records)
+    assert records[-1]["frames_saved"] == frames_saved
+    assert records[-1]["frames_expected"] == 2
+    assert handler._stream is None
+    assert handler._is_finalized == (terminal_event == "completed")
+    assert handler._was_canceled == (terminal_event == "canceled")
+    data = read_tensorstore_array(handler.path / "0")
+    for t in range(frames_saved):
+        np.testing.assert_array_equal(data[t, 0, 0], t + 1)
+    ome = json.loads((handler.path / "zarr.json").read_text())["attributes"]["ome"]
+    assert ome["omero"]["channels"][0]["label"] == "488nm"
+    transforms = ome["multiscales"][0]["datasets"][0]["coordinateTransformations"]
+    assert next(t["translation"] for t in transforms if t["type"] == "translation") == [
+        0,
+        0,
+        30,
+        200,
+        100,
+    ]
 
     # Repeated cleanup callbacks cannot append a second terminal record.
-    if terminal_event != "canceled":
-        handler.sequenceFinished(sequence)
+    handler.sequenceFinished(None)
+    handler.finalize_pending()
     assert _read_json_lines(log_path) == records
-    assert list(output.parent.glob(f"{log_path.stem}*")) == [log_path]
+    assert list(log_path.parent.glob(f"{log_path.stem}*")) == [log_path]
+
+
+def test_missing_initial_frame_does_not_publish_a_complete_acquisition(started_writer):
+    handler, events, log_path = started_writer
+    with pytest.raises(ValueError, match="Missing OPM frame"):
+        handler.frameReady(np.ones((2, 3), dtype=np.uint16), events[1], {})
+    handler.set_finish_reason_getter(lambda: "completed")
+    handler.sequenceFinished(None)
+    handler.finalize_pending()
+    records = _read_json_lines(log_path)
+    assert [record["event"] for record in records] == ["started", "errored"]
+    assert records[-1]["frames_saved"] == 0
+    assert records[-1]["frames_expected"] == 2
+    assert not handler._is_finalized and handler._stream is None
+
+
+@pytest.mark.parametrize("lost_terminal_callback", [False, True])
+def test_write_failure_closes_stream_without_replacing_terminal_record(
+    started_writer, read_tensorstore_array, lost_terminal_callback
+):
+    handler, events, log_path = started_writer
+    frame = np.ones((2, 3), dtype=np.uint16)
+    handler.frameReady(frame, events[0], {"runner_time_ms": 0.0})
+    with pytest.raises(ValueError, match="frames must be 2D"):
+        handler.frameReady(frame[None], events[1], {"runner_time_ms": 0.0})
+
+    records = _read_json_lines(log_path)
+    assert [record["event"] for record in records] == ["started", "errored"]
+    assert records[-1]["frames_saved"] == 1
+    assert records[-1]["frames_expected"] == 2
+    assert handler._stream is not None
+    if lost_terminal_callback:
+        handler.finalize_pending()
+    else:
+        handler.sequenceFinished(None)
+
+    assert handler._stream is None
+    assert not handler._is_finalized
+    assert not handler._was_canceled
+    assert _read_json_lines(log_path) == records
+    np.testing.assert_array_equal(
+        read_tensorstore_array(handler.path / "0")[0, 0, 0], frame
+    )
+
+
+def test_stream_close_failure_publishes_error_and_can_retry(
+    started_writer, monkeypatch
+):
+    handler, events, log_path = started_writer
+    handler.frameReady(
+        np.ones((2, 3), dtype=np.uint16),
+        events[0],
+        {"runner_time_ms": 0.0, "exposure_ms": 1.5},
+    )
+
+    def fail_close(_stream):
+        raise OSError("stream close failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(handler._stream), "close", fail_close)
+        with pytest.raises(OSError, match="stream close failed"):
+            handler.sequenceCanceled(None)
+    records = _read_json_lines(log_path)
+    assert [record["event"] for record in records] == ["started", "errored"]
+    assert records[-1]["error"] == "stream close failed"
+    assert records[-1]["frames_saved"] == 1
+    assert records[-1]["frames_expected"] == 2
+    handler.finalize_pending()
+    assert handler._stream is None
+    assert not handler._is_finalized
+    assert not handler._was_canceled
+    assert _read_json_lines(log_path) == records

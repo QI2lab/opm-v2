@@ -21,40 +21,28 @@ SIMULTANEOUS_PRESETS = {
 }
 
 
-def normalize_laser_mode(mode: str | None) -> str | None:
-    """Map the legacy simultaneous setting to its original pair.
-
-    Returns
-    -------
-    str
-        Explicit laser mode.
-    """
-    return SIMULTANEOUS if mode == "simultaneous" else mode
+def laser_power_properties(lasers: dict) -> tuple[tuple[str, str], ...]:
+    """Return MMCore laser power property keys in configured channel order."""
+    return tuple(
+        (lasers["name"], f"{name} - PowerSetpoint (%)")
+        for name in lasers["laser_names"]
+    )
 
 
 def is_simultaneous(mode: str | None) -> bool:
     """Identify simultaneous illumination.
+
+    Parameters
+    ----------
+    mode : str or None
+        Configured illumination mode.
 
     Returns
     -------
     bool
         Whether the setting selects a simultaneous pair.
     """
-    return normalize_laser_mode(mode) in SIMULTANEOUS_PRESETS
-
-
-def laser_mode_for_channel(channel: str) -> str:
-    """Resolve a stored channel name.
-
-    Returns
-    -------
-    str
-        Corresponding illumination mode.
-    """
-    return next(
-        (mode for mode, name in SIMULTANEOUS_PRESETS.items() if name == channel),
-        INTERLEAVED,
-    )
+    return mode in SIMULTANEOUS_PRESETS
 
 
 def validate_interleaved_exposures(
@@ -62,6 +50,13 @@ def validate_interleaved_exposures(
     names: Sequence[str] | None = None,
 ) -> None:
     """Require identical positive exposures for a camera-clocked channel cycle.
+
+    Parameters
+    ----------
+    exposures : Sequence[float]
+        Enabled channel exposures in milliseconds.
+    names : Sequence[str] or None
+        Matching channel labels for validation messages.
 
     Raises
     ------
@@ -94,6 +89,13 @@ def simultaneous_channel_indices(
 ) -> tuple[int, int]:
     """Locate the physical lasers contributing to the combined channel.
 
+    Parameters
+    ----------
+    channel_names : Sequence[str]
+        Physical laser labels in DAQ order.
+    mode : str
+        One of the configured simultaneous illumination presets.
+
     Returns
     -------
     tuple[int, int]
@@ -105,11 +107,7 @@ def simultaneous_channel_indices(
         If either required wavelength is absent.
     """
     names = list(channel_names)
-    pair = COMBINED_CHANNELS[SIMULTANEOUS_PRESETS[normalize_laser_mode(mode)]]
-    if any(name not in names for name in pair):
-        raise ValueError(
-            f"Simultaneous mode requires configured {pair[0]} and {pair[1]} channels"
-        )
+    pair = COMBINED_CHANNELS[SIMULTANEOUS_PRESETS[mode]]
     return names.index(pair[0]), names.index(pair[1])
 
 
@@ -117,6 +115,13 @@ def validate_simultaneous_exposures(
     exposures: Sequence[float], mode: str = SIMULTANEOUS
 ) -> None:
     """Require one finite, positive exposure shared by both physical lasers.
+
+    Parameters
+    ----------
+    exposures : Sequence[float]
+        The two selected physical laser exposures in milliseconds.
+    mode : str
+        Simultaneous preset name used for validation.
 
     Raises
     ------
@@ -133,6 +138,6 @@ def validate_simultaneous_exposures(
         )
     ):
         raise ValueError(
-            f"Simultaneous {SIMULTANEOUS_PRESETS[normalize_laser_mode(mode)]} "
+            f"Simultaneous {SIMULTANEOUS_PRESETS[mode]} "
             "requires equal, positive exposure settings for both lasers."
         )

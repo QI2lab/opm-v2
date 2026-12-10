@@ -8,6 +8,35 @@ import pytest
 from opm_v2.utils import sensorless_ao as ao
 
 
+def test_localize_metric_fits_synthetic_spots_without_writing_figures(
+    monkeypatch, tmp_path
+):
+    """Execute the CPU localization dependency used by the GUI's legacy metric."""
+    yy, xx = np.indices((64, 64), dtype=float)
+
+    monkeypatch.chdir(tmp_path)
+    metrics = []
+    for sigma in (2.0, 4.0):
+        image = 100 + 10000 * np.exp(
+            -((xx - 32) ** 2 + (yy - 32) ** 2) / (2 * sigma**2)
+        )
+        metrics.append(ao.metric_localize_gauss2d(image))
+    assert np.isfinite(metrics).all()
+    assert metrics[0] > 1.8 * metrics[1]
+    assert not list(tmp_path.iterdir())
+
+
+def test_upstream_gaussian_matches_axis_aligned_model():
+    y, x = np.indices((32, 40), dtype=float)
+    amplitude, cx, cy, sx, sy, offset = (1200, 13.2, 17.1, 1.4, 2.3, 100)
+    expected = offset + amplitude * np.exp(
+        -((x - cx) ** 2 / (2 * sx**2) + (y - cy) ** 2 / (2 * sy**2))
+    )
+    np.testing.assert_array_equal(
+        ao.gauss2d((x, y), amplitude, cx, cy, sx, sy, offset), expected.ravel()
+    )
+
+
 def spot(center=(25.3, 30.2), widths=(2.0, 3.0), amplitude=5000.0):
     """Return a Gaussian on a camera background.
 
@@ -23,6 +52,16 @@ def spot(center=(25.3, 30.2), widths=(2.0, 3.0), amplitude=5000.0):
             + (y - center[1]) ** 2 / (2 * widths[1] ** 2)
         )
     )
+
+
+def test_metric_dispatch_without_fixed_spot_prior(capsys):
+    """The standalone Gaussian metric finds its own spot; unknown metrics are invalid."""
+    image = spot()
+    score = ao.get_metric(image, "gauss_2d")
+    assert np.isfinite(score)
+    assert score == pytest.approx(ao.metric_gauss2d(image))
+    assert np.isnan(ao.get_metric(image, "unknown"))
+    assert "unknown not supported" in capsys.readouterr().out
 
 
 def test_dim_broad_probe_uses_initial_spot_prior():

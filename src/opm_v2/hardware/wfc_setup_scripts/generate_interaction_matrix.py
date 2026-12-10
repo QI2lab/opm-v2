@@ -1,134 +1,111 @@
-#! /usr/bin/python
+"""Measure push/pull wavefronts and save a WaveKit interaction matrix."""
 
-"""Generate the interaction matrix from the WaveKit example workflow.
+from __future__ import annotations
 
-- Requires both WFC and WFS be connected
-- Modify output path prefix for different correction calibrations.
-"""
-
+import argparse
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import ndv
 import numpy as np
-import tifffile as tf
-import wavekit_py as wkpy
+import tifffile
 
-"""Setup configuration paths
-"""
-wfs_config_file_path = Path(
-    r"C:\Users\qi2lab\Documents\github\opm_v2\src\opm_v2\hardware\wfc_configuration_files\WFS_HASO4_VIS_7635.dat"
+from opm_v2.hardware._wavekit import (
+    calibration_commands,
+    connected_corrector,
+    connected_haso,
 )
-wfc_config_file_path = Path(
-    r"C:\Users\qi2lab\Documents\github\opm_v2\src\opm_v2\hardware\wfc_configuration_files\WaveFrontCorrector_mirao52-e_0329.dat"
-)
-# Set the output path
-output_prefix = "20260708_straight"
-root_path = Path(r"F:\Alignment\20260708\wfc_files")
-output_image_path = root_path / Path(output_prefix + r"_interaction_images.tiff")
-output_file_path = root_path / Path(output_prefix + "_interaction_matrix.aoc")
+from opm_v2.utils.script_io import load_json
 
-"""Instantiate objects
-"""
-camera = wkpy.Camera(config_file_path=str(wfs_config_file_path))
-wavefrontcorrector = wkpy.WavefrontCorrector(config_file_path=str(wfc_config_file_path))
-corr_data_manager = wkpy.CorrDataManager(
-    haso_config_file_path=str(wfs_config_file_path),
-    wfc_config_file_path=str(wfc_config_file_path),
-)
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
-"""Connect to hardware
-"""
-camera.connect()
-wavefrontcorrector.connect(True)
 
-exposure_duration = 8000
-camera.set_parameter_value("exposure_duration_us", exposure_duration)
-print("Exposure duration requested : " + str(exposure_duration) + "us")
-print(
-    "Exposure duration applied : "
-    + str(camera.get_parameter_value("exposure_duration_us"))
-    + "us"
-)
+def generate_interaction_matrix(
+    driver: Any,
+    wfs_config: Path,
+    wfc_config: Path,
+    output_prefix: Path,
+) -> np.ndarray:
+    """Save the measured interaction matrix and its raw sensor images.
 
-push_pull_value = 0.5
-corr_data_manager.set_calibration_prefs(push_pull_value)
-size = corr_data_manager.get_calibration_matrix_size()
-print("Calibration matrix size : (" + str(size.X) + " x " + str(size.Y) + ")")
-
-images = []
-
-"""HasoSlopes array to store computed slopes
-"""
-specs = corr_data_manager.get_specifications()
-hasoslopes_array = []
-for i in range(2 * specs.nb_actuators):
-    hasoslopes_array.append(
-        wkpy.HasoSlopes(
-            dimensions=specs.dimensions, serial_number=specs.haso_serial_number
-        )
+    Each valid actuator contributes two measured slopes at opposite displacements;
+    invalid actuators retain empty entries as required by WaveKit.
+    """
+    output_prefix.parent.mkdir(parents=True, exist_ok=True)
+    manager = driver.CorrDataManager(
+        haso_config_file_path=str(wfs_config), wfc_config_file_path=str(wfc_config)
     )
-
-"""Calibration process
-"""
-start_subpupil = wkpy.uint2D(20, 16)
-for i in range(specs.nb_actuators):
-    prefs = corr_data_manager.get_actuator_prefs(i)
-    if prefs.validity == wkpy.E_ACTUATOR_CONDITIONS.VALID:
-        push, pull = corr_data_manager.get_calibration_commands(i)
-        """Get push interaction slopes
-        """
-        wavefrontcorrector.move_to_absolute_positions(push)
-        image = camera.snap_raw_image()
-        images.append(image.get_data().astype(np.uint16))
-        hasoslopes_array[(2 * i)] = wkpy.HasoSlopes(
-            image=image,
-            config_file_path=str(wfs_config_file_path),
-            start_subpupil=start_subpupil,
+    with (
+        connected_haso(driver, wfs_config) as camera,
+        connected_corrector(driver, wfc_config) as corrector,
+    ):
+        camera.set_parameter_value("exposure_duration_us", 8000)
+        print("Exposure (us):", camera.get_parameter_value("exposure_duration_us"))
+        manager.set_calibration_prefs(0.5)
+        specs = manager.get_specifications()
+        slopes = [
+            driver.HasoSlopes(
+                dimensions=specs.dimensions, serial_number=specs.haso_serial_number
+            )
+            for _ in range(2 * specs.nb_actuators)
+        ]
+        start_subpupil = driver.uint2D(20, 16)
+        images = []
+        for index, push, pull in calibration_commands(driver, manager):
+            for offset, command in enumerate((push, pull)):
+                corrector.move_to_absolute_positions(command)
+                image = camera.snap_raw_image()
+                images.append(image.get_data().astype(np.uint16))
+                slopes[2 * index + offset] = driver.HasoSlopes(
+                    image=image,
+                    config_file_path=str(wfs_config),
+                    start_subpupil=start_subpupil,
+                )
+            print(f"Calibrated actuator {index + 1}/{specs.nb_actuators}")
+        if not images:
+            raise RuntimeError("No valid mirror actuators to calibrate")
+        manager.compute_interaction_matrix(slopes)
+        matrix_path = output_prefix.with_name(
+            f"{output_prefix.name}_interaction_matrix.aoc"
         )
-        """Get pull interaction slopes
-        """
-        wavefrontcorrector.move_to_absolute_positions(pull)
-        image = camera.snap_raw_image()
-        images.append(image.get_data().astype(np.uint16))
-        hasoslopes_array[(2 * i) + 1] = wkpy.HasoSlopes(
-            image=image,
-            config_file_path=str(wfs_config_file_path),
-            start_subpupil=start_subpupil,
-        )
+        manager.save_backup_file(str(matrix_path), output_prefix.name)
+        manager.set_command_matrix_prefs(32, False)
+        manager.compute_command_matrix()
         print(
-            "Calibration process experiment for actuator "
-            + str(i + 1)
-            + "/"
-            + str(specs.nb_actuators)
-            + " succeed."
+            "Command matrix singular values:",
+            manager.get_diagnostic_singular_vector()[:32],
         )
 
-"""Compute interaction matrix
-"""
-corr_data_manager.compute_interaction_matrix(hasoslopes_array)
-corr_data_manager.save_backup_file(str(output_file_path), "Tilted")
-print(f"Correction data saved to file {output_file_path!s} in Examples directory.")
+    data = np.stack(images)
+    tifffile.imwrite(
+        output_prefix.with_name(f"{output_prefix.name}_interaction_images.tiff"), data
+    )
+    return data
 
-"""Set computation prefs
-"""
-nb_kept_modes = 32
-corr_data_manager.set_command_matrix_prefs(nb_kept_modes, False)
-corr_data_manager.compute_command_matrix()
-"""Get vector of singular values
-"""
-influence_array = corr_data_manager.get_diagnostic_singular_vector()
-for i in range(nb_kept_modes):
-    print("Singular value at index " + str(i) + ": " + str(influence_array[i]))
 
-camera.stop()
-camera.disconnect()
+def main(argv: Sequence[str] | None = None) -> None:
+    """Load the configured WFC and WFS and run the measurement."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output_prefix", type=Path)
+    parser.add_argument("--config", type=Path, default=Path("opm_config.json"))
+    parser.add_argument(
+        "--show", action="store_true", help="Display raw calibration images"
+    )
+    args = parser.parse_args(argv)
+    config = load_json(args.config)["AOMirror"]
+    import wavekit_py as driver
 
-ndv.imshow(np.stack(images))
+    images = generate_interaction_matrix(
+        driver,
+        Path(config["haso_config_path"]),
+        Path(config["wfc_config_path"]),
+        args.output_prefix,
+    )
+    if args.show:
+        import ndv
 
-tf.imwrite(output_image_path, images)
+        ndv.imshow(images, channel_mode="grayscale")
 
-del camera
-del wavefrontcorrector
-del corr_data_manager
-del hasoslopes_array
-del image
+
+if __name__ == "__main__":
+    main()

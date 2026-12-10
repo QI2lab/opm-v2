@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 from uuid import uuid4
 
+from ome_writers import Position
+
 if TYPE_CHECKING:
     from useq import MDAEvent
 
@@ -32,6 +34,11 @@ _ORIENTATION_KEYS = (
 def acquisition_sidecar_paths(data_path: Path) -> tuple[Path, Path]:
     """Return manifest and lifecycle-log paths for an OME-Zarr store.
 
+    Parameters
+    ----------
+    data_path : pathlib.Path
+        Path of the acquisition data store.
+
     Returns
     -------
     tuple[pathlib.Path, pathlib.Path]
@@ -42,7 +49,7 @@ def acquisition_sidecar_paths(data_path: Path) -> tuple[Path, Path]:
         if name.endswith(suffix):
             stem = name.removesuffix(suffix)
             break
-    else:  # pragma: no cover - production paths are validated by the builder
+    else:
         stem = data_path.stem
     return (
         data_path.parent / f"{stem}.manifest.json",
@@ -60,6 +67,21 @@ def build_live_acquisition_manifest(
     pixel_size_um: float,
 ) -> dict[str, Any]:
     """Build the versioned live-processing manifest from a completed event plan.
+
+    Parameters
+    ----------
+    data_path : pathlib.Path
+        Destination OME-Zarr store.
+    index_sizes : mapping of str to int
+        Planned sizes of the t, p, c, and z axes.
+    acquisition_order : sequence of str
+        Axis traversal order.
+    events : sequence of MDAEvent
+        Resolved acquisition events, including image metadata.
+    config : mapping
+        Acquisition and instrument configuration.
+    pixel_size_um : float
+        Effective camera pixel size in micrometers.
 
     Returns
     -------
@@ -124,6 +146,11 @@ def build_live_acquisition_manifest(
 
 def validate_live_acquisition_manifest(manifest: Mapping[str, Any]) -> None:
     """Validate the public version-1 live-acquisition manifest schema.
+
+    Parameters
+    ----------
+    manifest : mapping
+        Candidate JSON-compatible manifest.
 
     Raises
     ------
@@ -194,7 +221,15 @@ class LiveAcquisitionPublisher:
     """Own one atomic manifest and one flushed lifecycle log."""
 
     def __init__(self, data_path: Path, manifest: Mapping[str, Any]) -> None:
-        """Publish a validated manifest without starting acquisition lifecycle."""
+        """Publish a validated manifest without starting acquisition lifecycle.
+
+        Parameters
+        ----------
+        data_path : pathlib.Path
+            Destination data store, used to derive sidecar paths.
+        manifest : mapping
+            Versioned live-acquisition manifest.
+        """
         self.data_path = Path(data_path)
         self.manifest_path, self.log_path = acquisition_sidecar_paths(self.data_path)
         self.manifest = dict(manifest)
@@ -212,7 +247,13 @@ class LiveAcquisitionPublisher:
         return self._terminal_event
 
     def started(self, **diagnostics: Any) -> None:
-        """Truncate the lifecycle log and append one flushed ``started`` event."""
+        """Truncate the lifecycle log and append one flushed ``started`` event.
+
+        Parameters
+        ----------
+        **diagnostics : Any
+            Additional JSON-serializable lifecycle fields.
+        """
         with self._lock:
             if self._started:
                 return
@@ -223,6 +264,13 @@ class LiveAcquisitionPublisher:
 
     def terminal(self, event: str, **diagnostics: Any) -> None:
         """Append exactly one flushed terminal lifecycle event.
+
+        Parameters
+        ----------
+        event : str
+            Terminal lifecycle status: completed, canceled, or errored.
+        **diagnostics : Any
+            Additional JSON-serializable lifecycle fields.
 
         Raises
         ------
@@ -252,7 +300,7 @@ class LiveAcquisitionPublisher:
         RuntimeError
             If the lifecycle log has not been opened.
         """
-        if self._log_file is None:  # pragma: no cover - guarded by callers
+        if self._log_file is None:
             raise RuntimeError("Lifecycle log is not open")
         record = {
             "event": event,
@@ -295,6 +343,15 @@ def _channel_records(
 ) -> list[dict[str, Any]]:
     """Return channel records in storage-index order.
 
+    Parameters
+    ----------
+    config : mapping
+        OPM acquisition and channel configuration.
+    image_events : sequence of MDAEvent
+        Planned camera events and resolved channel metadata.
+    count : int
+        Expected channel-axis size.
+
     Returns
     -------
     list[dict[str, Any]]
@@ -310,8 +367,24 @@ def _channel_records(
     names = list(opm.get("channel_ids", ()))
     states = list(daq.get("channel_states", ()))
     powers = list(daq.get("channel_powers", ()))
-    exposures = list(daq.get("channel_exposures_ms", ()))
-    from opm_v2.utils.laser_modes import is_simultaneous, normalize_laser_mode
+    # The planner may adjust the requested exposure to match a quantized stage
+    # speed. Publish the resolved camera events, not stale GUI exposure values.
+    first_events: dict[int, MDAEvent] = {}
+    for event in image_events:
+        first_events.setdefault(int(event.index["c"]), event)
+        if len(first_events) == count:
+            break
+    if set(first_events) != set(range(count)):
+        raise ValueError("Planned events do not describe every acquisition channel")
+    exposures = [
+        _optional_float(
+            event.exposure
+            if event.exposure is not None
+            else event.metadata.get("Camera", {}).get("exposure_ms")
+        )
+        for event in (first_events[i] for i in range(count))
+    ]
+    from opm_v2.utils.laser_modes import is_simultaneous
 
     if is_simultaneous(daq.get("laser_mode")):
         from opm_v2.utils.laser_modes import (
@@ -319,7 +392,7 @@ def _channel_records(
             simultaneous_channel_indices,
         )
 
-        mode = normalize_laser_mode(daq["laser_mode"])
+        mode = daq["laser_mode"]
         indices = simultaneous_channel_indices(names, mode)
         if count != 1:
             raise ValueError("Simultaneous illumination must have one stored channel")
@@ -330,9 +403,7 @@ def _channel_records(
                 "excitation_wavelengths_nm": [
                     float(names[i].removesuffix("nm")) for i in indices
                 ],
-                "exposure_ms": _optional_float(
-                    image_events[0].metadata["Camera"]["exposure_ms"]
-                ),
+                "exposure_ms": exposures[0],
                 "laser_power": None,
                 "laser_powers": {
                     str(names[i]): _optional_float_at(powers, i) for i in indices
@@ -347,36 +418,73 @@ def _channel_records(
             {
                 "name": str(names[index]),
                 "wavelength_nm": _wavelength(names[index]),
-                "exposure_ms": _optional_float_at(exposures, index),
+                "exposure_ms": exposures[channel_index],
                 "laser_power": _optional_float_at(powers, index),
             }
-            for index in active_indices
+            for channel_index, index in enumerate(active_indices)
         ]
 
-    records: list[dict[str, Any] | None] = [None] * count
-    for event in image_events:
-        channel_index = int(event.index["c"])
-        if records[channel_index] is not None:
+    records: list[dict[str, Any]] = []
+    for channel_index, exposure in enumerate(exposures):
+        name = str(
+            first_events[channel_index]
+            .metadata.get("DAQ", {})
+            .get("current_channel", channel_index)
+        )
+        records.append(
+            {
+                "name": name,
+                "wavelength_nm": _wavelength(name),
+                "exposure_ms": exposure,
+                "laser_power": None,
+            }
+        )
+    return records
+
+
+def planned_stage_positions(
+    events: Sequence[MDAEvent], count: int
+) -> dict[int, Position]:
+    """Return native OME positions anchored to the first frame of each tile.
+
+    OPM Stage metadata takes precedence over native event XYZ because it
+    describes the laboratory tile origin rather than the compensated command.
+
+    Parameters
+    ----------
+    events : sequence of MDAEvent
+        Planned camera events in acquisition order.
+    count : int
+        Number of expected tile positions.
+
+    Returns
+    -------
+    dict[int, Position]
+        First observed coordinate for each position index.
+    """
+    positions: dict[int, Position] = {}
+    for event in events:
+        if "p" not in event.index:
             continue
-        metadata = event.metadata
-        name = str(metadata.get("DAQ", {}).get("current_channel", channel_index))
-        records[channel_index] = {
-            "name": name,
-            "wavelength_nm": _wavelength(name),
-            "exposure_ms": _optional_float(
-                metadata.get("Camera", {}).get("exposure_ms")
-            ),
-            "laser_power": None,
-        }
-    if any(record is None for record in records):
-        raise ValueError("Planned events do not describe every acquisition channel")
-    return [record for record in records if record is not None]
+        index = int(event.index["p"])
+        if index in positions:
+            continue
+        stage = event.metadata.get("Stage", {})
+        positions[index] = Position(
+            name=str(index),
+            x_coord=stage.get("x_pos", event.x_pos),
+            y_coord=stage.get("y_pos", event.y_pos),
+            z_coord=stage.get("z_pos", event.z_pos),
+        )
+        if len(positions) == count:
+            break
+    return positions
 
 
 def _position_records(
     image_events: Sequence[MDAEvent], count: int
 ) -> list[list[float]]:
-    """Return one physical ZXY coordinate in storage-position order.
+    """Return planned ZXY coordinates in storage-position order.
 
     Returns
     -------
@@ -388,20 +496,16 @@ def _position_records(
     ValueError
         If planned events do not describe every position.
     """
-    positions: list[list[float] | None] = [None] * count
-    for event in image_events:
-        position_index = int(event.index["p"])
-        if positions[position_index] is not None:
-            continue
-        stage = event.metadata.get("Stage", {})
-        positions[position_index] = [
-            _required_float(stage.get("z_pos", event.z_pos), "stage z"),
-            _required_float(stage.get("x_pos", event.x_pos), "stage x"),
-            _required_float(stage.get("y_pos", event.y_pos), "stage y"),
-        ]
-    if any(position is None for position in positions):
+    positions = planned_stage_positions(image_events, count)
+    if set(positions) != set(range(count)):
         raise ValueError("Planned events do not describe every acquisition position")
-    return [position for position in positions if position is not None]
+    return [
+        [
+            _required_float(getattr(positions[i], f"{axis}_coord"), f"stage {axis}")
+            for axis in "zxy"
+        ]
+        for i in range(count)
+    ]
 
 
 def _wavelength(name: object) -> float | None:
