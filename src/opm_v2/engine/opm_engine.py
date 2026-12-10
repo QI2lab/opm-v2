@@ -32,6 +32,8 @@ from opm_v2.engine.opm_custom_events import (
     ACTION_AO_OPTIMIZE,
     ACTION_ASI_SETUP_SCAN,
     ACTION_DAQ,
+    ACTION_FLUIDICS,
+    ACTION_IMAGE_END,
     ACTION_MIRROR_MOVE,
     ACTION_O2O3_AUTOFOCUS,
     ACTION_STAGE_MOVE,
@@ -44,10 +46,13 @@ from opm_v2.hardware.camera import (
     apply_camera_settings,
     prepare_internal_snap,
 )
+from opm_v2.hardware.fluidics import FluidicsController, fluidics_settings
+from opm_v2.hardware.HamiltonMVP import ValveOperationCancelled
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.stage import XY_SPEED_PROPERTIES, constrain_stage_speed
 from opm_v2.utils.ao_policy import AOCorrectionHistory
 from opm_v2.utils.autofocus_remote_unit import manage_O3_focus
+from opm_v2.utils.fluidics_program import FluidicsStep
 from opm_v2.utils.laser_modes import (
     is_simultaneous,
     laser_power_properties,
@@ -66,6 +71,8 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from pymmcore_plus import CMMCorePlus
     from pymmcore_plus.metadata import FrameMetaV1, SummaryMetaV1
+
+    from opm_v2.handlers.iterative_data_handler import IterativeDataHandler
 
 logging.getLogger("pymmcore-plus")
 
@@ -160,6 +167,48 @@ class OPMEngineV2(MDAEngine):
         self._tile_retry_prepare: (
             Callable[[Sequence[MDAEvent], int, int | None], None] | None
         ) = None
+        self._fluidics: FluidicsController | None = None
+        self._iterative_output: IterativeDataHandler | None = None
+
+    def set_iterative_output(self, handler: IterativeDataHandler | None) -> None:
+        """Set callbacks for the prepared round writers before MDA dispatch."""
+        self._iterative_output = handler
+
+    def _fluidics_stop_requested(self) -> bool:
+        """Observe cooperative STOP and upstream MDA cancellation."""
+        status = self.mmcore.mda.status
+        return (
+            self._safe_stop_requested.is_set()
+            or status.cancel_requested
+            or str(status.phase) == "finishing"
+        )
+
+    def _execute_fluidics(self, step: FluidicsStep) -> None:
+        """Execute one fluidics row on the MDA worker with bounded cancellation."""
+        if self._fluidics is None:
+            self._fluidics = FluidicsController(
+                self.mmcore,
+                fluidics_settings(self._config),
+                stop_requested=self._fluidics_stop_requested,
+            )
+        self._stop_iterative_illumination()
+        try:
+            self._fluidics.execute(step)
+        except ValveOperationCancelled:
+            self.mmcore.mda.cancel()
+            return
+        if step.command == "IMAGE":
+            self._ao_corrections = None
+            self._acquisition_output_directory = None
+            self._tile_setup_events = {}
+            if self._iterative_output is not None:
+                self._iterative_output.begin_round(step.round)
+
+    def _stop_iterative_illumination(self) -> None:
+        """Stop held waveforms before fluidics or a potentially long disk flush."""
+        self.opmDAQ.clear_tasks()
+        self.opmDAQ.reset_outputs()
+        self._set_laser_powers([0.0] * len(self._config["Lasers"]["laser_names"]))
 
     def update_config(self) -> None:
         """Load configuration from disk for standalone engine construction."""
@@ -1245,7 +1294,18 @@ class OPMEngineV2(MDAEngine):
         if isinstance(event.action, CustomAction):
             action_name = event.action.name
             data_dict = event.action.data
-            if action_name == ACTION_O2O3_AUTOFOCUS:
+            if action_name == ACTION_FLUIDICS:
+                self._execute_fluidics(FluidicsStep(**data_dict))
+
+            elif action_name == ACTION_IMAGE_END:
+                self._stop_iterative_illumination()
+                if self._iterative_output is not None:
+                    self._iterative_output.finish_round(int(data_dict["round"]))
+                self._save_ao_position_arrays()
+                self._acquisition_output_directory = None
+                self._tile_setup_events = {}
+
+            elif action_name == ACTION_O2O3_AUTOFOCUS:
                 manage_O3_focus(
                     self._config["O2O3-autofocus"]["O3_stage_name"],
                     verbose=DEBUGGING,
@@ -1646,12 +1706,18 @@ class OPMEngineV2(MDAEngine):
                         "Live preview will rebuild the DAQ waveform when started.",
                     )
         finally:
-            self._restore_stage_speeds()
-            self._is_stage_explorer_preview = False
-            self._tile_setup_events = {}
-            self._tile_retry_prepare = None
-            self._acquisition_output_directory = None
-            self.clear_safe_stop()
+            try:
+                if self._fluidics is not None:
+                    self._fluidics.close()
+            finally:
+                self._fluidics = None
+                self._iterative_output = None
+                self._restore_stage_speeds()
+                self._is_stage_explorer_preview = False
+                self._tile_setup_events = {}
+                self._tile_retry_prepare = None
+                self._acquisition_output_directory = None
+                self.clear_safe_stop()
 
     def _save_ao_position_arrays(self) -> None:
         """Persist position-indexed state only to this acquisition's directory."""
