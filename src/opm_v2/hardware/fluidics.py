@@ -31,11 +31,13 @@ def default_source_routes() -> dict[str, list[int]]:
 
 
 def fluidics_settings(config: dict) -> dict:
-    """Resolve independent pump/valve simulation without opening devices."""
+    """Resolve flow control and valve simulation without opening devices."""
     settings = {
         "pump_device": "Elveflow",
+        "enabled": False,
+        "flow_property": "FlowRateSetpoint0",
         "pressure_property": "PressureSetpoint0",
-        "simulate_pump": False,
+        "elveflow": {},
         "simulate_valves": True,
         "valve_com_port": "",
         "valve_count": 2,
@@ -45,7 +47,8 @@ def fluidics_settings(config: dict) -> dict:
         **deepcopy(config.get("Fluidics", {})),
     }
     if config.get("OPM", {}).get("simulate_hardware", False):
-        settings.update(simulate_pump=True, simulate_valves=True)
+        settings["simulate_valves"] = True
+        settings["elveflow"]["backend"] = "Simulator"
     return settings
 
 
@@ -64,8 +67,8 @@ class FluidicsController:
         self.settings = deepcopy(settings)
         self.stop_requested = stop_requested
         self.valves: HamiltonMVP | None = None
-        self.pressure_mbar = 0
-        self.pressure_history: list[int] = []
+        self.flow_ul_min = 0.0
+        self.flow_history: list[float] = []
         self._pump_used = False
         self._has_recovery_status: bool | None = None
 
@@ -87,8 +90,8 @@ class FluidicsController:
             raise ValueError(
                 "Set the Hamilton MVP serial port before using real valves"
             )
-        device, prop = settings["pump_device"], settings["pressure_property"]
-        if not settings["simulate_pump"]:
+        device = settings["pump_device"]
+        for prop in (settings["flow_property"], settings["pressure_property"]):
             if not self.mmc.hasProperty(device, prop):
                 raise ValueError(
                     f"Micro-Manager pump property is unavailable: {device}.{prop}"
@@ -106,32 +109,36 @@ class FluidicsController:
                     not isinstance(port, int) or not 0 <= port < 8 for port in route
                 ):
                     raise ValueError(f"Invalid MVP route for {step.source!r}")
-            if not settings["simulate_pump"] and self.mmc.hasPropertyLimits(
-                device, prop
-            ):
+            prop = settings["flow_property"]
+            if self.mmc.hasPropertyLimits(device, prop):
                 low = self.mmc.getPropertyLowerLimit(device, prop)
                 high = self.mmc.getPropertyUpperLimit(device, prop)
                 if not low <= step.pump <= high or not low <= 0 <= high:
                     raise ValueError(
-                        f"Pump pressure must be within {low}..{high} mbar, including zero"
+                        f"Pump flow must be within {low}..{high} uL/min, including zero"
                     )
-
-    def set_pressure(self, pressure_mbar: int) -> None:
-        """Set the selected OB1 regulator through its Micro-Manager property."""
-        self._pump_used = True
-        if not self.settings["simulate_pump"]:
-            self.mmc.setProperty(
-                self.settings["pump_device"],
-                self.settings["pressure_property"],
-                int(pressure_mbar),
+        if self._pump_health()[0] == "Recovering":
+            raise ValueError(
+                "The pump is reconnecting; wait before starting the program"
             )
-            self.mmc.waitForDevice(self.settings["pump_device"])
-        self.pressure_mbar = int(pressure_mbar)
-        self.pressure_history.append(self.pressure_mbar)
+
+    def set_flow(self, flow_ul_min: float) -> None:
+        """Request flow in uL/min; zero disables feedback and applies zero pressure."""
+        if not math.isfinite(flow_ul_min) or not 0 <= flow_ul_min <= 5000:
+            raise ValueError("Flow must be within 0..5000 uL/min")
+        self._pump_used = True
+        self.mmc.setProperty(
+            self.settings["pump_device"],
+            self.settings["flow_property"]
+            if flow_ul_min
+            else self.settings["pressure_property"],
+            float(flow_ul_min),
+        )
+        self.mmc.waitForDevice(self.settings["pump_device"])
+        self.flow_ul_min = float(flow_ul_min)
+        self.flow_history.append(self.flow_ul_min)
 
     def _pump_health(self, *, probe: bool = False) -> tuple[str, float]:
-        if self.settings["simulate_pump"]:
-            return "Ready", 0.0
         device = self.settings["pump_device"]
         if self._has_recovery_status is None:
             self._has_recovery_status = all(
@@ -149,14 +156,10 @@ class FluidicsController:
             raise RuntimeError(f"Fluidics pump is {state}: {reason}")
         if not math.isfinite(pause) or pause < 0:
             raise RuntimeError("Invalid fluidics recovery clock")
-        if state == "Ready" and self.pressure_mbar > 0:
-            target = float(
-                self.mmc.getProperty(device, self.settings["pressure_property"])
-            )
-            if target != self.pressure_mbar:
-                raise RuntimeError(
-                    "Fluidics pump did not restore the requested pressure"
-                )
+        if state == "Ready" and self.flow_ul_min > 0:
+            target = float(self.mmc.getProperty(device, self.settings["flow_property"]))
+            if target != self.flow_ul_min:
+                raise RuntimeError("Fluidics pump did not restore the requested flow")
         return state, pause
 
     def wait(self, seconds: float) -> None:
@@ -184,7 +187,7 @@ class FluidicsController:
 
     def execute(self, step: FluidicsStep) -> None:
         """Execute exactly one event; pressure is zero before valve movement."""
-        self.set_pressure(0)
+        self.set_flow(0)
         try:
             self.wait(0)
             if step.command == "FLOW":
@@ -213,16 +216,16 @@ class FluidicsController:
                             f"MVP valve {valve_id} rejected port {port_id + 1}"
                         )
                 self.wait(float(self.settings["settle_time_s"]))
-                self.set_pressure(step.pump)
+                self.set_flow(step.pump)
             self.wait(step.duration_s)
         finally:
-            self.set_pressure(0)
+            self.set_flow(0)
 
     def close(self) -> None:
         """Release pressure even if the valve transport cannot be closed."""
         try:
             if self._pump_used:
-                self.set_pressure(0)
+                self.set_flow(0)
         finally:
             if self.valves is not None:
                 self.valves.close()

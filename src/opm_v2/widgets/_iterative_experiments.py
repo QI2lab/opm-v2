@@ -54,25 +54,24 @@ class IterativeExperimentsWidget(QWidget):
         self.path_label.setWordWrap(True)
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(
-            ["Round", "Source", "Time (min)", "Pressure (mbar)"]
+            ["Round", "Source", "Time (min)", "Flow (µL/min)"]
         )
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.simulate_valves = QCheckBox("Simulate Hamilton MVP valves (two units)")
         self.simulate_valves.setChecked(self._settings["simulate_valves"])
-        self.simulate_pump = QCheckBox("Simulate pump")
-        self.simulate_pump.setChecked(self._settings["simulate_pump"])
         self.valve_port = QLineEdit(self._settings["valve_com_port"])
         self.valve_port.setPlaceholderText("Required when using real valves")
         self.pump_device = QLineEdit(self._settings["pump_device"])
-        self.pressure_property = QLineEdit(self._settings["pressure_property"])
+        self.pump_device.setReadOnly(True)
+        self.pump_status_label = QLabel("Pump: waiting for initialization")
+        self.pump_status_label.setWordWrap(True)
         self.hardware_form = QFormLayout()
-        self.hardware_form.addRow("Micro-Manager pump", self.pump_device)
-        self.hardware_form.addRow("Pressure property", self.pressure_property)
+        self.hardware_form.addRow("Flow controller", self.pump_device)
+        self.hardware_form.addRow(self.pump_status_label)
         self.hardware_form.addRow("MVP serial port", self.valve_port)
         self.hardware_form.addRow(self.simulate_valves)
-        self.hardware_form.addRow(self.simulate_pump)
         self.label_button = QPushButton("Run first fluidics round")
         self.label_button.clicked.connect(self.label_requested.emit)
         self.run_button = QPushButton("Run iterative experiment")
@@ -89,7 +88,7 @@ class IterativeExperimentsWidget(QWidget):
         )
         self.status_label.setWordWrap(True)
         instructions = QLabel(
-            "CSV: round,source,time,pump. Time is minutes; pump is mbar. "
+            "CSV: round,source,time,pump. Time is minutes; pump is µL/min. "
             "Sources: B01-B15, PAUSE, SETUP, IMAGE (or RUN).\n"
             "Label first, configure imaging in the standard MDA / OPM controls, "
             "then Continue. Each IMAGE repeats that imaging plan."
@@ -144,10 +143,8 @@ class IterativeExperimentsWidget(QWidget):
         return {
             **self._settings,
             "pump_device": self.pump_device.text().strip(),
-            "pressure_property": self.pressure_property.text().strip(),
             "valve_com_port": self.valve_port.text().strip(),
             "simulate_valves": self.simulate_valves.isChecked(),
-            "simulate_pump": self.simulate_pump.isChecked(),
         }
 
     @Slot(object)
@@ -165,7 +162,7 @@ class IterativeExperimentsWidget(QWidget):
         step = self.program[row_index]
         self.status_label.setText(
             f"Round {step.round}, row {row_index + 1}/{len(self.program)}: {step.source} "
-            f"({step.time:g} min, {step.pump} mbar)."
+            f"({step.time:g} min, {step.pump:g} µL/min)."
         )
 
     def reset_program(self) -> None:
@@ -197,10 +194,8 @@ class IterativeExperimentsWidget(QWidget):
         self.stop_button.setEnabled(busy and own_run)
         for widget in (
             self.simulate_valves,
-            self.simulate_pump,
             self.valve_port,
             self.pump_device,
-            self.pressure_property,
         ):
             widget.setEnabled(not busy)
 

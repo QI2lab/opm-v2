@@ -10,12 +10,12 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class FluidicsStep:
-    """One merfish3d-wfacq CSV row; time is minutes and pump is mbar."""
+    """One merfish3d-wfacq CSV row; time is minutes and pump is uL/min."""
 
     round: int
     source: str
     time: float = 0.0
-    pump: int = 0
+    pump: float = 0.0
 
     def __post_init__(self) -> None:
         """Reject unsafe or ambiguous commands, including direct API inputs."""
@@ -29,10 +29,8 @@ class FluidicsStep:
             raise ValueError("source must be a nonempty uppercase name")
         if not math.isfinite(self.time) or self.time < 0:
             raise ValueError("time must be finite and nonnegative (minutes)")
-        if not math.isfinite(self.pump) or self.pump < 0:
-            raise ValueError("pump must be finite and nonnegative (mbar)")
-        if int(self.pump) != self.pump:
-            raise ValueError("The Elveflow adapter requires integer mbar setpoints")
+        if not math.isfinite(self.pump) or not 0 <= self.pump <= 5000:
+            raise ValueError("pump must be finite and within 0..5000 uL/min")
         if self.command == "FLOW" and self.time <= 0:
             raise ValueError("A reagent step requires positive time")
         if self.command != "FLOW" and self.pump != 0:
@@ -40,7 +38,7 @@ class FluidicsStep:
         if self.command in {"IMAGE", "SETUP"} and self.time != 0:
             raise ValueError(f"{self.command} requires time=0")
         object.__setattr__(self, "round", int(self.round))
-        object.__setattr__(self, "pump", int(self.pump))
+        object.__setattr__(self, "pump", float(self.pump))
 
     @property
     def command(self) -> str:

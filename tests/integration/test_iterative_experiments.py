@@ -8,6 +8,7 @@ from tests._fixtures import (
     CameraFrameRecorder,
     ao_settings,
     channel_widgets,
+    hold_exposure,
     wait_for_acquisition,
 )
 from useq import AbsolutePosition, GridFromEdges, GridFromPolygon, MDASequence
@@ -46,13 +47,17 @@ def test_initial_labeling_then_two_saved_rounds(
         mode=mode,
         camera_shape=(32, 16),
         updates={
-            "Fluidics": {"simulate_pump": True, "settle_time_s": 0},
+            "Fluidics": {"elveflow": {"backend": "Simulator"}, "settle_time_s": 0},
             "acq_config": {"AO": ao_settings(ao_mode, "use starting correction")},
         },
     )
     controller, _ = mock_app(config)
+    pump = controller.elveflow_device
+    assert pump is not None and pump.config.backend == "Simulator"
+    assert controller.mmc.isPyDevice("Elveflow")
     devices = mock_microscope(controller)
     widget = controller.iterative_widget
+    assert widget.table.horizontalHeaderItem(3).text() == "Flow (µL/min)"
     load_program(
         widget,
         workspace_tmp_path,
@@ -64,7 +69,7 @@ def test_initial_labeling_then_two_saved_rounds(
 
     def observe(fluidics, step):
         execute(fluidics, step)
-        executed.append((step.source, fluidics.pressure_mbar))
+        executed.append((step.source, fluidics.flow_ul_min))
 
     monkeypatch.setattr(FluidicsController, "execute", observe)
     started = []
@@ -97,6 +102,8 @@ def test_initial_labeling_then_two_saved_rounds(
         controller._poll_iterative_state()
         assert controller.mmc.mda.status.finish_reason.name == "COMPLETED"
         assert widget.cursor == len(widget.program)
+        assert controller.elveflow_device is pump
+        assert pump.status_snapshot()["mode"] == "Off"
         assert [source for source, _ in executed] == [
             "B01",
             "PAUSE",
@@ -154,6 +161,112 @@ def test_initial_labeling_then_two_saved_rounds(
         controller.mmc.mda.events.eventStarted.disconnect(started.append)
 
 
+def test_gui_uses_fractional_flow_and_recovery_preserves_the_same_route(
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    monkeypatch,
+):
+    from time import monotonic
+
+    from opm_v2.hardware.HamiltonMVP import HamiltonMVP
+
+    journal = workspace_tmp_path / "pump.jsonl"
+    config = opm_config_factory(
+        mode="projection",
+        updates={
+            "Fluidics": {
+                "settle_time_s": 0,
+                "elveflow": {
+                    "backend": "Simulator",
+                    "heartbeat_interval_s": 0.02,
+                    "recovery_backoff_s": 0.03,
+                    "event_log_path": str(journal),
+                },
+            }
+        },
+    )
+    controller, _ = mock_app(config)
+    mock_microscope(controller)
+    pump = controller.elveflow_device
+    assert pump.flow_only
+    with pytest.raises((ValueError, RuntimeError)):
+        controller.mmc.setProperty("Elveflow", "PressureSetpoint0", 1)
+    assert pump.status_snapshot()["mode"] == "Off"
+    widget = controller.iterative_widget
+    load_program(widget, workspace_tmp_path, "1,B15,0.005,50.25\n1,SETUP,0,0\n")
+    original_wait, original_move = FluidicsController.wait, HamiltonMVP.changePort
+    injected, routes = [], []
+
+    def lose_worker_once(fluidics, seconds):
+        if seconds > 0 and fluidics.flow_ul_min and not injected:
+            worker = pump._client._client._process
+            injected.append(worker.pid)
+            worker.terminate()
+            worker.join(2)
+        return original_wait(fluidics, seconds)
+
+    def move(valve, valve_id, port_id, **kwargs):
+        routes.append((valve_id, port_id))
+        return original_move(valve, valve_id, port_id, **kwargs)
+
+    monkeypatch.setattr(FluidicsController, "wait", lose_worker_once)
+    monkeypatch.setattr(HamiltonMVP, "changePort", move)
+    began = monotonic()
+    with wait_for_acquisition(controller, qtbot):
+        qtbot.mouseClick(widget.label_button, Qt.MouseButton.LeftButton)
+    controller._poll_iterative_state()
+    status = pump.status_snapshot()
+    assert widget.cursor == 2
+    assert status["recovery_count"] == 1 and status["mode"] == "Off"
+    assert monotonic() - began >= 0.3 + status["recovery_pause_s"] - 0.03
+    assert routes == [(0, 0), (1, 7)]
+    records = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert any(row["event"] == "recovered" and row["resumed"] for row in records)
+    assert any(
+        row["event"] == "command"
+        and row.get("operation") == "flow"
+        and row["value"] == 50.25
+        for row in records
+    )
+
+
+def test_pump_fault_during_image_cancels_before_next_reagent(
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    monkeypatch,
+):
+    controller, _ = mock_app(
+        opm_config_factory(mode="projection", camera_shape=(32, 16))
+    )
+    devices = mock_microscope(controller)
+    widget = controller.iterative_widget
+    load_program(widget, workspace_tmp_path, "1,IMAGE,0,0\n2,B15,1,50\n2,IMAGE,0,0\n")
+    controller.mda_widget.setValue(MDASequence(stage_positions=[(0, 0, 0)]))
+    controller.mda_widget.save_info.setValue(workspace_tmp_path / "images.ome.zarr")
+    pump = controller.elveflow_device
+    with wait_for_acquisition(controller, qtbot):
+        with hold_exposure(devices, monkeypatch) as entering:
+            qtbot.mouseClick(widget.run_button, Qt.MouseButton.LeftButton)
+            qtbot.waitUntil(entering.is_set, timeout=10000)
+            # Exercise the supervisor-to-application callback while an actual
+            # simulated camera exposure is held, independent of GUI status polling.
+            pump._client._latch("Injected sensor fault during IMAGE")
+            assert controller.mmc.mda.status.cancel_requested
+    controller._poll_iterative_state()
+    assert controller.mmc.mda.status.finish_reason.name == "CANCELED"
+    assert widget.cursor == 0
+    assert "sensor fault" in controller._pump_fault_reason
+    assert pump.status_snapshot()["mode"] == "Fault"
+    assert pump.status_snapshot()["output_state"] == "Off"
+    assert pump.status_snapshot()["flow_target_ul_min"] == 0
+
+
 def test_setup_command_stops_run_without_an_imaging_plan(
     mock_app,
     mock_microscope,
@@ -163,7 +276,8 @@ def test_setup_command_stops_run_without_an_imaging_plan(
 ):
     controller, _ = mock_app(
         opm_config_factory(
-            mode="projection", updates={"Fluidics": {"simulate_pump": True}}
+            mode="projection",
+            updates={"Fluidics": {"elveflow": {"backend": "Simulator"}}},
         )
     )
     mock_microscope(controller)
@@ -187,7 +301,8 @@ def test_initial_labeling_without_explicit_setup_stops_before_run(
 ):
     controller, _ = mock_app(
         opm_config_factory(
-            mode="projection", updates={"Fluidics": {"simulate_pump": True}}
+            mode="projection",
+            updates={"Fluidics": {"elveflow": {"backend": "Simulator"}}},
         )
     )
     mock_microscope(controller)
@@ -212,7 +327,8 @@ def test_stop_during_long_pause_does_not_advance_program(
 ):
     controller, _ = mock_app(
         opm_config_factory(
-            mode="projection", updates={"Fluidics": {"simulate_pump": True}}
+            mode="projection",
+            updates={"Fluidics": {"elveflow": {"backend": "Simulator"}}},
         )
     )
     mock_microscope(controller)
@@ -252,7 +368,9 @@ def test_writer_failure_preserves_completed_round_and_stops_next_reagent(
         opm_config_factory(
             mode="projection",
             camera_shape=(32, 16),
-            updates={"Fluidics": {"simulate_pump": True, "settle_time_s": 0}},
+            updates={
+                "Fluidics": {"elveflow": {"backend": "Simulator"}, "settle_time_s": 0}
+            },
         )
     )
     mock_microscope(controller)
@@ -277,7 +395,7 @@ def test_writer_failure_preserves_completed_round_and_stops_next_reagent(
 
     def record_step(fluidics, step):
         execute(fluidics, step)
-        executed.append((step.source, fluidics.pressure_mbar))
+        executed.append((step.source, fluidics.flow_ul_min))
 
     monkeypatch.setattr(FluidicsController, "execute", record_step)
     with qtbot.captureExceptions() as writer_errors:
@@ -310,7 +428,7 @@ def test_later_setup_continues_in_the_same_experiment_directory(
         opm_config_factory(
             mode="projection",
             camera_shape=(32, 16),
-            updates={"Fluidics": {"simulate_pump": True}},
+            updates={"Fluidics": {"elveflow": {"backend": "Simulator"}}},
         )
     )
     mock_microscope(controller)
@@ -349,7 +467,7 @@ def test_later_setup_retains_rois_with_new_power_and_exposure(
         opm_config_factory(
             mode=mode,
             camera_shape=(32, 16),
-            updates={"Fluidics": {"simulate_pump": True}},
+            updates={"Fluidics": {"elveflow": {"backend": "Simulator"}}},
         )
     )
     devices = mock_microscope(controller)

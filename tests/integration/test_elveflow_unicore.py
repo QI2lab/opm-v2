@@ -12,6 +12,7 @@ from tests._fixtures import workspace_tmp_path as workspace_tmp_path
 from useq import CustomAction, MDAEvent
 
 from opm_v2.hardware import elveflow_sdk
+from opm_v2.hardware.elveflow_app import load_elveflow
 from opm_v2.hardware.elveflow_sdk import ElveflowClient, ElveflowConfig
 from opm_v2.hardware.elveflow_supervisor import ElveflowSupervisor
 from opm_v2.hardware.elveflow_unicore import ElveflowOB1
@@ -58,6 +59,57 @@ def test_units_and_fractional_targets_are_exposed_through_core(core):
     core.setProperty("Elveflow", "PressureSetpoint0", 0)
     assert core.getProperty("Elveflow", "ControlMode0") == "Off"
     assert float(core.getProperty("Elveflow", "LastSDKReadAgeMs")) >= 0
+
+
+def test_app_loader_cleans_up_a_failed_initialization(monkeypatch):
+    from opm_v2.hardware.elveflow_sdk import ElveflowError
+
+    def fail(_device):
+        raise ElveflowError("Injected SDK startup failure")
+
+    monkeypatch.setattr(ElveflowOB1, "initialize", fail)
+    core = UniMMCore()
+    try:
+        with pytest.raises(ElveflowError):
+            load_elveflow(
+                core,
+                {"Fluidics": {"elveflow": {"backend": "Simulator"}}},
+                stop_requested=lambda: False,
+                fault_callback=lambda _reason: None,
+            )
+        assert "Elveflow" not in core.getLoadedDevices()
+    finally:
+        core.unloadAllDevices()
+
+
+def test_app_shutdown_releases_sdk_worker_and_preserves_supplied_native_devices(
+    mock_app,
+    opm_config_factory,
+):
+    controller, _ = mock_app(opm_config_factory(mode="projection"))
+    core, pump = controller.mmc, controller.elveflow_device
+    worker = pump._client._client._process
+    camera = core.getCameraDevice()
+    controller.shutdown()
+    assert not worker.is_alive()
+    assert pump.status_snapshot()["connection_state"] == "Disconnected"
+    assert "Elveflow" not in core.getLoadedDevices()
+    assert camera in core.getLoadedDevices()
+
+
+def test_native_configuration_reload_recreates_the_app_pump(
+    mock_app,
+    opm_config_factory,
+    qtbot,
+):
+    controller, _ = mock_app(opm_config_factory(mode="projection"))
+    pump = controller.elveflow_device
+    worker = pump._client._client._process
+    controller.mmc.loadSystemConfiguration()
+    qtbot.waitUntil(lambda: controller.elveflow_device is not pump, timeout=5000)
+    assert not worker.is_alive()
+    assert controller.elveflow_device.status_snapshot()["connection_state"] == "Ready"
+    assert controller.elveflow_device.status_snapshot()["mode"] == "Off"
 
 
 def test_native_mda_property_events_start_and_stop_flow(core):

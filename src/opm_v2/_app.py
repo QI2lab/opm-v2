@@ -45,6 +45,7 @@ from pymmcore_gui.actions.core_actions import snap_image, toggle_live
 from pymmcore_gui.widgets._toolbars import OCToolBar
 from pymmcore_plus import CMMCorePlus
 from pymmcore_plus.core import DeviceProperty
+from pymmcore_plus.experimental.unicore import UniMMCore
 
 from opm_v2._update_config_widget import OPMSettingsV2
 from opm_v2._viewer_cleanup import install_acquisition_viewer_cleanup
@@ -58,6 +59,12 @@ from opm_v2.engine.setup_events import (
 )
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.camera import apply_camera_settings, camera_roi_from_center
+from opm_v2.hardware.core import OPMCore
+from opm_v2.hardware.elveflow_app import (
+    check_native_pump_config,
+    configured_elveflow,
+    load_elveflow,
+)
 from opm_v2.hardware.fluidics import FluidicsController, fluidics_settings
 from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
 from opm_v2.hardware.PicardShutter import PicardShutter
@@ -1143,6 +1150,8 @@ class OPMAppController:
         self.opm_nidaq = None
         self.opm_picard_shutter = None
         self.opm_engine = None
+        self.elveflow_device = None
+        self._pump_fault_reason = ""
         self.data_handler = None
         self._picard_state_timer = None
         self._mda_preview_timer = None
@@ -1190,6 +1199,11 @@ class OPMAppController:
 
     def finish_bootstrap(self) -> None:
         """Attach OPM UI and hardware after pymmcore-gui restores its layout."""
+        try:
+            self.initialize_fluidics()
+        except Exception:
+            self.shutdown()
+            raise
         self.initialize_hardware()
         if self.simulate_hardware:
             from opm_v2.simulation.config import demo_specimen
@@ -1248,9 +1262,27 @@ class OPMAppController:
                 if self._provided_mmcore is not None
                 else Path(self.config["OPM"]["mm_config_path"])
             )
+        core = self._provided_mmcore
+        if core is None:
+            core = OPMCore()
+        if fluidics_settings(self.config)["enabled"]:
+            if not isinstance(core, UniMMCore):
+                raise TypeError("SDK fluidics requires a UniMMCore instance")
+            if isinstance(core, OPMCore):
+                core.config_validator = partial(
+                    check_native_pump_config,
+                    config=configured_elveflow(
+                        self.config, simulate=self.simulate_hardware
+                    ),
+                )
+            if mm_config is not False:
+                check_native_pump_config(
+                    mm_config,
+                    configured_elveflow(self.config, simulate=self.simulate_hardware),
+                )
         self.win = create_mmgui(
             mm_config=mm_config,
-            mmcore=self._provided_mmcore,
+            mmcore=core,
             exec_app=False,
         )
         self.mmc = self.win.mmcore
@@ -1278,6 +1310,52 @@ class OPMAppController:
             "GUI CREATED",
             f"MM config: {mm_config}",
         )
+
+    def _pump_stop_requested(self) -> bool:
+        """Read cancellation flags without taking UniMMCore's device lock."""
+        if self._shutdown_in_progress or self._shutdown_complete:
+            return True
+        if self.opm_engine is not None:
+            return self.opm_engine._fluidics_stop_requested()
+        return self.mmc is not None and self.mmc.mda.status.cancel_requested
+
+    def _on_pump_fault(self, reason: str) -> None:
+        """Abort MDA from the supervisor without issuing another device command."""
+        self._pump_fault_reason = reason
+        if self.opm_engine is not None:
+            self.opm_engine.request_safe_stop()
+        if self.mmc is not None and self.mmc.mda.is_running():
+            self.mmc.mda.cancel()
+        self.warning("FLUIDICS PUMP FAULT", reason)
+
+    def initialize_fluidics(self) -> None:
+        """Keep the SDK pump initialized across SETUP and all imaging rounds."""
+        if not fluidics_settings(self.config)["enabled"]:
+            return
+        self.elveflow_device = load_elveflow(
+            self.mmc,
+            self.config,
+            stop_requested=self._pump_stop_requested,
+            fault_callback=self._on_pump_fault,
+            simulate=self.simulate_hardware,
+        )
+
+    def _reload_fluidics(self) -> None:
+        """Restore the app-owned pump after a native MM configuration reload."""
+        if self._shutdown_complete or not fluidics_settings(self.config)["enabled"]:
+            return
+        if (
+            self.elveflow_device is not None
+            and self.elveflow_device.status_snapshot()["connection_state"]
+            != "Disconnected"
+            and fluidics_settings(self.config)["pump_device"]
+            in self.mmc.getLoadedDevices()
+        ):
+            return
+        try:
+            self.initialize_fluidics()
+        except Exception as error:
+            self._on_pump_fault(f"Pump configuration reload failed: {error}")
 
     def _prepare_demo(self) -> None:
         """Configure demo devices and keep their settings separate from the instrument."""
@@ -1414,6 +1492,14 @@ class OPMAppController:
                 self.data_handler = None
             if self.opm_nidaq is not None:
                 self._cleanup("reset NI-DAQ outputs", self.opm_nidaq.reset_outputs)
+            if self.elveflow_device is not None:
+                self._cleanup("stop SDK fluidics", self.elveflow_device.shutdown)
+                label = fluidics_settings(self.config)["pump_device"]
+                if label in self.mmc.getLoadedDevices():
+                    self._cleanup(
+                        "unload SDK fluidics", partial(self.mmc.unloadDevice, label)
+                    )
+                self.elveflow_device = None
             if self.opm_picard_shutter is not None:
                 self._cleanup(
                     "close Picard shutter",
@@ -1712,6 +1798,7 @@ class OPMAppController:
         events = self.mmc.events
         mda_events = self.mmc.mda.events
         self._core_signal_connections = [
+            (events.systemConfigurationLoaded, self._reload_fluidics),
             (mda_events.sequenceFinished, self._on_mda_sequence_finished),
             (mda_events.sequenceStarted, self._on_mda_sequence_started),
             (mda_events.eventStarted, self.iterative_widget.on_event_started),
@@ -2507,7 +2594,15 @@ class OPMAppController:
                         {
                             "format": "merfish3d-wfacq",
                             "time_units": "minutes",
-                            "pump_units": "mbar",
+                            "pump_units": "uL/min",
+                            "pump_backend": self.elveflow_device.config.backend
+                            if self.elveflow_device
+                            else "unavailable",
+                            "pump_session_log": self.elveflow_device.status_snapshot()[
+                                "event_log_path"
+                            ]
+                            if self.elveflow_device
+                            else "",
                             "program": [step.to_dict() for step in widget.program],
                             "fluidics": config["Fluidics"],
                             "last_segment_start": start,
@@ -2540,6 +2635,14 @@ class OPMAppController:
         widget = self.iterative_widget
         if widget is None:
             return
+        if self.elveflow_device is not None:
+            status = self.elveflow_device.status_snapshot()
+            widget.pump_status_label.setText(
+                f"Pump ({self.elveflow_device.config.backend}): {status['connection_state']} / {status['mode']}; "
+                f"{status['flow_ul_min']:.2f} µL/min; "
+                f"recoveries: {status['recovery_count']}"
+                + (f" — {status['fault']}" if status["fault"] else "")
+            )
         running = self._acquisition_is_running() or self._opm_acquisition_active
         if self._iterative_end is not None and not running:
             end = self._iterative_end

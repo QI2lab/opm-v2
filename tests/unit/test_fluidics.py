@@ -42,7 +42,7 @@ def test_reference_csv_units_and_commands_are_preserved(workspace_tmp_path):
         "1,B01,inf,100",
         "1,B01,1,-1",
         "1,B01,1,nan",
-        "1,B01,1,10.5",
+        "1,B01,1,5001",
         "1,B01,0,10",
         "1,PAUSE,1,10",
         "1,IMAGE,1,0",
@@ -64,7 +64,9 @@ def test_invalid_csv_fails_before_execution(workspace_tmp_path, row):
 def test_all_fifteen_routes_use_the_upstream_simulated_driver():
     controller = FluidicsController(
         MagicMock(),
-        fluidics_settings({"Fluidics": {"simulate_pump": True, "settle_time_s": 0}}),
+        fluidics_settings(
+            {"Fluidics": {"elveflow": {"backend": "Simulator"}, "settle_time_s": 0}}
+        ),
         stop_requested=lambda: False,
     )
     routes = []
@@ -72,7 +74,7 @@ def test_all_fifteen_routes_use_the_upstream_simulated_driver():
         controller.execute(FluidicsStep(1, f"B{index:02}", 0.000001, 100))
         assert isinstance(controller.valves, HamiltonMVP)
         routes.append(tuple(controller.valves.current_port))
-        assert controller.pressure_mbar == 0
+        assert controller.flow_ul_min == 0
     assert len(set(routes)) == 15
     assert routes[:7] == [(port, 0) for port in range(1, 8)]
     assert routes[7:] == [(0, port) for port in range(8)]
@@ -103,7 +105,7 @@ def test_real_pump_uses_micro_manager_while_valves_are_simulated():
         controller.execute(step)
     assert core.setProperty.call_args_list[:3] == [
         call("Elveflow", "PressureSetpoint0", 0),
-        call("Elveflow", "PressureSetpoint0", 123),
+        call("Elveflow", "FlowRateSetpoint0", 123),
         call("Elveflow", "PressureSetpoint0", 0),
     ]
     assert all(item.args[-1] == 0 for item in core.setProperty.call_args_list[3:])
@@ -127,20 +129,20 @@ def test_native_cancel_during_flow_zeros_pressure_promptly():
     assert core.setProperty.call_args_list[-1] == call(
         "Elveflow", "PressureSetpoint0", 0
     )
-    assert controller.pressure_mbar == 0
+    assert controller.flow_ul_min == 0
     controller.close()
 
 
 def test_rejected_valve_move_never_applies_pressure(monkeypatch):
     controller = FluidicsController(
         MagicMock(),
-        fluidics_settings({"Fluidics": {"simulate_pump": True}}),
+        fluidics_settings({"Fluidics": {"elveflow": {"backend": "Simulator"}}}),
         stop_requested=lambda: False,
     )
     monkeypatch.setattr(HamiltonMVP, "changePort", lambda *args, **kwargs: False)
     with pytest.raises(RuntimeError, match="rejected"):
         controller.execute(FluidicsStep(1, "B01", 1, 100))
-    assert set(controller.pressure_history) == {0}
+    assert set(controller.flow_history) == {0}
     controller.close()
 
 
@@ -152,7 +154,8 @@ def test_unknown_source_and_missing_pump_fail_preflight():
     )
     with pytest.raises(ValueError, match="unavailable"):
         controller.validate_program([FluidicsStep(1, "B01", 1, 100)])
-    controller.settings["simulate_pump"] = True
+    core.hasProperty.return_value = True
+    core.isPropertyReadOnly.return_value = False
     with pytest.raises(ValueError, match="Unknown fluidics source"):
         controller.validate_program([FluidicsStep(1, "B16", 1, 100)])
     core.setProperty.assert_not_called()
@@ -220,7 +223,7 @@ def test_recovery_pauses_remaining_step_time_and_keeps_the_same_valve(monkeypatc
             return "Recovering" if 0.2 <= clock.now < 0.7 else "Ready"
         if name == "RecoveryPauseS":
             return max(0.0, min(clock.now - 0.2, 0.5))
-        if name == "PressureSetpoint0":
+        if name == "FlowRateSetpoint0":
             return 20
         return ""
 
@@ -246,7 +249,7 @@ def test_recovery_pauses_remaining_step_time_and_keeps_the_same_valve(monkeypatc
     controller.execute(FluidicsStep(1, "B15", 1 / 60, 20))
     assert clock.now == pytest.approx(1.5, abs=0.002)
     assert moves == [(0, 0), (1, 7)]
-    assert controller.pressure_history == [0, 20, 0]
+    assert controller.flow_history == [0, 20, 0]
     assert core.setProperty.call_args_list[-1] == call(
         "Elveflow", "PressureSetpoint0", 0
     )

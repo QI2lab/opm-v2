@@ -65,7 +65,12 @@ def build_iterative_events(
         for row_index in range(start, end):
             step = program[row_index]
             metadata = {
-                ITERATIVE_METADATA_KEY: {"round": step.round, "program_row": row_index}
+                ITERATIVE_METADATA_KEY: {
+                    "round": step.round,
+                    "program_row": row_index,
+                    "pump_units": "uL/min",
+                    "time_units": "minutes",
+                }
             }
             events.append(
                 MDAEvent(
@@ -84,6 +89,8 @@ def build_iterative_events(
                 "program": [item.to_dict() for item in program],
                 "segment_start": start,
                 "segment_end": end,
+                "pump_units": "uL/min",
+                "time_units": "minutes",
             }
             round_output = output.parent / f"round_{step.round:04}" / output.name
             round_output.parent.mkdir(parents=True, exist_ok=True)
