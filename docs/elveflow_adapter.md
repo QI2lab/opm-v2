@@ -2,7 +2,8 @@
 
 `opm_v2.hardware.elveflow_unicore.ElveflowOB1` is a Python `GenericDevice` for
 UniMMCore. It controls SDK channel 1 through properties ending in `0`, using
-one SDK worker process. The SDK supplies the feedback loop; Python does not
+one SDK worker process. Version 0.4.0 integrates this device into the application
+and iterative MDA workflow with flow-only programs. The SDK supplies the feedback loop; Python does not
 calculate PI pressure updates.
 
 ## Units and configuration
@@ -34,7 +35,7 @@ instrument initialization.
 | `PressureLimitMbar`, `FlowLimitULMin` | Pre-init software stop thresholds and setpoint limits |
 | `PIGainP0`, `PIGainI0` | Gains, changeable while stopped |
 | `FlowRateSetpoint0` | Flow target in µL/min; zero stops output |
-| `PressureSetpoint0` | Pressure target in mbar; zero stops either control mode |
+| `PressureSetpoint0` | Zero stops either mode; the application rejects nonzero pressure writes |
 | `RegulatorValue0`, `SensorValue0` | Pressure in mbar and flow in µL/min |
 | `FlowUnits`, `PressureUnits`, `SensorFullScaleULMin` | Read-only units and rated sensor range |
 | `ControlMode0`, `ConnectionState`, `LastError` | Output mode, initialization/session status, and latched fault |
@@ -97,7 +98,9 @@ the Python device's `stop_requested` callback to the application's independent
 cancellation flag, including both native MDA cancellation and OPM safe STOP:
 
 ```python
-device = ElveflowOB1(config, stop_requested=engine._fluidics_stop_requested)
+device = ElveflowOB1(
+    config, stop_requested=engine._fluidics_stop_requested, flow_only=True
+)
 ```
 
 The callback must read cancellation state without calling a device property.
@@ -142,12 +145,25 @@ python scripts/monitor_elveflow.py --backend SDK --sdk-path 'C:\path\to\SDK\DLL\
 ```
 
 Close ESI and any other application using the OB1 before starting. The SDK
-must own the port exclusively. When incorporating the Python device into the
-OPM GUI, omit both the native Elveflow adapter and its SerialManager COM3
-device from the native configuration. The current GUI configuration continues
-to use the native pressure adapter; GUI flow-program integration is separate
-from this commissioning runner. Existing iterative CSV `pump` values retain
-their documented mbar semantics.
+owns COM3 exclusively. The GUI now creates an `OPMCore` before native configuration
+loading and initializes the Python pump from `Fluidics.elveflow` in the OPM JSON.
+Its MM configuration omits native Elveflow/COM3 devices. Initialization checks
+`ConnectionState` explicitly and unloads a failed device. App shutdown stops the
+worker before unloading it; native configuration reload recreates it at zero.
+
+The GUI keeps the SDK session across SETUP and all imaging rounds, binds both
+safe STOP and native MDA cancellation, and cancels MDA on terminal pump faults,
+including faults during IMAGE/AO. Fluidics rows remain MDA custom actions;
+positive targets are float `FlowRateSetpoint0` writes and every command boundary
+uses zero pressure. CSV columns remain `round,source,time,pump`, with **minutes**
+and **µL/min**. Older pressure programs require conversion; no pressure selector
+or pump bypass is exposed. Events, round metadata, and the experiment manifest
+record flow units. The experiment manifest also records backend and journal identity.
+
+`OPMCore` delegates configuration loading to upstream UniMMCore while blocking
+intermediate preset notifications. It emits one final configuration-loaded event,
+so GUI observers see complete preset property sets during startup and reload.
+All camera, stage, AO, and image-writer paths retain their existing MDA engine.
 
 The runner logs measurements in CSV, summarizes units and settings in JSON,
 and saves a pressure/flow plot under `reports/elveflow_<UTC timestamp>/`.
@@ -202,12 +218,21 @@ UniMMCore and child processes, including an IPC timeout, worker termination,
 native MDA timing, and fault latching. They are included automatically
 in the repository's unit/integration test directories.
 
-The targeted validation runs passed 80 distinct cases across the SDK, recovery,
-fluidics, UniMMCore, and iterative-experiment test files. This includes existing
+The original adapter validation passed 80 distinct cases. Application integration
+added targeted startup, flow-only CSV, native configuration reload, SDK cleanup,
+worker-loss-during-delivery, and fault-during-IMAGE checks, alongside the existing
 SETUP/ROI retention and AO-grid regressions. The complete repository suite was
 not run, as requested.
 
-Remaining work includes full GUI/iterative flow-program integration, physical
-USB/sensor disconnect and freshness qualification,
+The integration validation passed 88 distinct cases across the selected launcher,
+flow-program, adapter recovery, GUI/MDA, and demo test files.
+
+The application's real SDK loader was checked separately at zero pressure, with
+no native microscope devices loaded: COM3 initialized `Ready`/`Off`, the pressure
+property limit was zero, and pressure read back 0.71 mbar. Application shutdown
+unloaded the device and its worker exited. The report is
+`reports/elveflow_app_20261210T230345_246798Z.json`.
+
+Remaining work includes physical USB/sensor disconnect and freshness qualification,
 and longer idle/restart testing. See the [design](elveflow_unicore_design.md)
 for the target behavior and qualification plan.

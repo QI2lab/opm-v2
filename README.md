@@ -42,14 +42,16 @@ uv run opm-v2 --config opm_config.json --mm-config OPM_mmgr.cfg
 ## Iterative experiments
 
 Use the **Iterative Experiments** tab to load a `round,source,time,pump` CSV.
-Time is in minutes and pump pressure is in mbar. `PAUSE` waits at zero pressure;
+Time is in minutes and pump flow is in µL/min (fractional targets supported). `PAUSE` waits at zero pressure;
 `IMAGE` (or `RUN`) zeros pressure and repeats the standard OPM imaging plan.
 `SETUP` stops at zero pressure so you can configure ROIs, AO, and imaging after
 the first labeling steps. Continue then images the already labeled sample.
 
 Fluidics and imaging execute as MDA events through the existing engine. Each
 IMAGE saves a separate OME-Zarr dataset. The configuration uses the Elveflow
-OB1 MK4 on COM4 at 115200 baud and two simulated Hamilton MVP units (15 sources).
+OB1 MK4 through the SDK-backed UniMMCore device on COM3 and two simulated
+Hamilton MVP units (15 sources). Native MM configuration leaves COM3 to the SDK.
+Version 0.4.0 programs use flow only; convert older pressure programs before reuse.
 See the [workflow and CSV guide](docs/iterative_experiments.md) and
 [example program](docs/fluidics_program_example.csv).
 

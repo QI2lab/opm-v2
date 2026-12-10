@@ -1,7 +1,7 @@
 # Elveflow OB1 MK4 Python adapter design
 
-Status: adapter, automatic communication recovery, and standalone MDA commissioning
-runner implemented, with bench observations from 2026-12-10. This document also specifies remaining
+Status: adapter, automatic communication recovery, GUI/flow-only MDA integration,
+and standalone MDA commissioning runner implemented, with bench observations from 2026-12-10. This document also specifies remaining
 application integration and qualification work. See the
 [implemented interface and flow results](elveflow_adapter.md).
 
@@ -283,26 +283,26 @@ and number of transitions rather than claiming a failure rate from a brief run.
 
 ## Application and program integration
 
-Construct/inject one UniMMCore before GUI configuration loading. The current
-application already accepts a provided `CMMCorePlus` subclass. The SDK variant
-of the microscope configuration must omit both the native Elveflow device and
-the SerialManager COM3 device, including references in startup groups. Load
-the Python device under label `Elveflow`; retain the other native devices.
-Keep the current configuration usable until the SDK path is qualified.
+The application creates `OPMCore`, a small UniMMCore subclass that defers
+configuration notifications until native presets are complete. The MM configuration
+omits the native Elveflow adapter and SerialManager COM3, including startup-group
+references. The application loads its Python device as `Elveflow`, with SDK paths,
+port, gains, limits, and recovery options supplied by `Fluidics.elveflow` in JSON.
 
-For pressure programs, preserve `round,source,time,pump` and current mbar
-semantics. A later flow-program integration should declare an explicit
-experiment-level pump mode and units, record those in the experiment manifest,
-and allow fractional µL/min values. Do not silently reinterpret existing
-pressure CSVs or pass flow through the current integer pressure conversion.
-That small controller/parser change is separate from the first device adapter.
-The stop interface remains `PressureSetpoint0=0` in either mode.
+The user selected **flow only** for iterative experiments. Version 0.4.0 retains
+`round,source,time,pump`; time remains minutes and `pump` now means float **µL/min**.
+Older pressure/peristaltic values need conversion. MDA fluidics actions write
+`FlowRateSetpoint0`, while PAUSE/SETUP/IMAGE/cancel/teardown write zero pressure.
+The application device rejects all nonzero pressure writes. Metadata identifies
+flow units, backend, and the SDK session journal.
 
-The adapter continues monitoring during imaging without changing AO, camera
-events, writer lifetimes, native time plans, or SETUP ROI retention. Before
-application integration, connect a latched adapter fault to the existing OPM
-stop/abort mechanism so a fault is observed during long IMAGE events, not only
-at the next fluidics property write.
+The device lives across SETUP checkpoints and IMAGE rounds, monitors independently
+of GUI reads, and reports connection state/flow/recovery count in the Iterative tab.
+Safe STOP and native cancellation revoke resumption. A terminal fault invokes
+MDA cancellation even during IMAGE/AO, preventing the next reagent. Shutdown and
+native configuration reload release the old worker; reload creates a new session
+after the native configuration is complete. The existing imaging/AO engine and
+per-round writers remain responsible for camera events and saved data.
 
 ## Initial bench observations and implementation gates
 
@@ -386,17 +386,19 @@ Device identification and successful zero-pressure check:
   from −4.8 to +5.4 µL/min across the session. This is an API/idle smoke check,
   not a completed stochastic-timeout or continuous-freshness qualification.
 
-Implement and qualify in this order:
+Implementation and remaining qualification:
 
 1. Use the verified worker-local loader setup and COM3 device identity above.
    Preserve the successful zero-pressure communication check, qualify startup
    freshness, and confirm any vendor simulator entry point.
-2. Build the binding/session, worker, deterministic backend, and UniMMCore
-   property adapter with the focused unit/integration checks above.
+2. The binding/session, worker, deterministic backend, and UniMMCore adapter are
+   implemented and covered by focused unit/integration checks.
 3. Qualify safe feedback startup, feedback disable, SDK error visibility,
    pressure limits, and idle behavior on the attached instrument.
-4. Add explicit flow-mode program support and application fault handling, then
-   qualify iterative imaging with the same core and existing MDA engine.
+4. Flow-only programs, GUI lifecycle, recovery timing, and application fault
+   handling are integrated with the existing MDA engine. SETUP/ROI/AO regressions
+   pass in simulation; complete physical USB/sensor-disconnect and long-duration
+   experiment qualification remains.
 
 ## Source references
 

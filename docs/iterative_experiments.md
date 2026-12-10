@@ -4,7 +4,7 @@ Open **Iterative Experiments**, beside the MDA and OPM Settings tabs. Load a
 [fluidics program](fluidics_program_example.csv), then run the first labeling
 steps before configuring fluorescence-dependent imaging.
 
-1. Load the CSV and select the pump and valve simulation settings.
+1. Load the CSV and select the MVP valve port/simulation setting. Pump SDK settings are read at startup.
 2. Click **Run first fluidics round**. This runs through `SETUP`, or stops just
    before the first `IMAGE`/`RUN` when the CSV has no earlier `SETUP`.
 3. Configure the sample with the standard workflow: Live, Stage Explorer ROIs,
@@ -34,31 +34,33 @@ The column names and time units follow
 
 ```csv
 round,source,time,pump
-1,B01,0.5,100
+1,B01,0.5,50.25
 1,PAUSE,5,0
 1,SETUP,0,0
 1,IMAGE,0,0
-2,B15,0.5,100
+2,B15,0.5,50
 2,RUN,0,0
 ```
 
-Replace example pressures, source assignments, and durations with your protocol.
+Replace example flow rates, source assignments, and durations with your protocol.
 
 | Field | Meaning |
 | --- | --- |
 | `round` | Nonnegative integer label. Use at most one IMAGE/RUN per label. |
 | `source` | Reagent name, `PAUSE`, `SETUP`, or `IMAGE`. `RUN` is an alias for IMAGE. |
 | `time` | Duration in **minutes**, matching the reference CSV. |
-| `pump` | Nonnegative integer pressure in **mbar** for the selected OB1 regulator. |
+| `pump` | Flow target in **µL/min**, from 0 to the configured sensor limit (maximum 5000). Fractional values are supported. |
 
 Rows execute in file order. Column/source capitalization is normalized; comma,
 semicolon, and tab delimiters are supported. Additional columns can contain
 notes. Invalid or incomplete rows fail validation rather than being dropped.
-The pump values of old peristaltic-pump programs must be converted to the
-desired OB1 pressures.
+**Version 0.4.0 uses flow only.** Convert old pressure or peristaltic-pump
+programs to measured flow targets before reusing them; there is no pressure-mode
+selector. `50.25` means 50.25 µL/min, not mbar or mL/min.
 
 - A reagent row routes the MVP chain with pressure at zero, waits for motion
-  and settling, applies pressure for the specified time, then returns to zero.
+  and settling, requests the specified flow for the duration, then disables feedback
+  and returns pressure to zero.
 - `PAUSE` requires `pump=0` and waits for `time` with pressure at zero.
 - `IMAGE`/`RUN` requires `time=0,pump=0`. It zeros pressure and runs the current
   OPM MDA imaging plan, including its AO/autofocus policy and native time plan.
@@ -70,18 +72,24 @@ replaced by the two-valve mapping below. Use `SETUP` for manual intervention.
 
 ## Hardware and simulation
 
-`OPM_mmgr.cfg` loads **Elveflow / OB1_MK4** on **COM3 at 115200 baud**. Windows
-identifies this device as **OB1 MK4 96049**, matching serial **48V200000096049**;
-COM4 is a different FTDI serial device. If Windows renumbers the ports, identify
-the OB1 using the **Bus reported device description** in Device Manager before
-updating the configuration. The default pump label is `Elveflow`, with regulator
-property `PressureSetpoint0`.
-The iterative tab can select a different loaded device label or regulator.
-All pump communication uses the Micro-Manager adapter.
+The application creates one `OPMCore` (an upstream `UniMMCore` subclass), loads
+native camera/stage/laser devices from `OPM_mmgr.cfg`, and initializes its own
+`ElveflowOB1` Python device under label `Elveflow`. The native configuration must
+omit both the native Elveflow adapter and the SerialManager COM3 entry so the
+SDK has exclusive ownership. Startup rejects those duplicate owners.
+
+`opm_config.json` contains `Fluidics.enabled` and `Fluidics.elveflow`: backend,
+COM port, SDK/runtime paths, gains, software limits, and recovery settings.
+The attached controller is **COM3**, serial **48V200000096049**, with **P = I = 0.01**
+and a **5000 µL/min (5 mL/min)** sensor. Close ESI before launching. Flow writes
+use `FlowRateSetpoint0`. `PressureSetpoint0` accepts only zero in the application;
+it disables feedback and stops either mode. The pressure limit is a software
+stop threshold, not a separate pressure-program setting.
 
 The default configuration uses the **real pump and two simulated MVP units**.
-Pump and valve simulation can be selected independently. Demo mode simulates
-both. To connect real valves, enter their serial port and disable valve
+Select `Fluidics.elveflow.backend = "Simulator"` to simulate the pump through
+the same UniMMCore properties and worker lifecycle. Demo mode forces this backend
+and simulated valves. The program has no pump-simulation bypass. To connect real valves, enter their serial port and disable valve
 simulation. The adapted reference MVP driver uses 9600 baud, 7 data bits,
 odd parity, and one stop bit, with bounded motion waits and cancellation.
 
@@ -116,10 +124,13 @@ the experiment and retains previously completed rounds. After cancellation or
 failure, partial fluidics steps cannot be resumed automatically. Inspect the
 sample, then reset the program or load a revised CSV to start again.
 
-The separately commissioned SDK/UniMMCore pump adapter supports automatic
-communication recovery. When that device is explicitly loaded, fluidics waits
-use its recovery clock to resume the remaining duration on the same valve after
-reconnecting at zero. Exhausted recovery or a safety fault ends the segment.
-This does not change the native pressure adapter in the default GUI configuration
-or resume an experiment after an operator cancellation. See the
-[SDK adapter interface and qualification status](elveflow_adapter.md).
+The SDK session remains initialized across SETUP checkpoints and image rounds.
+The Iterative tab displays flow, connection state, and recovery count. Communication
+recovery reconnects at verified zero, restores the same flow target, and resumes
+the remaining duration on the same valve. Exhausted recovery or a safety fault
+cancels MDA, including during IMAGE/AO, before the next reagent. STOP and native
+cancellation revoke a pending restart. Shutdown stops and unloads the Python
+pump; reloading a native MM configuration initializes a fresh pump at zero.
+
+Event and round metadata records `pump_units = "uL/min"` and time units. The
+experiment manifest also records the backend and session journal path. See the [SDK adapter and qualification status](elveflow_adapter.md).
