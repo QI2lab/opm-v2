@@ -52,6 +52,15 @@ class ElveflowConfig:
     zero_timeout_s: float = 4.0
     zero_pressure_tolerance_mbar: float = 2.0
     mkl_debug_cpu_type: str = "4"
+    auto_reconnect: bool = True
+    heartbeat_interval_s: float = 0.5
+    recovery_timeout_s: float = 90.0
+    recovery_attempts: int = 5
+    recovery_backoff_s: float = 1.0
+    recovery_max_backoff_s: float = 5.0
+    recovery_incident_limit: int = 3
+    recovery_incident_window_s: float = 300.0
+    event_log_path: str = ""
 
     def __post_init__(self) -> None:
         """Validate ranges and finite timing values before hardware access."""
@@ -67,9 +76,20 @@ class ElveflowConfig:
             ("initialization_timeout_s", 60.0),
             ("zero_timeout_s", 30.0),
             ("zero_pressure_tolerance_mbar", 10.0),
+            ("heartbeat_interval_s", 10.0),
+            ("recovery_timeout_s", 600.0),
+            ("recovery_backoff_s", 60.0),
+            ("recovery_max_backoff_s", 60.0),
+            ("recovery_incident_window_s", 86400.0),
         ):
             if bounded(getattr(self, name), upper, name) == 0:
                 raise ValueError(f"{name} must be positive")
+        for name in ("recovery_attempts", "recovery_incident_limit"):
+            value = getattr(self, name)
+            if type(value) is not int or not 1 <= value <= 100:
+                raise ValueError(f"{name} must be an integer within 1..100")
+        if self.recovery_max_backoff_s < self.recovery_backoff_s:
+            raise ValueError("Maximum recovery backoff must be >= initial backoff")
         if not self.port.strip():
             raise ValueError("An instrument port is required")
         if self.zero_timeout_s >= self.command_timeout_s:
@@ -80,6 +100,21 @@ class ElveflowConfig:
 
 class ElveflowError(RuntimeError):
     """Preserve SDK failure codes and the operation that failed."""
+
+
+class ElveflowConnectionError(ElveflowError):
+    """Report a communication failure eligible for bounded reconnection."""
+
+
+class ElveflowSafetyError(ElveflowError):
+    """Latch an unsafe readback or unconfirmed zero; never resume automatically."""
+
+
+def _failure(error: Exception) -> dict:
+    return {
+        "message": str(error),
+        "recoverable": isinstance(error, ElveflowConnectionError),
+    }
 
 
 class SDKSession:
@@ -95,6 +130,8 @@ class SDKSession:
     ) -> None:
         self.config = config
         self.library = library
+        self._real_hardware = library is None
+        self._last_port_check = -math.inf
         self.identifier = ct.c_int32(-1)
         self.mode = "Off"
         self.pressure_target = 0.0
@@ -113,7 +150,20 @@ class SDKSession:
     def _call(self, name: str, *arguments: Any) -> None:
         code = int(getattr(self.library, name)(*arguments))
         if code:
-            raise ElveflowError(f"{name} returned SDK error {code}")
+            # Preserve signs: positive 8007 was observed on this MK4; -8007
+            # means an incompatible MUX, not a communication timeout.
+            retryable = code in {
+                8007,
+                -8000,
+                -8030,
+                -8033,
+                -1073807339,
+                -1073807194,
+                -1073807346,
+                -1073807343,
+            }
+            kind = ElveflowConnectionError if retryable else ElveflowError
+            raise kind(f"{name} returned SDK error {code}")
 
     def initialize(self) -> None:
         """Load dependencies, validate the library, and initialize stopped output."""
@@ -192,13 +242,18 @@ class SDKSession:
             try:
                 self._call("PID_Set_Running_Remote", self.identifier, 1, 0)
             except ElveflowError as error:
-                errors.append(str(error))
+                errors.append(error)
         try:
             self._call("OB1_Set_Press", self.identifier, 1, 0.0)
         except ElveflowError as error:
-            errors.append(str(error))
+            errors.append(error)
         if errors:
-            raise ElveflowError("; ".join(errors))
+            kind = (
+                ElveflowConnectionError
+                if all(isinstance(error, ElveflowConnectionError) for error in errors)
+                else ElveflowError
+            )
+            raise kind("; ".join(map(str, errors)))
         began = self._clock()
         consecutive = 0
         pressure = math.nan
@@ -216,7 +271,7 @@ class SDKSession:
                 consecutive = 0
             self._sleep(0.1)
         else:
-            raise ElveflowError(
+            raise ElveflowSafetyError(
                 f"Zero-pressure readback not confirmed: {pressure} mbar"
             )
         self.mode, self.pressure_target, self.flow_target = "Off", 0.0, 0.0
@@ -258,6 +313,18 @@ class SDKSession:
 
     def read(self) -> tuple[float, float]:
         """Return cached SDK pressure in mbar and flow in uL/min."""
+        if self._real_hardware and self._clock() - self._last_port_check >= 1:
+            from serial.tools.list_ports import comports
+
+            # Get_Data can succeed against the SDK cache after USB removal.
+            # Enumerate without opening any other instrument's serial port.
+            if self.config.port.upper() not in {
+                port.device.upper() for port in comports()
+            }:
+                raise ElveflowConnectionError(
+                    f"Configured OB1 port {self.config.port} is absent"
+                )
+            self._last_port_check = self._clock()
         pressure, flow = ct.c_double(), ct.c_double()
         self._call(
             "OB1_Get_Data", self.identifier, 1, ct.byref(pressure), ct.byref(flow)
@@ -341,13 +408,13 @@ class SimulatedSession:
 def _sample(session: Any, config: ElveflowConfig, fault: str) -> dict:
     pressure, flow = session.read()
     if not math.isfinite(pressure) or not math.isfinite(flow):
-        raise ElveflowError("Non-finite pressure or flow readback")
+        raise ElveflowSafetyError("Non-finite pressure or flow readback")
     if abs(flow) > SENSOR_FULL_SCALE_UL_MIN:
-        raise ElveflowError("Flow readback exceeds the 5000 uL/min sensor range")
+        raise ElveflowSafetyError("Flow readback exceeds the 5000 uL/min sensor range")
     if session.mode != "Off" and (
         pressure > config.pressure_limit_mbar or abs(flow) > config.flow_limit_ul_min
     ):
-        raise ElveflowError(
+        raise ElveflowSafetyError(
             f"Software stop threshold exceeded: {pressure} mbar, {flow} uL/min"
         )
     return {
@@ -400,7 +467,7 @@ def _worker(connection: Connection, config: ElveflowConfig) -> None:
                         session.stop()
                     elif operation != "snapshot":
                         raise ElveflowError(f"Unknown operation: {operation}")
-                    snapshot = _sample(session, config, fault)
+                    snapshot.update(_sample(session, config, fault))
                     connection.send((request_id, True, snapshot))
                 except Exception as error:
                     fault = str(error)
@@ -408,24 +475,24 @@ def _worker(connection: Connection, config: ElveflowConfig) -> None:
                         session.stop()
                     except Exception as stop_error:
                         fault += f"; stop unconfirmed: {stop_error}"
-                    snapshot.update(mode="Fault", fault=fault)
-                    connection.send((request_id, False, fault))
+                    snapshot.update(mode="Fault", fault=fault, **_failure(error))
+                    connection.send((request_id, False, _failure(error)))
             if monotonic() >= next_poll:
                 try:
-                    snapshot = _sample(session, config, fault)
+                    snapshot.update(_sample(session, config, fault))
                 except Exception as error:
                     fault = str(error)
                     try:
                         session.stop()
                     except Exception as stop_error:
                         fault += f"; stop unconfirmed: {stop_error}"
-                    snapshot.update(mode="Fault", fault=fault)
+                    snapshot.update(mode="Fault", fault=fault, **_failure(error))
                 next_poll = monotonic() + config.poll_interval_s
     except (EOFError, BrokenPipeError):
         pass
     except Exception as error:
         try:
-            connection.send((0, False, str(error)))
+            connection.send((0, False, _failure(error)))
         except (OSError, EOFError):
             pass
     finally:
@@ -438,7 +505,9 @@ def _worker(connection: Connection, config: ElveflowConfig) -> None:
 class ElveflowClient:
     """Bound SDK requests and keep native library state outside the main process."""
 
-    def __init__(self, config: ElveflowConfig) -> None:
+    def __init__(
+        self, config: ElveflowConfig, *, cancelled: threading.Event | None = None
+    ) -> None:
         self.config = config
         self._lock = threading.Lock()
         self._request_id = 0
@@ -451,42 +520,59 @@ class ElveflowClient:
         self._process.start()
         child.close()
         try:
-            self.initial_snapshot = self._receive(0, config.initialization_timeout_s)
+            self.initial_snapshot = self._receive(
+                0, config.initialization_timeout_s, cancelled=cancelled
+            )
         except Exception:
             self._terminate()
             raise
         atexit.register(self.close)
 
-    def _receive(self, request_id: int, timeout_s: float) -> Any:
+    def _receive(
+        self,
+        request_id: int,
+        timeout_s: float,
+        *,
+        cancelled: threading.Event | None = None,
+    ) -> Any:
         deadline = monotonic() + timeout_s
         while True:
             remaining = deadline - monotonic()
-            if remaining <= 0 or not self._connection.poll(max(0, remaining)):
-                raise ElveflowError(
+            if cancelled is not None and cancelled.is_set():
+                raise ElveflowError("SDK initialization cancelled")
+            if remaining <= 0:
+                raise ElveflowConnectionError(
                     "SDK worker deadline exceeded; output state unknown"
                 )
             try:
+                if not self._connection.poll(min(remaining, 0.1)):
+                    continue
                 received_id, success, value = self._connection.recv()
             except (EOFError, OSError) as error:
-                raise ElveflowError(
+                raise ElveflowConnectionError(
                     "SDK worker exited; output state unknown"
                 ) from error
             if received_id != request_id:
                 continue
             if not success:
-                raise ElveflowError(value)
+                kind = (
+                    ElveflowConnectionError
+                    if value.get("recoverable")
+                    else ElveflowError
+                )
+                raise kind(value["message"])
             return value
 
     def request(self, operation: str, value: Any = None) -> Any:
         """Run one serialized request; never retry an uncertain nonzero command."""
         with self._lock:
             if self._closed:
-                raise ElveflowError("SDK worker is closed")
+                raise ElveflowConnectionError("SDK worker is closed")
             self._request_id += 1
             try:
                 self._connection.send((self._request_id, operation, value))
             except (BrokenPipeError, OSError) as error:
-                raise ElveflowError(
+                raise ElveflowConnectionError(
                     "SDK worker unavailable; output state unknown"
                 ) from error
             return self._receive(self._request_id, self.config.command_timeout_s)
@@ -498,6 +584,17 @@ class ElveflowClient:
         self._process.join(timeout=2)
         self._connection.close()
         self._closed = True
+
+    @property
+    def worker_pid(self) -> int | None:
+        """Identify the isolated worker for diagnostics and bench fault injection."""
+        return self._process.pid
+
+    def abort(self) -> None:
+        """Reap an unresponsive worker; this alone cannot confirm zero pressure."""
+        if not self._closed:
+            self._terminate()
+            atexit.unregister(self.close)
 
     def close(self) -> None:
         """Request acknowledged stop/destruction before releasing the worker."""

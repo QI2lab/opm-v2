@@ -1,12 +1,15 @@
 """Check SDK units, PI parameters, and pressure/feedback ordering without hardware."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from opm_v2.hardware.elveflow_sdk import (
     SENSOR_FULL_SCALE_UL_MIN,
+    ElveflowClient,
     ElveflowConfig,
+    ElveflowConnectionError,
     ElveflowError,
     SDKSession,
     SimulatedSession,
@@ -175,3 +178,52 @@ def test_real_sdk_is_blocked_during_pytest():
     device = SDKSession(ElveflowConfig(backend="SDK"))
     with pytest.raises(ElveflowError, match="forbidden in pytest"):
         device.initialize()
+
+
+@pytest.mark.parametrize(
+    "code,retryable",
+    [
+        (8007, True),
+        (-8030, True),
+        (-8033, True),
+        (-1073807339, True),
+        (-8007, False),
+        (-8005, False),
+    ],
+)
+def test_sdk_communication_classification_preserves_error_sign(
+    session, code, retryable
+):
+    device, sdk = session
+    sdk.failures["OB1_Get_Data"] = code
+    with pytest.raises(ElveflowError) as info:
+        device.read()
+    assert isinstance(info.value, ElveflowConnectionError) is retryable
+    assert str(code) in str(info.value)
+
+
+def test_missing_configured_usb_port_is_detected_before_reading_sdk_cache(
+    session, monkeypatch
+):
+    from serial.tools import list_ports
+
+    device, sdk = session
+    monkeypatch.setattr(
+        list_ports, "comports", lambda: [SimpleNamespace(device="COM4")]
+    )
+    device._real_hardware = True
+    try:
+        with pytest.raises(ElveflowConnectionError, match="COM3 is absent"):
+            device.read()
+        assert sdk.calls == []
+    finally:
+        device._real_hardware = False
+
+
+def test_late_reply_cannot_acknowledge_a_later_command():
+    replies = iter([(1, True, {"target": 5000}), (2, True, {"target": 50})])
+    client = ElveflowClient.__new__(ElveflowClient)
+    client._connection = SimpleNamespace(
+        poll=lambda _timeout: True, recv=lambda: next(replies)
+    )
+    assert client._receive(2, 1) == {"target": 50}
