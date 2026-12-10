@@ -10,8 +10,11 @@ from unittest.mock import patch
 import numpy as np
 from pymmcore_plus import PropertyType
 
+from opm_v2.hardware.camera import INTERNAL_TRIGGER_PROPERTIES, STAGE_TRIGGER_PROPERTIES
+from opm_v2.hardware.stage import XY_SPEED_PROPERTIES
 from opm_v2.simulation.daq import CameraExposure
 from opm_v2.simulation.optics import ObliqueCamera
+from opm_v2.utils.laser_modes import laser_power_properties
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -82,7 +85,6 @@ class SimulatedMicroscope:
     ) -> None:
         self.core = core
         self.daq = daq
-        self.mirror = mirror
         self._daq_driver = daq._driver
         self._mirror_driver = mirror._driver
         self._shutter_driver = shutter._driver
@@ -91,17 +93,13 @@ class SimulatedMicroscope:
         self._sequence_index = 0
         self._scan: ScanTrajectory | None = None
         self._last_image: np.ndarray | None = None
-        self._last_state: FrameState | None = None
         self.xy = core.getXYStageDevice()
         self.camera = core.getCameraDevice()
         self.o3 = config["O2O3-autofocus"]["O3_stage_name"]
         if self.o3 not in core.getLoadedDevices():
             core.loadDevice(self.o3, "DemoCamera", "DStage")
             core.initializeDevice(self.o3)
-        self.laser_keys = [
-            (config["Lasers"]["name"], name + " - PowerSetpoint (%)")
-            for name in config["Lasers"]["laser_names"]
-        ]
+        self.laser_keys = laser_power_properties(config["Lasers"])
         roi = config["acq_config"]["camera_roi"]
         self.spot_center = np.array([roi["center_x"], roi["center_y"]], dtype=float)
         self.alignment_center = self.spot_center + np.array([3, -2])
@@ -126,8 +124,9 @@ class SimulatedMicroscope:
         self.target_voltage[:32] += 0.0008
         self.wavefront_target: Callable = lambda _xyz: self.target_voltage
         self.properties = {
-            (self.xy, "MotorSpeedX-S(mm/s)"): "1.0",
-            (self.xy, "MotorSpeedY-S(mm/s)"): "1.0",
+            **dict.fromkeys(
+                ((self.xy, prop) for prop in XY_SPEED_PROPERTIES.values()), "1.0"
+            ),
             (self.xy, "ScanPattern"): "Raster",
             (self.xy, "ScanSlowAxis"): "Null (1D scan)",
             (self.xy, "ScanFastAxis"): "1st axis",
@@ -135,9 +134,10 @@ class SimulatedMicroscope:
             (self.xy, "ScanFastAxisStartPosition(mm)"): "0",
             (self.xy, "ScanFastAxisStopPosition(mm)"): "0",
             (self.xy, "ScanState"): "Idle",
-            (self.camera, "Trigger"): "NORMAL",
-            (self.camera, "TriggerPolarity"): "POSITIVE",
-            (self.camera, "TRIGGER SOURCE"): "INTERNAL",
+            **{
+                (self.camera, prop): value
+                for prop, value in INTERNAL_TRIGGER_PROPERTIES
+            },
             (self.camera, "CONVERSION FACTOR OFFSET"): str(self.optics.offset_adu),
             (self.camera, "CONVERSION FACTOR COEFF"): "1.0",
             (config["PLC"]["name"], config["PLC"]["position"]): "0",
@@ -161,7 +161,11 @@ class SimulatedMicroscope:
                 None if d in virtual_devices else self._native["waitForDevice"](d)
             ),
             "getPropertyType": lambda d, p: (
-                (PropertyType.Float if "Speed" in p else PropertyType.String)
+                (
+                    PropertyType.Float
+                    if p in XY_SPEED_PROPERTIES.values()
+                    else PropertyType.String
+                )
                 if (d, p) in self.properties
                 else self._native["getPropertyType"](d, p)
             ),
@@ -225,7 +229,7 @@ class SimulatedMicroscope:
             return
         if key in self._allowed:
             assert value in self._allowed[key], f"Invalid {device}.{prop}: {value}"
-        if "MotorSpeed" in prop:
+        if prop in XY_SPEED_PROPERTIES.values():
             value = round(float(value), 4)
             assert value > 0
         if key in self.laser_keys:
@@ -233,9 +237,10 @@ class SimulatedMicroscope:
         if key == (self.xy, "ScanState") and value == "Running":
             assert self._remaining > 0, "ASI started before a camera sequence was armed"
             assert self._daq_driver.running, "ASI started without running DAQ tasks"
-            assert self.get_property(self.camera, "TRIGGER SOURCE") == "EXTERNAL"
-            assert self.get_property(self.camera, "Trigger") == "START"
-            assert self.get_property(self.camera, "TriggerPolarity") == "POSITIVE"
+            assert all(
+                self.get_property(self.camera, prop) == value
+                for prop, value in STAGE_TRIGGER_PROPERTIES
+            )
             start = (
                 float(self.get_property(self.xy, "ScanFastAxisStartPosition(mm)"))
                 * 1000
@@ -245,7 +250,7 @@ class SimulatedMicroscope:
             )
             assert abs(self.core.getXPosition() - start) <= 0.1
             self._scan = ScanTrajectory(
-                start, stop, float(self.get_property(self.xy, "MotorSpeedX-S(mm/s)"))
+                start, stop, float(self.get_property(self.xy, XY_SPEED_PROPERTIES["x"]))
             )
         previous = self.properties[key]
         self.properties[key] = str(value)
@@ -281,7 +286,7 @@ class SimulatedMicroscope:
         image = self._native["popNextImage"](*args, **kwargs)
         return self.expose() if self._live_active else image
 
-    def move_scan(self, x: float, _travel: float) -> None:
+    def _move_scan(self, x: float) -> None:
         """Advance the native demo stage to the exposure's physical position."""
         self.core.setXYPosition(x, self.core.getYPosition())
         self.core.waitForDevice(self.xy)
@@ -297,15 +302,14 @@ class SimulatedMicroscope:
             x, travel = self._scan.exposure_at(
                 self._sequence_index, self.core.getExposure()
             )
-            self.move_scan(x, travel)
+            self._move_scan(x)
         image = self.expose(travel)
         self._sequence_index += 1
         self._remaining -= 1
         if stage_scan and (
             not self._remaining or abs(x + travel - self._scan.stop_um) < 1e-9
         ):
-            self.core.setXYPosition(self._scan.stop_um, self.core.getYPosition())
-            self.core.waitForDevice(self.xy)
+            self._move_scan(self._scan.stop_um)
             self.properties[(self.xy, "ScanState")] = "Idle"
         return image, metadata
 
@@ -349,7 +353,6 @@ class SimulatedMicroscope:
             alignment_open=self._shutter_driver.device.State == "Open",
             travel_um=travel_um,
         )
-        self._last_state = state
         self._last_image = self.render(state)
         return self._last_image.copy()
 

@@ -21,6 +21,14 @@ SIMULTANEOUS_PRESETS = {
 }
 
 
+def laser_power_properties(lasers: dict) -> tuple[tuple[str, str], ...]:
+    """Return MMCore laser power property keys in configured channel order."""
+    return tuple(
+        (lasers["name"], f"{name} - PowerSetpoint (%)")
+        for name in lasers["laser_names"]
+    )
+
+
 def is_simultaneous(mode: str | None) -> bool:
     """Identify simultaneous illumination.
 

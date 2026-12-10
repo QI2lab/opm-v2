@@ -75,6 +75,9 @@ class SimulatedOPMDevices(SimulatedMicroscope):
 
     def __init__(self, controller, drivers, monkeypatch, sample=None):
         self.drivers = drivers
+        self.mirror = controller.opm_ao_mirror
+        self._last_state = None
+        self._last_scan_x = None
         self.commands = []
         self.measurements = []
         self.frames = []
@@ -135,9 +138,15 @@ class SimulatedOPMDevices(SimulatedMicroscope):
             self.live_frames.append(self._last_state)
         return image
 
-    def move_scan(self, x, travel):
-        super().move_scan(x, travel)
-        self.scan_frame_commands.append((x, travel))
+    def _move_scan(self, x):
+        super()._move_scan(x)
+        self._last_scan_x = x
+
+    def render(self, state):
+        self._last_state = state
+        if self.get_property(self.camera, "TRIGGER SOURCE") == "EXTERNAL":
+            self.scan_frame_commands.append((self._last_scan_x, state.travel_um))
+        return super().render(state)
 
     def pop_frame(self, *args, **kwargs):
         image, metadata = super().pop_frame(*args, **kwargs)

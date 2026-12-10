@@ -52,6 +52,7 @@ from opm_v2.utils.autofocus_remote_unit import manage_O3_focus
 from opm_v2.utils.elveflow_control import run_fluidic_program
 from opm_v2.utils.laser_modes import (
     is_simultaneous,
+    laser_power_properties,
     validate_interleaved_exposures,
     validate_simultaneous_exposures,
 )
@@ -71,7 +72,6 @@ if TYPE_CHECKING:
 logging.getLogger("pymmcore-plus")
 
 DEBUGGING = True
-POWER_STR = " - PowerSetpoint (%)"
 LARGE_STAGE_MOVE_TIMEOUT_MS = 120_000
 STAGE_MOVE_TIMEOUT_MARGIN_S = 2.0
 LARGE_STAGE_MOVE_SPEED_MULTIPLIER = 4.0
@@ -317,9 +317,10 @@ class OPMEngineV2(MDAEngine):
 
     def _set_laser_powers(self, powers: Iterable[float]) -> None:
         """Write one power per physical laser in configured channel order."""
-        lasers = self._config["Lasers"]
-        for name, power in zip(lasers["laser_names"], powers, strict=True):
-            self.mmcore.setProperty(lasers["name"], name + POWER_STR, power)
+        for key, power in zip(
+            laser_power_properties(self._config["Lasers"]), powers, strict=True
+        ):
+            self.mmcore.setProperty(*key, power)
 
     def configure_lasers(self, settings: dict) -> None:
         """Apply channel powers, setting disabled lasers to zero.
@@ -632,12 +633,12 @@ class OPMEngineV2(MDAEngine):
         if self._is_stage_explorer_preview:
             normal_speed_x = float(
                 self._stage_speeds_before_sequence.get(
-                    "MotorSpeedX-S(mm/s)", fallback_speed
+                    XY_SPEED_PROPERTIES["x"], fallback_speed
                 )
             )
             normal_speed_y = float(
                 self._stage_speeds_before_sequence.get(
-                    "MotorSpeedY-S(mm/s)", fallback_speed
+                    XY_SPEED_PROPERTIES["y"], fallback_speed
                 )
             )
         else:
@@ -1070,7 +1071,7 @@ class OPMEngineV2(MDAEngine):
             )
         self.mmcore.setProperty(
             self.mmcore.getXYStageDevice(),
-            "MotorSpeedY-S(mm/s)",
+            XY_SPEED_PROPERTIES["y"],
             self._config["OPM"]["stage_move_speed"],
         )
 

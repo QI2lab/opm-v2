@@ -48,6 +48,17 @@ def test_engine_reloads_configuration_without_replacing_device_state(tmp_path):
     assert engine.AOMirror is mirror
 
 
+def test_laser_power_properties_follow_configured_hardware_order():
+    engine = make_mock_engine(
+        config={"Lasers": {"name": "Laser controller", "laser_names": ["405", "488"]}}
+    )
+    engine._set_laser_powers([12.5, 23.0])
+    assert engine.mmcore.setProperty.call_args_list == [
+        call("Laser controller", "405 - PowerSetpoint (%)", 12.5),
+        call("Laser controller", "488 - PowerSetpoint (%)", 23.0),
+    ]
+
+
 @pytest.mark.parametrize("busy", [False, True, RuntimeError("serial disconnected")])
 def test_teardown_only_halts_a_stage_known_to_be_moving(busy):
     engine = make_mock_engine()
