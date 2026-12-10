@@ -33,10 +33,14 @@ class ElveflowOB1(GenericDevice):
         config: ElveflowConfig | None = None,
         *,
         stop_requested: Callable[[], bool] | None = None,
+        fault_callback: Callable[[str], None] | None = None,
+        flow_only: bool = False,
     ) -> None:
         super().__init__()
         self.config = config or ElveflowConfig()
         self.stop_requested = stop_requested
+        self.fault_callback = fault_callback
+        self.flow_only = flow_only
         self._client: ElveflowSupervisor | None = None
         self._fault = ""
         self._last: dict = {
@@ -105,7 +109,7 @@ class ElveflowOB1(GenericDevice):
                     0.0,
                     self.config.flow_limit_ul_min
                     if operation == "flow"
-                    else self.config.pressure_limit_mbar,
+                    else (0.0 if self.flow_only else self.config.pressure_limit_mbar),
                 ),
                 getter=lambda device, key=target: device._snapshot()[key],
                 setter=lambda device, value, action=operation: device._set_output(
@@ -181,14 +185,23 @@ class ElveflowOB1(GenericDevice):
                 if field == "pressure_limit_mbar"
                 else "FlowRateSetpoint0"
             )
-            self.get_property_info(prop).limits = (0.0, float(value))
+            upper = (
+                0.0
+                if field == "pressure_limit_mbar" and self.flow_only
+                else float(value)
+            )
+            self.get_property_info(prop).limits = (0.0, upper)
 
     def initialize(self) -> None:
         """Start one isolated SDK worker in stopped mode."""
         if self._client is not None:
             raise ElveflowError("The Elveflow device is already initialized")
         try:
-            client = ElveflowSupervisor(self.config, stop_requested=self.stop_requested)
+            client = ElveflowSupervisor(
+                self.config,
+                stop_requested=self.stop_requested,
+                fault_callback=self.fault_callback,
+            )
         except Exception as error:
             self._fault = str(error)
             self._last.update(mode="Fault", fault=self._fault, connection_state="Fault")
@@ -227,6 +240,10 @@ class ElveflowOB1(GenericDevice):
         return self._snapshot()["connection_state"]
 
     def _set_output(self, operation: str, value: float) -> None:
+        if self.flow_only and operation == "pressure" and float(value) != 0:
+            raise ValueError(
+                "This pump is configured for flow control; pressure is only used to stop"
+            )
         maximum = (
             self.config.flow_limit_ul_min
             if operation == "flow"

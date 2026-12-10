@@ -40,10 +40,12 @@ class ElveflowSupervisor:
         *,
         client_factory: Callable[..., ElveflowClient] = ElveflowClient,
         stop_requested: Callable[[], bool] | None = None,
+        fault_callback: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self._factory = client_factory
         self._stop_requested = stop_requested
+        self._fault_callback = fault_callback
         self._io_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self._closing = threading.Event()
@@ -184,6 +186,11 @@ class ElveflowSupervisor:
             self._last_failure = reason
             self._output_state = "Unknown"
             self._finish_pause()
+        if self._fault_callback is not None:
+            try:
+                self._fault_callback(reason)
+            except Exception:
+                _LOG.exception("Elveflow fault callback failed")
         if self._client is not None:
             try:
                 result = self._client.request("stop")
