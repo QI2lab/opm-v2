@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from pymmcore_gui import CoreAction
 from pymmcore_gui._qt.QtWidgets import QMessageBox
+from pymmcore_widgets import GroupPresetTableWidget
 from tests._fixtures import CANONICAL_CONFIG_PATH, run_saved_acquisition
 from useq import GridFromEdges, MDASequence
 
@@ -19,7 +20,9 @@ from opm_v2.engine.opm_custom_events import (
     ACTION_O2O3_AUTOFOCUS,
 )
 from opm_v2.hardware import ElveFlow
+from opm_v2.simulation.config import load_demo_live_controls
 from opm_v2.utils import elveflow_control, sensorless_ao
+from opm_v2.utils.laser_modes import COMBINED_CHANNELS
 
 
 @pytest.mark.parametrize("physical_core", [False, True])
@@ -66,6 +69,22 @@ def test_demo_launch_loads_its_own_configuration(
     finally:
         window.close()
         window.mmcore.unloadAllDevices()
+
+
+def test_demo_presets_are_complete_when_config_groups_are_open(
+    demo_core, qtbot, offline_icons
+):
+    widget = GroupPresetTableWidget(mmcore=demo_core)
+    qtbot.addWidget(widget)
+    load_demo_live_controls(demo_core)
+
+    presets = demo_core.getAvailableConfigs("Channel")
+    assert set(COMBINED_CHANNELS) <= set(presets)
+    expected = {(d, p) for d, p, _ in demo_core.getConfigData("Channel", "FITC")}
+    for preset in presets:
+        assert {
+            (d, p) for d, p, _ in demo_core.getConfigData("Channel", preset)
+        } == expected
 
 
 def test_demo_acquires_a_specimen_with_focus_ao_and_fluidics(
