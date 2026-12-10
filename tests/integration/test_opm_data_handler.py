@@ -73,7 +73,7 @@ def test_opm_data_handler_round_trips_pixels_and_all_extra_metadata(
             "output": Path("configured/output"),
         },
     )
-    shape = handler.indice_sizes
+    shape = handler.index_sizes
     assert shape == index_sizes
     shape["p"] = 99
     assert handler.index_sizes == index_sizes

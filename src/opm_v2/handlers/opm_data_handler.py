@@ -82,15 +82,15 @@ class OpmDataHandler:
             If the indexed shape is empty or the acquisition order is invalid.
         """
         self.path = Path(path)
-        self.index_sizes = {
+        self._index_sizes = {
             str(axis): int(size) for axis, size in index_sizes.items() if int(size) > 0
         }
-        if not self.index_sizes:
+        if not self._index_sizes:
             raise ValueError("index_sizes must contain at least one positive axis size")
-        self.acquisition_order = tuple(acquisition_order or self.index_sizes)
-        if len(self.acquisition_order) != len(self.index_sizes) or set(
+        self.acquisition_order = tuple(acquisition_order or self._index_sizes)
+        if len(self.acquisition_order) != len(self._index_sizes) or set(
             self.acquisition_order
-        ) != set(self.index_sizes):
+        ) != set(self._index_sizes):
             raise ValueError("acquisition_order must contain every indexed axis once")
         self._events = tuple(events or ())
         self._acquisition_metadata = dict(acquisition_metadata or {})
@@ -100,7 +100,7 @@ class OpmDataHandler:
             int(
                 time_chunk_concurrency
                 if time_chunk_concurrency is not None
-                else self.index_sizes.get("c", 1)
+                else self._index_sizes.get("c", 1)
             ),
         )
         self._resolved_time_chunk_size = 1
@@ -111,7 +111,7 @@ class OpmDataHandler:
         self._summary_meta: dict[str, Any] = {}
         self._next_frame = 0
         self._latest_event_index: dict[str, int] = {}
-        self._frame_count = int(np.prod(tuple(self.index_sizes.values())))
+        self._frame_count = int(np.prod(tuple(self._index_sizes.values())))
         self._is_finalized = False
         self._was_canceled = False
         self._finish_reason_getter: Callable[[], object] | None = None
@@ -126,9 +126,9 @@ class OpmDataHandler:
         )
 
     @property
-    def indice_sizes(self) -> dict[str, int]:
-        """Copy of acquisition axis sizes for event-review tooling."""
-        return dict(self.index_sizes)
+    def index_sizes(self) -> dict[str, int]:
+        """Copy of the planned acquisition axis sizes."""
+        return dict(self._index_sizes)
 
     @property
     def acquisition_metadata(self) -> dict[str, Any]:
@@ -719,7 +719,7 @@ class OpmDataHandler:
         stream.set_global_metadata(
             "opm_v2",
             {
-                "index_sizes": dict(self.index_sizes),
+                "index_sizes": dict(self._index_sizes),
                 "acquisition_order": list(self.acquisition_order),
                 "summary_metadata": json_metadata(
                     self._summary_meta, stringify_unknown=True
@@ -740,7 +740,7 @@ class OpmDataHandler:
         int
             Number of adjacent timepoints stored in one Zarr chunk.
         """
-        timepoints = self.index_sizes.get("t", 1)
+        timepoints = self._index_sizes.get("t", 1)
         bytes_per_timepoint = max(
             1,
             int(frame.nbytes) * self._time_chunk_concurrency,
@@ -768,7 +768,7 @@ class OpmDataHandler:
         int or list[str or Position]
             Count, channel labels, or physical stage positions.
         """
-        count = self.index_sizes[axis]
+        count = self._index_sizes[axis]
         manifest = self._publisher.manifest if self._publisher is not None else None
         if axis == "c":
             if manifest is not None:
@@ -820,7 +820,7 @@ class OpmDataHandler:
                     }
                 )
             if (
-                len(times) == self.index_sizes.get("t", 1)
+                len(times) == self._index_sizes.get("t", 1)
                 and len(times) > 1
                 and None not in times
             ):
@@ -850,7 +850,7 @@ class OpmDataHandler:
         indices = tuple(
             int(event.index.get(axis, 0)) for axis in self.acquisition_order
         )
-        shape = tuple(self.index_sizes[axis] for axis in self.acquisition_order)
+        shape = tuple(self._index_sizes[axis] for axis in self.acquisition_order)
         for axis, index, size in zip(
             self.acquisition_order, indices, shape, strict=True
         ):
