@@ -2,8 +2,8 @@
 
 `opm_v2.hardware.elveflow_unicore.ElveflowOB1` is a Python `GenericDevice` for
 UniMMCore. It controls SDK channel 1 through properties ending in `0`, using
-one SDK worker process. Version 0.4.0 integrates this device into the application
-and iterative MDA workflow with flow-only programs. The SDK supplies the feedback loop; Python does not
+one SDK worker process. The application and iterative MDA workflow use this
+device for flow-only programs. The SDK supplies the feedback loop; Python does not
 calculate PI pressure updates.
 
 ## Units and configuration
@@ -229,18 +229,12 @@ UniMMCore and child processes, including an IPC timeout, worker termination,
 native MDA timing, and fault latching. They are included automatically
 in the repository's unit/integration test directories.
 
-The original adapter validation passed 80 distinct cases. Application integration
-added targeted startup, flow-only CSV, native configuration reload, SDK cleanup,
-worker-loss-during-delivery, and fault-during-IMAGE checks, alongside the existing
-SETUP/ROI retention and AO-grid regressions. The complete repository suite was
-not run, as requested.
-
-The integration validation passed 88 distinct cases across the selected launcher,
-flow-program, adapter recovery, GUI/MDA, and demo test files.
-
-The version 0.4.1 cleanup passed 129 focused cases, including simulation overrides,
-current source-route preservation, offline failure/recovery diagnostics, shared
-command/background-fault handling, and the existing imaging regressions.
+Version 0.4.2 passed 135 focused unit, integration, and GUI cases. These include
+rejecting missing pump health properties before fluidics begins, standalone
+flow-only control, and refusing to restore flow when a replacement session
+starts with unexpected output. Existing worker-loss recovery, cancellation,
+SETUP/ROI retention, and AO-grid checks also passed. The complete repository
+suite was not run, as requested.
 
 The application's real SDK loader was checked separately at zero pressure, with
 no native microscope devices loaded: COM3 initialized `Ready`/`Off`, the pressure
