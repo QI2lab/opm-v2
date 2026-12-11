@@ -22,7 +22,6 @@ class IterativeDataHandler:
     def __init__(self, handlers: dict[int, OpmDataHandler]) -> None:
         """Keep the prepared writers keyed by CSV round label."""
         self.handlers = handlers
-        self._started: set[int] = set()
         self._finished: set[int] = set()
         self._preview_round = next(iter(handlers))
         self._summary: dict = {}
@@ -45,7 +44,6 @@ class IterativeDataHandler:
     def begin_round(self, round_id: int) -> None:
         """Start the selected writer at its IMAGE custom action."""
         self.handlers[round_id].sequenceStarted(None, self._summary)
-        self._started.add(round_id)
 
     def frameReady(self, frame: np.ndarray, event: MDAEvent, meta: dict) -> None:
         """Route frames without changing their native time/channel/space indices."""
