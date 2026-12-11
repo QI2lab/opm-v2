@@ -71,7 +71,6 @@ class FluidicsController:
         self.valves: HamiltonMVP | None = None
         self.flow_ul_min = 0.0
         self._pump_used = False
-        self._has_recovery_status: bool | None = None
 
     def validate_program(self, program: Sequence[FluidicsStep]) -> None:
         """Check every source and setpoint before the first hardware command."""
@@ -92,12 +91,17 @@ class FluidicsController:
                 "Set the Hamilton MVP serial port before using real valves"
             )
         device = settings["pump_device"]
-        for prop in (settings["flow_property"], settings["pressure_property"]):
+        writable = (
+            settings["flow_property"],
+            settings["pressure_property"],
+            "CheckConnection",
+        )
+        for prop in (*writable, "ConnectionState", "RecoveryPauseS", "LastError"):
             if not self.mmc.hasProperty(device, prop):
                 raise ValueError(
                     f"Micro-Manager pump property is unavailable: {device}.{prop}"
                 )
-            if self.mmc.isPropertyReadOnly(device, prop):
+            if prop in writable and self.mmc.isPropertyReadOnly(device, prop):
                 raise ValueError(f"Pump property is read only: {device}.{prop}")
         for step in program:
             if step.command == "FLOW":
@@ -140,13 +144,6 @@ class FluidicsController:
 
     def _pump_health(self, *, probe: bool = False) -> tuple[str, float]:
         device = self.settings["pump_device"]
-        if self._has_recovery_status is None:
-            self._has_recovery_status = all(
-                self.mmc.hasProperty(device, prop) is True
-                for prop in ("ConnectionState", "RecoveryPauseS", "CheckConnection")
-            )
-        if not self._has_recovery_status:
-            return "Ready", 0.0
         if probe:
             self.mmc.setProperty(device, "CheckConnection", 1)
         state = self.mmc.getProperty(device, "ConnectionState")

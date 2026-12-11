@@ -13,6 +13,27 @@ from opm_v2.hardware.HamiltonMVP import HamiltonMVP, ValveOperationCancelled
 from opm_v2.utils.fluidics_program import FluidicsStep, load_fluidics_program
 
 
+@pytest.fixture
+def pump_core():
+    core = MagicMock()
+    properties = {
+        "FlowRateSetpoint0": 0.0,
+        "PressureSetpoint0": 0.0,
+        "ConnectionState": "Ready",
+        "RecoveryPauseS": 0.0,
+        "CheckConnection": 0,
+        "LastError": "",
+    }
+    core.hasProperty.side_effect = lambda _device, prop: prop in properties
+    core.isPropertyReadOnly.return_value = False
+    core.hasPropertyLimits.return_value = False
+    core.getProperty.side_effect = lambda _device, prop: properties[prop]
+    core.setProperty.side_effect = lambda _device, prop, value: properties.__setitem__(
+        prop, value
+    )
+    return core
+
+
 def test_reference_csv_units_and_commands_are_preserved(workspace_tmp_path):
     path = workspace_tmp_path / "program.csv"
     path.write_text(
@@ -61,9 +82,9 @@ def test_invalid_csv_fails_before_execution(workspace_tmp_path, row):
         load_fluidics_program(path)
 
 
-def test_all_fifteen_routes_use_the_upstream_simulated_driver():
+def test_all_fifteen_routes_use_the_upstream_simulated_driver(pump_core):
     controller = FluidicsController(
-        MagicMock(),
+        pump_core,
         fluidics_settings(
             {"Fluidics": {"elveflow": {"backend": "Simulator"}, "settle_time_s": 0}}
         ),
@@ -86,10 +107,8 @@ def test_all_fifteen_routes_use_the_upstream_simulated_driver():
     controller.close()
 
 
-def test_real_pump_uses_micro_manager_while_valves_are_simulated():
-    core = MagicMock()
-    core.hasPropertyLimits.return_value = False
-    core.isPropertyReadOnly.return_value = False
+def test_real_pump_uses_micro_manager_while_valves_are_simulated(pump_core):
+    core = pump_core
     controller = FluidicsController(
         core,
         fluidics_settings({"Fluidics": {"settle_time_s": 0}}),
@@ -103,22 +122,32 @@ def test_real_pump_uses_micro_manager_while_valves_are_simulated():
     controller.validate_program(program)
     for step in program:
         controller.execute(step)
-    assert core.setProperty.call_args_list[:3] == [
+    output_commands = [
+        item
+        for item in core.setProperty.call_args_list
+        if item.args[1] != "CheckConnection"
+    ]
+    assert output_commands[:3] == [
         call("Elveflow", "PressureSetpoint0", 0),
         call("Elveflow", "FlowRateSetpoint0", 123),
         call("Elveflow", "PressureSetpoint0", 0),
     ]
-    assert all(item.args[-1] == 0 for item in core.setProperty.call_args_list[3:])
+    assert all(item.args[-1] == 0 for item in output_commands[3:])
     assert controller.valves.current_port == [0, 7]
     controller.close()
 
 
-def test_native_cancel_during_flow_zeros_pressure_promptly():
+def test_native_cancel_during_flow_zeros_pressure_promptly(pump_core):
     stop = Event()
-    core = MagicMock()
-    core.setProperty.side_effect = lambda _device, _prop, pressure: (
-        stop.set() if pressure else None
-    )
+    core = pump_core
+    set_property = core.setProperty.side_effect
+
+    def set_output(device, prop, value):
+        set_property(device, prop, value)
+        if prop == "FlowRateSetpoint0" and value:
+            stop.set()
+
+    core.setProperty.side_effect = set_output
     controller = FluidicsController(
         core,
         fluidics_settings({"Fluidics": {"settle_time_s": 0}}),
@@ -133,8 +162,8 @@ def test_native_cancel_during_flow_zeros_pressure_promptly():
     controller.close()
 
 
-def test_rejected_valve_move_never_applies_pressure(monkeypatch):
-    core = MagicMock()
+def test_rejected_valve_move_never_applies_pressure(monkeypatch, pump_core):
+    core = pump_core
     controller = FluidicsController(
         core,
         fluidics_settings({"Fluidics": {"elveflow": {"backend": "Simulator"}}}),
@@ -147,6 +176,7 @@ def test_rejected_valve_move_never_applies_pressure(monkeypatch):
     assert all(
         item.args == ("Elveflow", "PressureSetpoint0", 0)
         for item in core.setProperty.call_args_list
+        if item.args[1] != "CheckConnection"
     )
     controller.close()
 
@@ -165,6 +195,32 @@ def test_unknown_source_and_missing_pump_fail_preflight():
         controller.validate_program([FluidicsStep(1, "B16", 1, 100)])
     core.setProperty.assert_not_called()
     assert controller.valves is None
+
+
+@pytest.mark.parametrize(
+    "missing", ["ConnectionState", "RecoveryPauseS", "CheckConnection", "LastError"]
+)
+def test_missing_recovery_interface_fails_before_hardware_commands(pump_core, missing):
+    pump_core.hasProperty.side_effect = lambda _device, prop: prop != missing
+    controller = FluidicsController(
+        pump_core, fluidics_settings({}), stop_requested=lambda: False
+    )
+    with pytest.raises(ValueError, match=rf"unavailable: Elveflow\.{missing}"):
+        controller.validate_program([FluidicsStep(1, "B01", 1, 50)])
+    pump_core.setProperty.assert_not_called()
+    assert controller.valves is None
+
+
+def test_read_only_connection_probe_fails_before_hardware_commands(pump_core):
+    pump_core.isPropertyReadOnly.side_effect = lambda _device, prop: (
+        prop == "CheckConnection"
+    )
+    controller = FluidicsController(
+        pump_core, fluidics_settings({}), stop_requested=lambda: False
+    )
+    with pytest.raises(ValueError, match=r"read only: Elveflow\.CheckConnection"):
+        controller.validate_program([FluidicsStep(1, "B01", 1, 50)])
+    pump_core.setProperty.assert_not_called()
 
 
 def test_valve_serial_protocol_discovery_and_motion(monkeypatch):
