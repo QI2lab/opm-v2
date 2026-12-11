@@ -429,6 +429,17 @@ def _sample(session: Any, config: ElveflowConfig, fault: str) -> dict:
     }
 
 
+def _stop_after_failure(session: Any, snapshot: dict, error: Exception) -> dict:
+    """Stop after any worker failure, preserving its recovery classification."""
+    failure = _failure(error)
+    try:
+        session.stop()
+    except Exception as stop_error:
+        failure["message"] += f"; stop unconfirmed: {stop_error}"
+    snapshot.update(mode="Fault", fault=failure["message"], **failure)
+    return failure
+
+
 def _worker(connection: Connection, config: ElveflowConfig) -> None:
     """Serialize SDK calls and monitor software limits independently of the GUI."""
     # Spawn may import the CLI's core module. Never share its rotating log file.
@@ -470,23 +481,14 @@ def _worker(connection: Connection, config: ElveflowConfig) -> None:
                     snapshot.update(_sample(session, config, fault))
                     connection.send((request_id, True, snapshot))
                 except Exception as error:
-                    fault = str(error)
-                    try:
-                        session.stop()
-                    except Exception as stop_error:
-                        fault += f"; stop unconfirmed: {stop_error}"
-                    snapshot.update(mode="Fault", fault=fault, **_failure(error))
-                    connection.send((request_id, False, _failure(error)))
+                    failure = _stop_after_failure(session, snapshot, error)
+                    fault = failure["message"]
+                    connection.send((request_id, False, failure))
             if monotonic() >= next_poll:
                 try:
                     snapshot.update(_sample(session, config, fault))
                 except Exception as error:
-                    fault = str(error)
-                    try:
-                        session.stop()
-                    except Exception as stop_error:
-                        fault += f"; stop unconfirmed: {stop_error}"
-                    snapshot.update(mode="Fault", fault=fault, **_failure(error))
+                    fault = _stop_after_failure(session, snapshot, error)["message"]
                 next_poll = monotonic() + config.poll_interval_s
     except (EOFError, BrokenPipeError):
         pass

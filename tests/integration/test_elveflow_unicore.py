@@ -144,6 +144,30 @@ def test_gain_change_while_flowing_stops_and_latches_fault(core):
         core.setProperty("Elveflow", "FlowRateSetpoint0", 50)
 
 
+def test_background_read_failure_latches_once_and_stops_without_recovery():
+    faults = []
+    device = ElveflowOB1(
+        ElveflowConfig(
+            pressure_limit_mbar=2.5, heartbeat_interval_s=0.02, poll_interval_s=0.02
+        ),
+        fault_callback=faults.append,
+    )
+    core = UniMMCore()
+    try:
+        core.loadPyDevice("Elveflow", device)
+        core.initializeDevice("Elveflow")
+        assert core.getProperty("Elveflow", "ConnectionState") == "Ready"
+        core.setProperty("Elveflow", "FlowRateSetpoint0", 50)
+        eventually(lambda: device.status_snapshot()["connection_state"] == "Fault")
+        eventually(lambda: device.status_snapshot()["output_state"] == "Off")
+        status = device.status_snapshot()
+        assert status["recovery_count"] == 0 and status["worker_generation"] == 1
+        assert status["flow_target_ul_min"] == 0
+        assert len(faults) == 1 and "threshold exceeded" in faults[0]
+    finally:
+        core.unloadAllDevices()
+
+
 @pytest.mark.parametrize("active", [False, True])
 def test_worker_exit_is_recovered_without_gui_polling(core, device, active):
     if active:

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,9 +12,11 @@ from opm_v2.hardware.elveflow_sdk import (
     ElveflowConfig,
     ElveflowConnectionError,
     ElveflowError,
+    ElveflowSafetyError,
     SDKSession,
     SimulatedSession,
     _sample,
+    _stop_after_failure,
     bounded,
 )
 
@@ -227,3 +230,29 @@ def test_late_reply_cannot_acknowledge_a_later_command():
         poll=lambda _timeout: True, recv=lambda: next(replies)
     )
     assert client._receive(2, 1) == {"target": 50}
+
+
+@pytest.mark.parametrize(
+    "failure_type,recoverable",
+    [
+        (ElveflowConnectionError, True),
+        (ElveflowSafetyError, False),
+    ],
+)
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_worker_failure_policy_preserves_stop_diagnostics_and_classification(
+    failure_type, recoverable, stop_fails
+):
+    stop = Mock(
+        side_effect=ElveflowConnectionError("zero timed out") if stop_fails else None
+    )
+    snapshot = {"mode": "Flow", "flow_target_ul_min": 50}
+    result = _stop_after_failure(
+        SimpleNamespace(stop=stop), snapshot, failure_type("original failure")
+    )
+    stop.assert_called_once_with()
+    assert snapshot["mode"] == "Fault"
+    assert snapshot["fault"] == result["message"]
+    assert snapshot["recoverable"] is result["recoverable"] is recoverable
+    assert result["message"].startswith("original failure")
+    assert ("stop unconfirmed: zero timed out" in result["message"]) is stop_fails
