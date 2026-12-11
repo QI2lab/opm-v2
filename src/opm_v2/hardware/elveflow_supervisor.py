@@ -385,6 +385,11 @@ class ElveflowSupervisor:
                     client.close()
                 with self._state_lock:
                     self._finish_pause()
+                    self._last.update(
+                        mode="Off",
+                        pressure_target_mbar=0.0,
+                        flow_target_ul_min=0.0,
+                    )
                     self._state, self._output_state = "Disconnected", "Off"
         except Exception as error:
             with self._state_lock:

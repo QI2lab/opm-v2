@@ -322,16 +322,62 @@ def test_mda_cancel_flag_revokes_resume_without_accessing_the_device_lock(rig):
     assert (1, "flow", 50) not in factory.calls
 
 
-def test_unconfirmed_shutdown_reports_unknown_output():
-    class BrokenClose:
-        def close(self):
-            raise ElveflowConnectionError("Stop acknowledgement timed out")
+def test_unconfirmed_shutdown_reports_unknown_output(rig, monkeypatch):
+    supervisor, factory = rig
 
+    def fail():
+        raise ElveflowConnectionError("Stop acknowledgement timed out")
+
+    monkeypatch.setattr(factory.clients[0], "close", fail)
     device = ElveflowOB1()
-    device._client = BrokenClose()
+    device._client = supervisor
     with pytest.raises(ElveflowConnectionError):
         device.shutdown()
     status = device.status_snapshot()
     assert status["connection_state"] == "Fault"
     assert status["output_state"] == "Unknown"
     assert "Shutdown unconfirmed" in status["fault"]
+
+
+def test_cancelled_request_does_not_become_a_false_offline_fault(rig):
+    supervisor, _factory = rig
+    supervisor._stop_requested = lambda: True
+    device = ElveflowOB1()
+    device._client = supervisor
+    with pytest.raises(ElveflowError, match="cancelled"):
+        device._set_output("flow", 50)
+    device.shutdown()
+    status = device.status_snapshot()
+    assert status["connection_state"] == "Disconnected" and status["mode"] == "Off"
+    assert status["fault"] == "" and status["last_failure"] == ""
+
+
+def test_offline_status_retains_unpolled_recovery_diagnostics(rig):
+    supervisor, factory = rig
+    device = ElveflowOB1()
+    device._client = supervisor
+    supervisor.request("flow", 50)
+    factory.clients[0].failure = ElveflowConnectionError("Unpolled timeout")
+    supervisor.check()
+    device.shutdown()
+    status = device.status_snapshot()
+    assert status["recovery_count"] == 1 and status["worker_generation"] == 2
+    assert status["flow_target_ul_min"] == 0 and status["mode"] == "Off"
+    assert "Unpolled timeout" in status["last_failure"]
+    status["mode"] = "modified by reader"
+    assert device.status_snapshot()["mode"] == "Off"
+
+
+def test_initialization_failure_remains_visible_without_a_supervisor(monkeypatch):
+    from opm_v2.hardware import elveflow_unicore
+
+    def fail(*_args, **_kwargs):
+        raise ElveflowError("Invalid SDK installation")
+
+    monkeypatch.setattr(elveflow_unicore, "ElveflowSupervisor", fail)
+    device = ElveflowOB1()
+    with pytest.raises(ElveflowError, match="Invalid SDK installation"):
+        device.initialize()
+    assert device.status_snapshot()["connection_state"] == "Fault"
+    assert device.status_snapshot()["output_state"] == "Unknown"
+    assert device.status_snapshot()["fault"] == "Invalid SDK installation"

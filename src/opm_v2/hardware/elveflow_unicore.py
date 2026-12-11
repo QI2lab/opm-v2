@@ -42,8 +42,7 @@ class ElveflowOB1(GenericDevice):
         self.fault_callback = fault_callback
         self.flow_only = flow_only
         self._client: ElveflowSupervisor | None = None
-        self._fault = ""
-        self._last: dict = {
+        self._offline_snapshot: dict = {
             "pressure_mbar": 0.0,
             "flow_ul_min": 0.0,
             "pressure_target_mbar": 0.0,
@@ -197,40 +196,34 @@ class ElveflowOB1(GenericDevice):
         if self._client is not None:
             raise ElveflowError("The Elveflow device is already initialized")
         try:
-            client = ElveflowSupervisor(
+            self._client = ElveflowSupervisor(
                 self.config,
                 stop_requested=self.stop_requested,
                 fault_callback=self.fault_callback,
             )
         except Exception as error:
-            self._fault = str(error)
-            self._last.update(mode="Fault", fault=self._fault, connection_state="Fault")
+            self._offline_snapshot.update(
+                mode="Fault",
+                fault=str(error),
+                connection_state="Fault",
+                output_state="Unknown",
+                last_failure=str(error),
+            )
             raise
-        self._client = client
-        self._last = client.snapshot()
-        self._fault = ""
 
     def _request(self, operation: str, value: Any = None) -> dict:
         if self._client is None:
             raise ElveflowError("The Elveflow device is not initialized")
-        try:
-            result = self._client.request(operation, value)
-            self._last = result
-            self._fault = result.get("fault", "")
-            return result
-        except ElveflowError as error:
-            self._fault = str(error)
-            self._last.update(mode="Fault", fault=self._fault)
-            raise
+        return self._client.request(operation, value)
 
     def _snapshot(self) -> dict:
         if self._client is not None:
-            self._last = self._client.snapshot()
-        return self._last
+            return self._client.snapshot()
+        return dict(self._offline_snapshot)
 
     def status_snapshot(self) -> dict:
         """Read one coherent cached status for monitoring and diagnostic records."""
-        return dict(self._snapshot())
+        return self._snapshot()
 
     def _read_age_ms(self) -> float:
         snapshot = self._snapshot()
@@ -267,21 +260,9 @@ class ElveflowOB1(GenericDevice):
     def shutdown(self) -> None:
         """Acknowledge stopped output and destroy the SDK before releasing the worker."""
         if self._client is not None:
-            client, self._client = self._client, None
+            client = self._client
             try:
                 client.close()
-            except Exception as error:
-                self._last.update(
-                    mode="Fault",
-                    fault=f"Shutdown unconfirmed: {error}",
-                    connection_state="Fault",
-                    output_state="Unknown",
-                )
-                raise
-            self._last.update(
-                mode="Off",
-                pressure_target_mbar=0.0,
-                flow_target_ul_min=0.0,
-                connection_state="Disconnected",
-                output_state="Off",
-            )
+            finally:
+                self._offline_snapshot = client.snapshot()
+                self._client = None
