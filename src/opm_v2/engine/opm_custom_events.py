@@ -21,6 +21,8 @@ ACTION_MIRROR_MOVE = "Mirror-Move"
 ACTION_DAQ = "DAQ"
 ACTION_STAGE_MOVE = "Stage-Move"
 ACTION_ASI_SETUP_SCAN = "ASI-setupscan"
+ACTION_FLUIDICS = "Fluidics"
+ACTION_IMAGE_END = "Iterative-Image-End"
 
 # MDASequence metadata used only by Stage Explorer preview scans.  The OPM
 # engine consumes this before ordinary useq image events are delegated to the

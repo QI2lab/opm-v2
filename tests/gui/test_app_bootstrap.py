@@ -10,8 +10,10 @@ from unittest.mock import MagicMock, call, patch
 import numpy as np
 import pytest
 from pymmcore_gui import CoreAction, WidgetAction
-from pymmcore_gui._qt.QtCore import QEvent, QSignalBlocker, Qt
+from pymmcore_gui._qt.QtCore import QEvent, QSignalBlocker, Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import QApplication
+from pymmcore_plus.mda import MDAEngine
+from pymmcore_widgets import GroupPresetTableWidget
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
 from shapely.geometry import Point
 from tests._fixtures import (
@@ -303,10 +305,37 @@ def test_registered_extension_composes_gui_engine_and_hardware_instances(
         window.close()
 
 
+def test_core_cleanup_finishes_widget_deletion_before_disconnecting(
+    qtbot, demo_core, request
+):
+    """Discard a queued preset refresh when the test's closed widget is deleted."""
+    camera = demo_core.getCameraDevice()
+    demo_core.defineConfig("Cleanup", "first", camera, "Exposure", "10")
+    demo_core.defineConfig("Cleanup", "second", camera, "Exposure", "20")
+    widget = GroupPresetTableWidget(mmcore=demo_core)
+    # Retain the closed widget until Qt delivers its deferred deletion.
+    keep_alive = [widget]
+    widget.destroyed.connect(lambda: keep_alive.clear())
+
+    def queue_refresh():
+        widget.close()
+        widget.deleteLater()
+        QTimer.singleShot(0, widget._populate_table)
+
+    request.addfinalizer(queue_refresh)
+
+
+@pytest.mark.parametrize("replace_engine", [False, True])
 def test_window_close_releases_application_owned_resources(
-    demo_core, workspace_tmp_path, qtbot, offline_icons, opm_config_factory
+    demo_core,
+    workspace_tmp_path,
+    qtbot,
+    offline_icons,
+    opm_config_factory,
+    replace_engine,
 ) -> None:
     """Close writers, scratch data, and external hardware before hiding the GUI."""
+    expected_engine = demo_core.mda.engine
     config_path = opm_config_factory.write(
         opm_config_factory(
             mode="projection",
@@ -331,6 +360,9 @@ def test_window_close_releases_application_owned_resources(
     qtbot.addWidget(window)
     qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
     controller = window.opm_controller
+    if replace_engine:
+        expected_engine = MDAEngine(demo_core)
+        demo_core.register_mda_engine(expected_engine)
     scratch = _stage_explorer_scratch_output(controller)
     scratch_path = Path(scratch.root_path)
     scratch_temp = controller._stage_explorer_scratch_dirs[-1]
@@ -354,6 +386,7 @@ def test_window_close_releases_application_owned_resources(
         assert window.close()
 
     assert controller._shutdown_complete
+    assert demo_core.mda.engine is expected_engine
     assert not controller._stage_explorer_scratch_dirs
     assert scratch_path.parent.name == "shutdown_scratch"
     cleanup_scratch.assert_called_once_with()

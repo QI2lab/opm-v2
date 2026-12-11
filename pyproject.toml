@@ -12,7 +12,7 @@ sources = ["src"]
 # https://peps.python.org/pep-0621/
 [project]
 name = "opm-v2"
-version = "0.2.3"
+version = "0.4.2"
 description = "qi2lab-OPM control using pymmcore-gui"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -39,6 +39,7 @@ dependencies = [
     "pymmcore-plus[cli,simulate]",
     "pymmcore-widgets",
     "pycparser>=2.21",
+    "pyserial>=3.5",
     "pydaqmx; sys_platform == 'win32'",
     "pythonnet>=3.0.3; sys_platform == 'win32'",
     "scipy",
