@@ -71,6 +71,19 @@ exercises units, output state, and timing without loading vendor libraries.
 
 ## Automatic communication recovery
 
+Application startup resolves the simulation override before loading the pump.
+An explicit `simulate_hardware=False` takes precedence over a saved demo flag;
+saved preferences remain separate from the runtime configuration. Selecting the
+`Simulator` pump backend independently is still supported. At MDA dispatch, the
+Iterative tab contributes only its editable valve port and simulation setting,
+preserving current source routes and SDK configuration.
+
+The supervisor owns live pump status and error classification. The device retains
+its final status after shutdown, including recovery counters and failure details,
+and reports initialization errors when no supervisor could be created. Command
+and background-read failures use the same stop/report policy, including reporting
+an unconfirmed zero-pressure stop.
+
 The parent supervisor polls the worker even during idle or imaging, independently
 of GUI property reads. A worker crash, IPC deadline, known SDK communication
 error, or disappearance of the configured Windows COM port starts recovery.
@@ -226,6 +239,10 @@ not run, as requested.
 
 The integration validation passed 88 distinct cases across the selected launcher,
 flow-program, adapter recovery, GUI/MDA, and demo test files.
+
+The version 0.4.1 cleanup passed 129 focused cases, including simulation overrides,
+current source-route preservation, offline failure/recovery diagnostics, shared
+command/background-fault handling, and the existing imaging regressions.
 
 The application's real SDK loader was checked separately at zero pressure, with
 no native microscope devices loaded: COM3 initialized `Ready`/`Off`, the pressure
