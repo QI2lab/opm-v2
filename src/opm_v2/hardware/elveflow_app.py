@@ -16,11 +16,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def configured_elveflow(config: dict, *, simulate: bool = False) -> ElveflowConfig:
+def configured_elveflow(
+    config: dict, *, simulate: bool | None = None
+) -> ElveflowConfig:
     """Use explicit SDK settings, with a simulator for the complete demo mode."""
-    options = {"backend": "SDK", **fluidics_settings(config)["elveflow"]}
-    if simulate:
-        options["backend"] = "Simulator"
+    options = {
+        "backend": "SDK",
+        **fluidics_settings(config, simulate=simulate)["elveflow"],
+    }
     return ElveflowConfig(**options)
 
 
@@ -58,12 +61,12 @@ def load_elveflow(
     *,
     stop_requested: Callable[[], bool],
     fault_callback: Callable[[str], None],
-    simulate: bool = False,
+    simulate: bool | None = None,
 ) -> ElveflowOB1:
     """Initialize one explicitly configured pump at zero, cleaning up on failure."""
     if not isinstance(core, UniMMCore):
         raise TypeError("The SDK fluidics device requires UniMMCore")
-    settings = fluidics_settings(config)
+    settings = fluidics_settings(config, simulate=simulate)
     sdk = configured_elveflow(config, simulate=simulate)
     label = settings["pump_device"]
     for device in core.getLoadedDevices():

@@ -161,6 +161,68 @@ def test_initial_labeling_then_two_saved_rounds(
         controller.mmc.mda.events.eventStarted.disconnect(started.append)
 
 
+def test_dispatch_preserves_current_hardware_settings_and_valve_edits(
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+    monkeypatch,
+):
+    from opm_v2.hardware.HamiltonMVP import HamiltonMVP
+
+    controller, _ = mock_app(opm_config_factory(mode="projection"))
+    mock_microscope(controller)
+    widget = controller.iterative_widget
+    # Change the current settings after the iterative tab has been constructed.
+    current = controller.opm_settings_widget.config["Fluidics"]
+    current["elveflow"]["flow_limit_ul_min"] = 500
+    current["source_routes"] = {"B01": [3, 0]}
+    widget.valve_port.setText("selected-valve-port")
+    widget.simulate_valves.setChecked(True)
+    moves = []
+    original_move = HamiltonMVP.changePort
+
+    def move(valve, valve_id, port_id, **kwargs):
+        moves.append((valve_id, port_id))
+        return original_move(valve, valve_id, port_id, **kwargs)
+
+    monkeypatch.setattr(HamiltonMVP, "changePort", move)
+    load_program(widget, workspace_tmp_path, "1,B01,0.0001,50\n1,SETUP,0,0\n")
+    with wait_for_acquisition(controller, qtbot):
+        qtbot.mouseClick(widget.label_button, Qt.MouseButton.LeftButton)
+    selected = controller.opm_engine._config["Fluidics"]
+    assert moves == [(0, 3), (1, 0)]
+    assert selected["elveflow"]["flow_limit_ul_min"] == 500
+    assert selected["source_routes"] == {"B01": [3, 0]}
+    assert (
+        selected["simulate_valves"]
+        and selected["valve_com_port"] == "selected-valve-port"
+    )
+
+
+def test_dispatch_uses_runtime_mode_without_overwriting_saved_preference(
+    mock_app,
+    mock_microscope,
+    opm_config_factory,
+    qtbot,
+    workspace_tmp_path,
+):
+    controller, path = mock_app(opm_config_factory(mode="projection"))
+    mock_microscope(controller)
+    assert controller.simulate_hardware is False
+    controller.opm_settings_widget.config["OPM"]["simulate_hardware"] = True
+    widget = controller.iterative_widget
+    widget.simulate_valves.setChecked(False)
+    widget.valve_port.setText("not-opened-for-pause")
+    load_program(widget, workspace_tmp_path, "1,PAUSE,0.0001,0\n1,SETUP,0,0\n")
+    with wait_for_acquisition(controller, qtbot):
+        qtbot.mouseClick(widget.label_button, Qt.MouseButton.LeftButton)
+    assert controller.opm_engine._config["OPM"]["simulate_hardware"] is False
+    assert controller.opm_engine._config["Fluidics"]["simulate_valves"] is False
+    assert json.loads(path.read_text())["OPM"]["simulate_hardware"] is True
+
+
 def test_gui_uses_fractional_flow_and_recovery_preserves_the_same_route(
     mock_app,
     mock_microscope,

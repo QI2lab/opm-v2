@@ -1138,6 +1138,7 @@ class OPMAppController:
             if simulate_hardware is None
             else bool(simulate_hardware)
         )
+        self.config.setdefault("OPM", {})["simulate_hardware"] = self.simulate_hardware
         self._demo_config_dir: TemporaryDirectory | None = None
         self._simulation: SimulatedMicroscope | None = None
 
@@ -1268,18 +1269,14 @@ class OPMAppController:
         if fluidics_settings(self.config)["enabled"]:
             if not isinstance(core, UniMMCore):
                 raise TypeError("SDK fluidics requires a UniMMCore instance")
+            pump_config = configured_elveflow(self.config)
             if isinstance(core, OPMCore):
                 core.config_validator = partial(
                     check_native_pump_config,
-                    config=configured_elveflow(
-                        self.config, simulate=self.simulate_hardware
-                    ),
+                    config=pump_config,
                 )
-            if mm_config is not False:
-                check_native_pump_config(
-                    mm_config,
-                    configured_elveflow(self.config, simulate=self.simulate_hardware),
-                )
+            elif mm_config is not False:
+                check_native_pump_config(mm_config, pump_config)
         self.win = create_mmgui(
             mm_config=mm_config,
             mmcore=core,
@@ -1337,7 +1334,6 @@ class OPMAppController:
             self.config,
             stop_requested=self._pump_stop_requested,
             fault_callback=self._on_pump_fault,
-            simulate=self.simulate_hardware,
         )
 
     def _reload_fluidics(self) -> None:
@@ -2255,6 +2251,7 @@ class OPMAppController:
             or old_acq["DAQ"]["laser_blanking"] != new_acq["DAQ"]["laser_blanking"]
         )
         self.config_store.replace(config)
+        self.config["OPM"]["simulate_hardware"] = self.simulate_hardware
         if (
             self.opm_engine is not None
             and not self._acquisition_is_running()
@@ -2534,8 +2531,12 @@ class OPMAppController:
             return
         handler = None
         try:
-            config = self.opm_settings_widget.acquisition_snapshot()
-            config["Fluidics"] = widget.hardware_snapshot()
+            self.update_config_snapshot(self.opm_settings_widget.acquisition_snapshot())
+            config = deepcopy(self.config)
+            config["Fluidics"] = {
+                **fluidics_settings(config),
+                **widget.hardware_snapshot(),
+            }
             validator = FluidicsController(
                 self.mmc, fluidics_settings(config), stop_requested=lambda: False
             )

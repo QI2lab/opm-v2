@@ -47,7 +47,7 @@ class IterativeExperimentsWidget(QWidget):
         self.cursor = 0
         self._busy = False
         self._interrupted = False
-        self._settings = fluidics_settings(config)
+        settings = fluidics_settings(config)
         self.load_button = QPushButton("Load fluidics CSV…")
         self.load_button.clicked.connect(self._choose_program)
         self.path_label = QLabel("No program loaded")
@@ -60,10 +60,10 @@ class IterativeExperimentsWidget(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.simulate_valves = QCheckBox("Simulate Hamilton MVP valves (two units)")
-        self.simulate_valves.setChecked(self._settings["simulate_valves"])
-        self.valve_port = QLineEdit(self._settings["valve_com_port"])
+        self.simulate_valves.setChecked(settings["simulate_valves"])
+        self.valve_port = QLineEdit(settings["valve_com_port"])
         self.valve_port.setPlaceholderText("Required when using real valves")
-        self.pump_device = QLineEdit(self._settings["pump_device"])
+        self.pump_device = QLineEdit(settings["pump_device"])
         self.pump_device.setReadOnly(True)
         self.pump_status_label = QLabel("Pump: waiting for initialization")
         self.pump_status_label.setWordWrap(True)
@@ -139,10 +139,8 @@ class IterativeExperimentsWidget(QWidget):
         self.reset_program()
 
     def hardware_snapshot(self) -> dict:
-        """Return the session's independently selected pump and valve settings."""
+        """Return only the valve settings editable in this tab."""
         return {
-            **self._settings,
-            "pump_device": self.pump_device.text().strip(),
             "valve_com_port": self.valve_port.text().strip(),
             "simulate_valves": self.simulate_valves.isChecked(),
         }

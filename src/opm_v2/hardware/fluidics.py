@@ -30,7 +30,7 @@ def default_source_routes() -> dict[str, list[int]]:
     }
 
 
-def fluidics_settings(config: dict) -> dict:
+def fluidics_settings(config: dict, *, simulate: bool | None = None) -> dict:
     """Resolve flow control and valve simulation without opening devices."""
     settings = {
         "pump_device": "Elveflow",
@@ -46,7 +46,9 @@ def fluidics_settings(config: dict) -> dict:
         "source_routes": default_source_routes(),
         **deepcopy(config.get("Fluidics", {})),
     }
-    if config.get("OPM", {}).get("simulate_hardware", False):
+    if simulate is None:
+        simulate = bool(config.get("OPM", {}).get("simulate_hardware", False))
+    if simulate:
         settings["simulate_valves"] = True
         settings["elveflow"]["backend"] = "Simulator"
     return settings
@@ -68,7 +70,6 @@ class FluidicsController:
         self.stop_requested = stop_requested
         self.valves: HamiltonMVP | None = None
         self.flow_ul_min = 0.0
-        self.flow_history: list[float] = []
         self._pump_used = False
         self._has_recovery_status: bool | None = None
 
@@ -136,7 +137,6 @@ class FluidicsController:
         )
         self.mmc.waitForDevice(self.settings["pump_device"])
         self.flow_ul_min = float(flow_ul_min)
-        self.flow_history.append(self.flow_ul_min)
 
     def _pump_health(self, *, probe: bool = False) -> tuple[str, float]:
         device = self.settings["pump_device"]

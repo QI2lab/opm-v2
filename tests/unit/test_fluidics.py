@@ -134,15 +134,20 @@ def test_native_cancel_during_flow_zeros_pressure_promptly():
 
 
 def test_rejected_valve_move_never_applies_pressure(monkeypatch):
+    core = MagicMock()
     controller = FluidicsController(
-        MagicMock(),
+        core,
         fluidics_settings({"Fluidics": {"elveflow": {"backend": "Simulator"}}}),
         stop_requested=lambda: False,
     )
     monkeypatch.setattr(HamiltonMVP, "changePort", lambda *args, **kwargs: False)
     with pytest.raises(RuntimeError, match="rejected"):
         controller.execute(FluidicsStep(1, "B01", 1, 100))
-    assert set(controller.flow_history) == {0}
+    assert core.setProperty.call_args_list
+    assert all(
+        item.args == ("Elveflow", "PressureSetpoint0", 0)
+        for item in core.setProperty.call_args_list
+    )
     controller.close()
 
 
@@ -249,7 +254,15 @@ def test_recovery_pauses_remaining_step_time_and_keeps_the_same_valve(monkeypatc
     controller.execute(FluidicsStep(1, "B15", 1 / 60, 20))
     assert clock.now == pytest.approx(1.5, abs=0.002)
     assert moves == [(0, 0), (1, 7)]
-    assert controller.flow_history == [0, 20, 0]
+    assert [
+        item
+        for item in core.setProperty.call_args_list
+        if item.args[1] != "CheckConnection"
+    ] == [
+        call("Elveflow", "PressureSetpoint0", 0),
+        call("Elveflow", "FlowRateSetpoint0", 20),
+        call("Elveflow", "PressureSetpoint0", 0),
+    ]
     assert core.setProperty.call_args_list[-1] == call(
         "Elveflow", "PressureSetpoint0", 0
     )
