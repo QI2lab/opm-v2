@@ -253,7 +253,6 @@ def test_gui_uses_fractional_flow_and_recovery_preserves_the_same_route(
     controller, _ = mock_app(config)
     mock_microscope(controller)
     pump = controller.elveflow_device
-    assert pump.flow_only
     with pytest.raises((ValueError, RuntimeError)):
         controller.mmc.setProperty("Elveflow", "PressureSetpoint0", 1)
     assert pump.status_snapshot()["mode"] == "Off"

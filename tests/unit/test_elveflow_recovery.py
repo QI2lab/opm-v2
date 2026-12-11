@@ -45,12 +45,12 @@ class Client:
             raise failure
         if operation == "flow":
             self.session.set_flow(value)
-        elif operation == "pressure":
-            self.session.set_pressure(value)
         elif operation == "gains":
             self.session.set_gains(*value)
         elif operation == "stop":
             self.session.stop()
+        elif operation != "snapshot":
+            raise ElveflowError(f"Unknown operation: {operation}")
         if failure:
             raise failure
         return _sample(self.session, self.config, "")
@@ -113,13 +113,13 @@ def test_uncertain_command_reconnects_at_zero_then_restores_exact_target(rig):
     assert factory.configs[-1].gain_p == factory.configs[-1].gain_i == 0.01
 
 
-def test_pressure_mode_and_updated_gains_survive_reconnect(rig):
+def test_flow_target_and_updated_gains_survive_reconnect(rig):
     device, factory = rig
     device.request("gains", (0.02, 0.03))
-    device.request("pressure", 24.5)
+    device.request("flow", 50.25)
     factory.clients[0].failure = ElveflowConnectionError("Lost connection")
     result = device.check()
-    assert result["mode"] == "Pressure" and result["pressure_target_mbar"] == 24.5
+    assert result["mode"] == "Flow" and result["flow_target_ul_min"] == 50.25
     assert factory.configs[-1].gain_p == 0.02
     assert factory.configs[-1].gain_i == 0.03
 
@@ -130,7 +130,7 @@ def test_idle_recovery_does_not_start_output_or_pause_incubation(rig):
     result = device.check()
     assert result["mode"] == "Off" and result["recovery_count"] == 1
     assert result["recovery_pause_s"] == 0
-    assert not any(call[1] in {"pressure", "flow"} for call in factory.calls)
+    assert not any(call[1] == "flow" for call in factory.calls)
 
 
 def test_stop_during_reinitialization_revokes_pending_resume(rig):
@@ -151,7 +151,7 @@ def test_stop_during_reinitialization_revokes_pending_resume(rig):
     assert factory.entered.wait(2)
     stop = Thread(target=request, args=("stop",))
     stop.start()
-    eventually(lambda: device._desired[0] == "stop")
+    eventually(lambda: device._desired_flow == 0)
     factory.release.set()
     recovery.join(2)
     stop.join(2)
@@ -186,7 +186,7 @@ def test_stop_during_resume_requires_compensating_zero_before_ready(rig):
     assert entered.wait(2)
     stop = Thread(target=device.request, args=("stop",))
     stop.start()
-    eventually(lambda: device._desired[0] == "stop")
+    eventually(lambda: device._desired_flow == 0)
     release.set()
     recovery.join(2)
     stop.join(2)
@@ -208,7 +208,7 @@ def test_retry_budget_exhaustion_latches_and_never_restarts(rig):
     assert status["output_state"] == "Unknown"
     with pytest.raises(ElveflowError):
         device.request("flow", 50)
-    assert device._desired[0] == "stop"
+    assert device._desired_flow == 0
 
 
 def test_repeated_short_recoveries_open_circuit(rig):
@@ -345,7 +345,7 @@ def test_cancelled_request_does_not_become_a_false_offline_fault(rig):
     device = ElveflowOB1()
     device._client = supervisor
     with pytest.raises(ElveflowError, match="cancelled"):
-        device._set_output("flow", 50)
+        device._set_flow(50)
     device.shutdown()
     status = device.status_snapshot()
     assert status["connection_state"] == "Disconnected" and status["mode"] == "Off"

@@ -84,7 +84,6 @@ def load_elveflow(
         sdk,
         stop_requested=stop_requested,
         fault_callback=fault_callback,
-        flow_only=True,
     )
     core.loadPyDevice(label, pump)
     try:

@@ -134,7 +134,6 @@ class SDKSession:
         self._last_port_check = -math.inf
         self.identifier = ct.c_int32(-1)
         self.mode = "Off"
-        self.pressure_target = 0.0
         self.flow_target = 0.0
         self.pid_configured = False
         self._directories: list[Any] = []
@@ -274,15 +273,7 @@ class SDKSession:
             raise ElveflowSafetyError(
                 f"Zero-pressure readback not confirmed: {pressure} mbar"
             )
-        self.mode, self.pressure_target, self.flow_target = "Off", 0.0, 0.0
-
-    def set_pressure(self, pressure_mbar: float) -> None:
-        """Set pressure in mbar, with zero stopping either control mode."""
-        value = bounded(pressure_mbar, self.config.pressure_limit_mbar, "Pressure")
-        self.stop()
-        if value:
-            self._call("OB1_Set_Press", self.identifier, 1, value)
-            self.mode, self.pressure_target = "Pressure", value
+        self.mode, self.flow_target = "Off", 0.0
 
     def set_flow(self, flow_ul_min: float) -> None:
         """Request flow in uL/min directly; never convert the target to mL/min."""
@@ -358,7 +349,7 @@ class SimulatedSession:
     def __init__(self, config: ElveflowConfig) -> None:
         self.config = config
         self.mode = "Off"
-        self.pressure_target = self.flow_target = 0.0
+        self.flow_target = 0.0
         self._flow = 0.0
         self._last = monotonic()
 
@@ -367,16 +358,9 @@ class SimulatedSession:
         self.stop()
 
     def stop(self) -> None:
-        """Stop both simulated outputs."""
+        """Stop simulated flow and release pressure."""
         self.mode = "Off"
-        self.pressure_target = self.flow_target = self._flow = 0.0
-
-    def set_pressure(self, pressure_mbar: float) -> None:
-        """Apply simulated pressure in mbar."""
-        value = bounded(pressure_mbar, self.config.pressure_limit_mbar, "Pressure")
-        self.stop()
-        if value:
-            self.mode, self.pressure_target = "Pressure", value
+        self.flow_target = self._flow = 0.0
 
     def set_flow(self, flow_ul_min: float) -> None:
         """Apply a simulated flow target in uL/min."""
@@ -394,11 +378,11 @@ class SimulatedSession:
     def read(self) -> tuple[float, float]:
         """Return a first-order simulated response in explicit physical units."""
         now = monotonic()
-        target = self.flow_target if self.mode == "Flow" else 10 * self.pressure_target
-        self._flow += (target - self._flow) * (1 - math.exp(-(now - self._last)))
+        self._flow += (self.flow_target - self._flow) * (
+            1 - math.exp(-(now - self._last))
+        )
         self._last = now
-        pressure = self._flow / 10 if self.mode == "Flow" else self.pressure_target
-        return pressure, self._flow
+        return self._flow / 10, self._flow
 
     def close(self) -> None:
         """Close stopped."""
@@ -420,7 +404,6 @@ def _sample(session: Any, config: ElveflowConfig, fault: str) -> dict:
     return {
         "pressure_mbar": pressure,
         "flow_ul_min": flow,
-        "pressure_target_mbar": session.pressure_target,
         "flow_target_ul_min": session.flow_target,
         "mode": "Fault" if fault else session.mode,
         "fault": fault,
@@ -468,9 +451,7 @@ def _worker(connection: Connection, config: ElveflowConfig) -> None:
                         continue
                     if fault and operation not in {"stop", "snapshot"}:
                         raise ElveflowError(fault)
-                    if operation == "pressure":
-                        session.set_pressure(value)
-                    elif operation == "flow":
+                    if operation == "flow":
                         session.set_flow(value)
                     elif operation == "gains":
                         session.set_gains(*value)

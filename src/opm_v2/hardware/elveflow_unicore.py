@@ -1,4 +1,4 @@
-"""Expose an Elveflow OB1 pressure/flow session as a UniMMCore device."""
+"""Expose Elveflow OB1 flow control as a UniMMCore device."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class ElveflowOB1(GenericDevice):
     """Control SDK channel 1 through properties ending in 0.
 
     Flow values use uL/min and pressure values use mbar. A zero pressure or flow
-    request disables SDK feedback and applies zero pressure in either mode.
+    request disables SDK feedback and applies zero pressure.
     The default backend is simulated; real SDK use must be selected explicitly.
     """
 
@@ -34,18 +34,15 @@ class ElveflowOB1(GenericDevice):
         *,
         stop_requested: Callable[[], bool] | None = None,
         fault_callback: Callable[[str], None] | None = None,
-        flow_only: bool = False,
     ) -> None:
         super().__init__()
         self.config = config or ElveflowConfig()
         self.stop_requested = stop_requested
         self.fault_callback = fault_callback
-        self.flow_only = flow_only
         self._client: ElveflowSupervisor | None = None
         self._offline_snapshot: dict = {
             "pressure_mbar": 0.0,
             "flow_ul_min": 0.0,
-            "pressure_target_mbar": 0.0,
             "flow_target_ul_min": 0.0,
             "mode": "Off",
             "fault": "",
@@ -96,25 +93,21 @@ class ElveflowOB1(GenericDevice):
                 getter=lambda device, key=field: getattr(device.config, key),
                 setter=lambda device, value, key=field: device._set_gain(key, value),
             )
-        for prop, operation, target in (
-            ("PressureSetpoint0", "pressure", "pressure_target_mbar"),
-            ("FlowRateSetpoint0", "flow", "flow_target_ul_min"),
-        ):
-            self.register_property(
-                prop,
-                default_value=0.0,
-                property_type=float,
-                limits=(
-                    0.0,
-                    self.config.flow_limit_ul_min
-                    if operation == "flow"
-                    else (0.0 if self.flow_only else self.config.pressure_limit_mbar),
-                ),
-                getter=lambda device, key=target: device._snapshot()[key],
-                setter=lambda device, value, action=operation: device._set_output(
-                    action, value
-                ),
-            )
+        self.register_property(
+            "PressureSetpoint0",
+            default_value=0.0,
+            property_type=float,
+            limits=(0.0, 0.0),
+            setter=lambda device, value: device._stop(value),
+        )
+        self.register_property(
+            "FlowRateSetpoint0",
+            default_value=0.0,
+            property_type=float,
+            limits=(0.0, self.config.flow_limit_ul_min),
+            getter=lambda device: device._snapshot()["flow_target_ul_min"],
+            setter=lambda device, value: device._set_flow(value),
+        )
         for prop, field, kind in (
             ("RegulatorValue0", "pressure_mbar", float),
             ("SensorValue0", "flow_ul_min", float),
@@ -178,18 +171,8 @@ class ElveflowOB1(GenericDevice):
         if self._client is not None:
             raise ElveflowError("Configuration changes require unloading the device")
         self.config = replace(self.config, **{field: value})
-        if field in {"pressure_limit_mbar", "flow_limit_ul_min"}:
-            prop = (
-                "PressureSetpoint0"
-                if field == "pressure_limit_mbar"
-                else "FlowRateSetpoint0"
-            )
-            upper = (
-                0.0
-                if field == "pressure_limit_mbar" and self.flow_only
-                else float(value)
-            )
-            self.get_property_info(prop).limits = (0.0, upper)
+        if field == "flow_limit_ul_min":
+            self.get_property_info("FlowRateSetpoint0").limits = (0.0, float(value))
 
     def initialize(self) -> None:
         """Start one isolated SDK worker in stopped mode."""
@@ -232,23 +215,16 @@ class ElveflowOB1(GenericDevice):
     def _connection_state(self) -> str:
         return self._snapshot()["connection_state"]
 
-    def _set_output(self, operation: str, value: float) -> None:
-        if self.flow_only and operation == "pressure" and float(value) != 0:
-            raise ValueError(
-                "This pump is configured for flow control; pressure is only used to stop"
-            )
-        maximum = (
-            self.config.flow_limit_ul_min
-            if operation == "flow"
-            else self.config.pressure_limit_mbar
-        )
-        value = bounded(
-            value, maximum, "Flow in uL/min" if operation == "flow" else "Pressure"
-        )
-        if value == 0:
-            self._request("stop")
+    def _stop(self, value: float) -> None:
+        bounded(value, 0.0, "Pressure (stop only)")
+        self._request("stop")
+
+    def _set_flow(self, value: float) -> None:
+        value = bounded(value, self.config.flow_limit_ul_min, "Flow in uL/min")
+        if value:
+            self._request("flow", value)
         else:
-            self._request(operation, value)
+            self._request("stop")
 
     def _set_gain(self, field: str, value: float) -> None:
         value = bounded(value, 1000, "PI gain")

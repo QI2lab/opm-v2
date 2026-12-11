@@ -51,7 +51,7 @@ class ElveflowSupervisor:
         self._closing = threading.Event()
         self._client: ElveflowClient | None = None
         self._state = "Starting"
-        self._desired: tuple[str, Any] = ("stop", None)
+        self._desired_flow = 0.0
         self._intent = 0
         self._last: dict = {}
         self._last_good = monotonic()
@@ -173,14 +173,14 @@ class ElveflowSupervisor:
             cancelled = True
         if cancelled:
             with self._state_lock:
-                if self._desired[0] != "stop":
-                    self._desired = ("stop", None)
+                if self._desired_flow:
+                    self._desired_flow = 0.0
                     self._intent += 1
         return cancelled
 
     def _latch(self, reason: str) -> None:
         with self._state_lock:
-            self._desired = ("stop", None)
+            self._desired_flow = 0.0
             self._intent += 1
             self._state = "Fault"
             self._last_failure = reason
@@ -220,7 +220,7 @@ class ElveflowSupervisor:
             self._errors += 1
             self._last_failure = str(error)
             self._output_state = "Unknown"
-            if self._desired[0] != "stop":
+            if self._desired_flow:
                 # Include the failed request's detection/deadline interval.
                 self._pause_started = self._last_good
             while self._incidents and (
@@ -228,7 +228,11 @@ class ElveflowSupervisor:
             ):
                 self._incidents.popleft()
             self._incidents.append(began)
-        self._journal("recovery_started", reason=str(error), desired=self._desired)
+        self._journal(
+            "recovery_started",
+            reason=str(error),
+            desired_flow_ul_min=self._desired_flow,
+        )
         self._discard_client()
         if not self.config.auto_reconnect or (
             len(self._incidents) > self.config.recovery_incident_limit
@@ -265,12 +269,12 @@ class ElveflowSupervisor:
                     self._journal("reconnected_at_zero")
                     self._revoke_if_cancelled()
                     with self._state_lock:
-                        operation, value = self._desired
+                        flow = self._desired_flow
                         intent = self._intent
                     if self._closing.is_set():
                         break
-                    if operation != "stop":
-                        self._exchange(operation, value)
+                    if flow:
+                        self._exchange("flow", flow)
                     # STOP can arrive while the vendor is acknowledging resume.
                     # Confirm it before declaring the session recovered.
                     self._revoke_if_cancelled()
@@ -285,7 +289,7 @@ class ElveflowSupervisor:
                     self._journal(
                         "recovered",
                         duration_s=monotonic() - began,
-                        resumed=operation != "stop" and not revoked,
+                        resumed=bool(flow) and not revoked,
                         active_pause_s=self._pause_total,
                     )
                     return
@@ -304,18 +308,18 @@ class ElveflowSupervisor:
 
     def request(self, operation: str, value: Any = None) -> dict:
         """Acknowledge a command, including bounded recovery when necessary."""
-        if self._revoke_if_cancelled() and operation in {"flow", "pressure"}:
+        if self._revoke_if_cancelled() and operation == "flow":
             raise ElveflowError("Experiment cancelled before starting output")
         with self._state_lock:
             if self._closing.is_set():
                 raise ElveflowError("The Elveflow supervisor is closed")
-            if operation in {"pressure", "flow"}:
+            if operation == "flow":
                 if self._state != "Ready":
                     raise ElveflowError("Nonzero output requires a ready session")
-                self._desired = (operation, value)
+                self._desired_flow = float(value)
                 self._intent += 1
             elif operation == "stop":
-                self._desired = ("stop", None)
+                self._desired_flow = 0.0
                 self._intent += 1
             intent = self._intent
         with self._io_lock:
@@ -330,11 +334,11 @@ class ElveflowSupervisor:
                         self._output_state = "Off"
                     return self.snapshot()
                 raise ElveflowError(self._last_failure)
-            if operation in {"pressure", "flow"} and intent != self._intent:
+            if operation == "flow" and intent != self._intent:
                 raise ElveflowError("Output request superseded by STOP")
             try:
                 self._exchange(operation, value)
-                if self._revoke_if_cancelled() and operation in {"flow", "pressure"}:
+                if self._revoke_if_cancelled() and operation == "flow":
                     self._exchange("stop")
             except ElveflowConnectionError as error:
                 self._recover(error)
@@ -375,7 +379,7 @@ class ElveflowSupervisor:
         with self._state_lock:
             if self._closing.is_set():
                 return
-            self._desired = ("stop", None)
+            self._desired_flow = 0.0
             self._intent += 1
             self._closing.set()
         try:
@@ -387,7 +391,6 @@ class ElveflowSupervisor:
                     self._finish_pause()
                     self._last.update(
                         mode="Off",
-                        pressure_target_mbar=0.0,
                         flow_target_ul_min=0.0,
                     )
                     self._state, self._output_state = "Disconnected", "Off"

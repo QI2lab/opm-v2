@@ -91,11 +91,11 @@ def test_feedback_enabled_before_setting_sensor_target(session):
     assert params[-1][1:] == (1, 1, 0.01, 0.01)
 
 
-def test_zero_pressure_disables_flow_feedback_first(session):
+def test_stop_disables_flow_feedback_before_applying_zero_pressure(session):
     device, sdk = session
     device.set_flow(50)
     sdk.calls.clear()
-    device.set_pressure(0)
+    device.stop()
     assert [name for name, _ in sdk.calls[:2]] == [
         "PID_Set_Running_Remote",
         "OB1_Set_Press",
@@ -131,13 +131,6 @@ def test_invalid_flow_never_reaches_sdk(session, value):
     device, sdk = session
     with pytest.raises(ValueError):
         device.set_flow(value)
-    assert sdk.calls == []
-
-
-def test_pressure_limit_rejected_before_sdk_call(session):
-    device, sdk = session
-    with pytest.raises(ValueError):
-        device.set_pressure(101)
     assert sdk.calls == []
 
 

@@ -7,7 +7,7 @@ application integration and qualification work. See the
 
 ## Objective and existing integration
 
-Expose pressure control, SDK flow feedback, and device status as properties of
+Expose SDK flow feedback, a zero-pressure stop, and device status as properties of
 one Python `GenericDevice` in the repository's existing `UniMMCore` dependency.
 Keep the current device label, `Elveflow`, and `PressureSetpoint0` interface.
 The OB1 and its attached sensor share one SDK session and one COM3 owner.
@@ -129,10 +129,10 @@ channel `1`. Register additional channel properties only for configured pairs.
 | Sensor type, communication, calibration, resolution, channel | Pre-init | Explicit sensor configuration checked during initialization |
 | Regulator channel and operating limits | Pre-init | Owned channel, pressure limits, and allowed flow range |
 | `PollIntervalMs`, `CommandTimeoutMs`, `InitializationTimeoutMs` | Pre-init | Bounded communication/supervision settings |
-| `PressureSetpoint0` | Read/write float, mbar | Positive value enters pressure mode; zero always disables feedback and stops output |
+| `PressureSetpoint0` | Read/write float, mbar | Accepts only zero, which disables feedback and stops output |
 | `FlowRateSetpoint0` | Read/write float, µL/min | Positive value enters SDK flow mode; zero performs the same stop sequence |
 | `PIGainP0`, `PIGainI0` | Read/write float | Defaults P = 0.01, I = 0.01; finite, nonnegative gains; changes allowed while stopped |
-| `ControlMode0` | Read-only | `Off`, `Pressure`, `Flow`, or `Fault` |
+| `ControlMode0` | Read-only | `Off`, `Flow`, `Recovering`, or `Fault` |
 | `FeedbackEnabled0` | Read-only | Last acknowledged feedback state, including an unknown state after lost communication |
 | `RegulatorValue0`, `SensorValue0` | Read-only float | Pressure and configured sensor readback; explicit units |
 | `ConnectionState`, `LastError`, `LastSDKErrorCode` | Read-only | Session state and preserved failure details |
@@ -161,16 +161,16 @@ pressure acknowledged. Nonzero output requires a subsequent property write.
 Do not calibrate regulators, zero flow sensors, or load historical output targets
 as part of initialization or recovery.
 
-Every stop, pressure-mode transition, and shutdown uses this order:
+Every stop and shutdown uses this order:
 
 1. Disable SDK feedback.
 2. Apply zero pressure to the owned regulator.
 3. Check return codes and readback when available; preserve each failure.
 
 Attempt the zero-pressure call even if disabling feedback fails, but do not claim
-the instrument is stopped when the loop could still be active. A successful
-pressure command can leave feedback off and then apply the requested pressure.
-Changing directly between pressure and flow modes first passes through `Off`.
+the instrument is stopped when the loop could still be active. Flow startup
+first passes through `Off`. Positive-pressure control is not exposed by the
+adapter or worker; pressure readback and software limits remain active.
 
 Flow startup must follow verified v3.10.03 feedback semantics. The vendor example
 starts feedback before calling `OB1_Set_Sens`. Verify that a newly configured

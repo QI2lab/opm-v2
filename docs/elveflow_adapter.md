@@ -35,7 +35,7 @@ instrument initialization.
 | `PressureLimitMbar`, `FlowLimitULMin` | Pre-init software stop thresholds and setpoint limits |
 | `PIGainP0`, `PIGainI0` | Gains, changeable while stopped |
 | `FlowRateSetpoint0` | Flow target in µL/min; zero stops output |
-| `PressureSetpoint0` | Zero stops either mode; the application rejects nonzero pressure writes |
+| `PressureSetpoint0` | Zero disables feedback and stops flow; nonzero pressure writes are rejected |
 | `RegulatorValue0`, `SensorValue0` | Pressure in mbar and flow in µL/min |
 | `FlowUnits`, `PressureUnits`, `SensorFullScaleULMin` | Read-only units and rated sensor range |
 | `ControlMode0`, `ConnectionState`, `LastError` | Output mode, initialization/session status, and latched fault |
@@ -111,9 +111,7 @@ the Python device's `stop_requested` callback to the application's independent
 cancellation flag, including both native MDA cancellation and OPM safe STOP:
 
 ```python
-device = ElveflowOB1(
-    config, stop_requested=engine._fluidics_stop_requested, flow_only=True
-)
+device = ElveflowOB1(config, stop_requested=engine._fluidics_stop_requested)
 ```
 
 The callback must read cancellation state without calling a device property.

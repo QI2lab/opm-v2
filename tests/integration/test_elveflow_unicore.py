@@ -61,6 +61,16 @@ def test_units_and_fractional_targets_are_exposed_through_core(core):
     assert float(core.getProperty("Elveflow", "LastSDKReadAgeMs")) >= 0
 
 
+def test_standalone_adapter_rejects_pressure_control_and_retains_zero_stop(core):
+    core.setProperty("Elveflow", "FlowRateSetpoint0", 50)
+    with pytest.raises((ValueError, RuntimeError)):
+        core.setProperty("Elveflow", "PressureSetpoint0", 1)
+    assert core.getProperty("Elveflow", "ControlMode0") == "Flow"
+    assert float(core.getProperty("Elveflow", "FlowRateSetpoint0")) == 50
+    core.setProperty("Elveflow", "PressureSetpoint0", 0)
+    assert core.getProperty("Elveflow", "ControlMode0") == "Off"
+
+
 def test_app_loader_cleans_up_a_failed_initialization(monkeypatch):
     from opm_v2.hardware.elveflow_sdk import ElveflowError
 
