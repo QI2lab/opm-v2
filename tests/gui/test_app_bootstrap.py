@@ -12,6 +12,7 @@ import pytest
 from pymmcore_gui import CoreAction, WidgetAction
 from pymmcore_gui._qt.QtCore import QEvent, QSignalBlocker, Qt
 from pymmcore_gui._qt.QtWidgets import QApplication
+from pymmcore_plus.mda import MDAEngine
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
 from shapely.geometry import Point
 from tests._fixtures import (
@@ -303,10 +304,17 @@ def test_registered_extension_composes_gui_engine_and_hardware_instances(
         window.close()
 
 
+@pytest.mark.parametrize("replace_engine", [False, True])
 def test_window_close_releases_application_owned_resources(
-    demo_core, workspace_tmp_path, qtbot, offline_icons, opm_config_factory
+    demo_core,
+    workspace_tmp_path,
+    qtbot,
+    offline_icons,
+    opm_config_factory,
+    replace_engine,
 ) -> None:
     """Close writers, scratch data, and external hardware before hiding the GUI."""
+    expected_engine = demo_core.mda.engine
     config_path = opm_config_factory.write(
         opm_config_factory(
             mode="projection",
@@ -331,6 +339,9 @@ def test_window_close_releases_application_owned_resources(
     qtbot.addWidget(window)
     qtbot.waitUntil(lambda: window.opm_controller.bootstrap_complete, timeout=5000)
     controller = window.opm_controller
+    if replace_engine:
+        expected_engine = MDAEngine(demo_core)
+        demo_core.register_mda_engine(expected_engine)
     scratch = _stage_explorer_scratch_output(controller)
     scratch_path = Path(scratch.root_path)
     scratch_temp = controller._stage_explorer_scratch_dirs[-1]
@@ -354,6 +365,7 @@ def test_window_close_releases_application_owned_resources(
         assert window.close()
 
     assert controller._shutdown_complete
+    assert demo_core.mda.engine is expected_engine
     assert not controller._stage_explorer_scratch_dirs
     assert scratch_path.parent.name == "shutdown_scratch"
     cleanup_scratch.assert_called_once_with()

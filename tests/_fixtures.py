@@ -7,7 +7,7 @@ import json
 import os
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -754,7 +754,14 @@ def demo_core() -> Iterator[CMMCorePlus]:
             core.waitForSystem()
         except Exception:
             pass
-        core.unloadAllDevices()
+        try:
+            core.unloadAllDevices()
+        finally:
+            # Qt/Python listeners can keep the native core and its buffers alive
+            # after the test's widgets close.
+            for events in (core.events, core.mda.events):
+                with suppress(TypeError):
+                    events.disconnect()
 
 
 @pytest.fixture

@@ -27,7 +27,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakMethod
 
 import numpy as np
 import useq
@@ -1151,6 +1151,7 @@ class OPMAppController:
         self.opm_nidaq = None
         self.opm_picard_shutter = None
         self.opm_engine = None
+        self._previous_mda_engine = None
         self.elveflow_device = None
         self._pump_fault_reason = ""
         self.data_handler = None
@@ -1221,12 +1222,21 @@ class OPMAppController:
             self._simulation.configure_live_powers()
         self.opm_settings_widget = enhance_main_window(self.win)
         self.iterative_widget = self.win.get_widget(ITERATIVE_WIDGET_KEY)
+        prepare_preview = WeakMethod(self.prepare_live_preview_after_mda)
+
+        def post_teardown() -> None:
+            """Refresh the preview without keeping the application alive."""
+            callback = prepare_preview()
+            if callback is not None:
+                callback()
+
         self.opm_engine = OPMEngineV2(
             self.mmc,
             self.config_path,
             config=self.config,
-            post_teardown=self.prepare_live_preview_after_mda,
+            post_teardown=post_teardown,
         )
+        self._previous_mda_engine = self.mmc.mda.engine
         self.mmc.register_mda_engine(self.opm_engine)
         self.connect_signals()
         self.bootstrap_complete = True
@@ -1468,6 +1478,18 @@ class OPMAppController:
                     "disconnect core signal", partial(signal.disconnect, callback)
                 )
             self._core_signal_connections.clear()
+
+            if (
+                self._previous_mda_engine is not None
+                and self.mmc.mda.engine is self.opm_engine
+            ):
+                # The native core cannot expose core -> engine -> controller ->
+                # core references to Python's garbage collector.
+                self._cleanup(
+                    "restore previous MDA engine",
+                    partial(self.mmc.register_mda_engine, self._previous_mda_engine),
+                )
+            self._previous_mda_engine = None
 
             if self.mmc is not None and self.mmc.isSequenceRunning():
                 self._cleanup(
