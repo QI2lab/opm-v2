@@ -22,6 +22,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 import tensorstore as ts
+from qtpy.QtCore import QCoreApplication, QEvent
 from useq import AbsolutePosition, CustomAction, GridFromEdges, MDAEvent, MDASequence
 
 from opm_v2.hardware.AOMirror import AOMirror
@@ -750,6 +751,10 @@ def demo_core() -> Iterator[CMMCorePlus]:
     try:
         yield core
     finally:
+        # Finish pytest-qt's pending widget deletions while their core signal
+        # connections still exist, before clearing those connections below.
+        if QCoreApplication.instance() is not None:
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         try:
             core.waitForSystem()
         except Exception:

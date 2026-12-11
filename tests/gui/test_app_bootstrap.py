@@ -10,9 +10,10 @@ from unittest.mock import MagicMock, call, patch
 import numpy as np
 import pytest
 from pymmcore_gui import CoreAction, WidgetAction
-from pymmcore_gui._qt.QtCore import QEvent, QSignalBlocker, Qt
+from pymmcore_gui._qt.QtCore import QEvent, QSignalBlocker, Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import QApplication
 from pymmcore_plus.mda import MDAEngine
+from pymmcore_widgets import GroupPresetTableWidget
 from pymmcore_widgets.control._rois.roi_model import ROI, RectangleROI
 from shapely.geometry import Point
 from tests._fixtures import (
@@ -302,6 +303,26 @@ def test_registered_extension_composes_gui_engine_and_hardware_instances(
         assert "CLOSED" in shutter_button.text()
     finally:
         window.close()
+
+
+def test_core_cleanup_finishes_widget_deletion_before_disconnecting(
+    qtbot, demo_core, request
+):
+    """Discard a queued preset refresh when the test's closed widget is deleted."""
+    camera = demo_core.getCameraDevice()
+    demo_core.defineConfig("Cleanup", "first", camera, "Exposure", "10")
+    demo_core.defineConfig("Cleanup", "second", camera, "Exposure", "20")
+    widget = GroupPresetTableWidget(mmcore=demo_core)
+    # Retain the closed widget until Qt delivers its deferred deletion.
+    keep_alive = [widget]
+    widget.destroyed.connect(lambda: keep_alive.clear())
+
+    def queue_refresh():
+        widget.close()
+        widget.deleteLater()
+        QTimer.singleShot(0, widget._populate_table)
+
+    request.addfinalizer(queue_refresh)
 
 
 @pytest.mark.parametrize("replace_engine", [False, True])
