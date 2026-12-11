@@ -124,6 +124,27 @@ def test_flow_target_and_updated_gains_survive_reconnect(rig):
     assert factory.configs[-1].gain_i == 0.03
 
 
+def test_reconnected_session_must_be_off_before_restoring_flow(rig):
+    device, factory = rig
+    device.request("flow", 50)
+    original_factory = device._factory
+
+    def start_with_unexpected_output(config, **kwargs):
+        client = original_factory(config, **kwargs)
+        client.session.set_flow(1)
+        client.initial_snapshot = _sample(client.session, config, "")
+        return client
+
+    device._factory = start_with_unexpected_output
+    factory.clients[0].failure = ElveflowConnectionError("Lost connection")
+    with pytest.raises(ElveflowError, match="did not initialize off"):
+        device.check()
+    assert (1, "flow", 50) not in factory.calls
+    assert factory.clients[-1].session.mode == "Off"
+    assert device.snapshot()["connection_state"] == "Fault"
+    assert device.snapshot()["recovery_count"] == 0
+
+
 def test_idle_recovery_does_not_start_output_or_pause_incubation(rig):
     device, factory = rig
     factory.clients[0].failure = ElveflowConnectionError("Idle timeout")

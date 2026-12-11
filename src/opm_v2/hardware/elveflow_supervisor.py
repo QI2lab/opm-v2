@@ -212,6 +212,40 @@ class ElveflowSupervisor:
                 self._journal("old_stop_unconfirmed", reason=str(error))
                 client.abort()
 
+    def _connect_stopped_session(self, deadline: float) -> None:
+        """Initialize a replacement within the remaining recovery budget."""
+        config = replace(
+            self.config,
+            initialization_timeout_s=min(
+                self.config.initialization_timeout_s,
+                max(0.01, deadline - monotonic()),
+            ),
+        )
+        self._client = self._new_client(config)
+        self._accept(self._client.initial_snapshot)
+        if self._last["mode"] != "Off":
+            raise ElveflowError("Reconnected session did not initialize off")
+        self._journal("reconnected_at_zero")
+
+    def _restore_flow(self) -> bool:
+        """Restore the current target, compensating with STOP if it is revoked."""
+        self._revoke_if_cancelled()
+        with self._state_lock:
+            flow = self._desired_flow
+            intent = self._intent
+        if self._closing.is_set():
+            return False
+        if flow:
+            self._exchange("flow", flow)
+        # STOP can arrive while the vendor is acknowledging resume.
+        # Confirm it before declaring the session recovered.
+        self._revoke_if_cancelled()
+        with self._state_lock:
+            revoked = intent != self._intent or self._closing.is_set()
+        if revoked:
+            self._exchange("stop")
+        return bool(flow) and not revoked
+
     def _recover(self, error: ElveflowConnectionError) -> None:
         began = monotonic()
         deadline = began + self.config.recovery_timeout_s
@@ -253,35 +287,10 @@ class ElveflowSupervisor:
                 self._attempts += 1
                 self._journal("reconnect_attempt", attempt=attempt + 1)
                 try:
-                    config = replace(
-                        self.config,
-                        initialization_timeout_s=min(
-                            self.config.initialization_timeout_s,
-                            max(0.01, deadline - monotonic()),
-                        ),
-                    )
-                    self._client = self._new_client(config)
-                    self._accept(self._client.initial_snapshot)
-                    if self._last["mode"] != "Off":
-                        raise ElveflowError(
-                            "Reconnected session did not initialize off"
-                        )
-                    self._journal("reconnected_at_zero")
-                    self._revoke_if_cancelled()
-                    with self._state_lock:
-                        flow = self._desired_flow
-                        intent = self._intent
+                    self._connect_stopped_session(deadline)
+                    resumed = self._restore_flow()
                     if self._closing.is_set():
                         break
-                    if flow:
-                        self._exchange("flow", flow)
-                    # STOP can arrive while the vendor is acknowledging resume.
-                    # Confirm it before declaring the session recovered.
-                    self._revoke_if_cancelled()
-                    with self._state_lock:
-                        revoked = intent != self._intent or self._closing.is_set()
-                    if revoked:
-                        self._exchange("stop")
                     with self._state_lock:
                         self._finish_pause()
                         self._recoveries += 1
@@ -289,7 +298,7 @@ class ElveflowSupervisor:
                     self._journal(
                         "recovered",
                         duration_s=monotonic() - began,
-                        resumed=bool(flow) and not revoked,
+                        resumed=resumed,
                         active_pause_s=self._pause_total,
                     )
                     return
