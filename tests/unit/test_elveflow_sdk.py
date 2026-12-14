@@ -96,34 +96,49 @@ def test_stop_disables_flow_feedback_before_applying_zero_pressure(session):
     device.set_flow(50)
     sdk.calls.clear()
     device.stop()
-    assert [name for name, _ in sdk.calls[:2]] == [
+    assert [name for name, _ in sdk.calls] == [
         "PID_Set_Running_Remote",
         "OB1_Set_Press",
     ]
-    assert all(name == "OB1_Get_Data" for name, _ in sdk.calls[2:])
     assert sdk.calls[0][1][-1] == 0
     assert sdk.calls[1][1][-1] == 0.0
     assert device.mode == "Off" and device.flow_target == 0
 
 
-def test_stop_attempts_zero_even_if_feedback_disable_fails(session):
+@pytest.mark.parametrize("failed_command", ["PID_Set_Running_Remote", "OB1_Set_Press"])
+def test_stop_requires_both_command_acknowledgements(session, failed_command):
     device, sdk = session
-    sdk.failures["PID_Set_Running_Remote"] = 8007
+    device.set_flow(50)
+    sdk.calls.clear()
+    sdk.failures[failed_command] = 8007
     with pytest.raises(ElveflowError, match="8007"):
         device.stop()
-    assert sdk.calls[-1][0] == "OB1_Set_Press"
+    assert [name for name, _ in sdk.calls] == [
+        "PID_Set_Running_Remote",
+        "OB1_Set_Press",
+    ]
+    assert device.mode == "Flow"
 
 
-def test_zero_acknowledgement_does_not_skip_pressure_settling(session):
+@pytest.mark.parametrize("pressure", [-5.01, 7.5, 24.0])
+def test_stop_accepts_nonzero_pressure_readback_after_command_acknowledgements(
+    session, pressure
+):
     device, sdk = session
-    sdk.pressure = 24.0
+    device.set_flow(50)
+    sdk.pressure = pressure
+    sdk.calls.clear()
     try:
-        with pytest.raises(ElveflowError, match="readback not confirmed"):
-            device.stop()
+        device.stop()
+        assert [name for name, _ in sdk.calls] == [
+            "PID_Set_Running_Remote",
+            "OB1_Set_Press",
+        ]
+        status = _sample(device, device.config, "")
+        assert status["mode"] == "Off" and status["flow_target_ul_min"] == 0
+        assert status["pressure_mbar"] == pressure
     finally:
         sdk.pressure = 0.8
-    device.stop()
-    assert device.mode == "Off"
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -1, 50000])
@@ -162,7 +177,7 @@ def test_simulator_requires_no_sdk_and_stops_from_flow():
     assert simulator.read() == (0, 0)
 
 
-def test_nonfinite_gains_and_zero_deadline_rejected():
+def test_nonfinite_gains_and_invalid_deadline_rejected():
     with pytest.raises(ValueError):
         ElveflowConfig(gain_p=float("nan"))
     with pytest.raises(ValueError):

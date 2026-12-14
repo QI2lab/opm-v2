@@ -49,8 +49,6 @@ class ElveflowConfig:
     poll_interval_s: float = 0.1
     command_timeout_s: float = 5.0
     initialization_timeout_s: float = 20.0
-    zero_timeout_s: float = 4.0
-    zero_pressure_tolerance_mbar: float = 2.0
     mkl_debug_cpu_type: str = "4"
     auto_reconnect: bool = True
     heartbeat_interval_s: float = 0.5
@@ -74,8 +72,6 @@ class ElveflowConfig:
             ("poll_interval_s", 10.0),
             ("command_timeout_s", 60.0),
             ("initialization_timeout_s", 60.0),
-            ("zero_timeout_s", 30.0),
-            ("zero_pressure_tolerance_mbar", 10.0),
             ("heartbeat_interval_s", 10.0),
             ("recovery_timeout_s", 600.0),
             ("recovery_backoff_s", 60.0),
@@ -92,10 +88,6 @@ class ElveflowConfig:
             raise ValueError("Maximum recovery backoff must be >= initial backoff")
         if not self.port.strip():
             raise ValueError("An instrument port is required")
-        if self.zero_timeout_s >= self.command_timeout_s:
-            raise ValueError(
-                "Zero-pressure verification must fit within the command deadline"
-            )
 
 
 class ElveflowError(RuntimeError):
@@ -107,7 +99,7 @@ class ElveflowConnectionError(ElveflowError):
 
 
 class ElveflowSafetyError(ElveflowError):
-    """Latch an unsafe readback or unconfirmed zero; never resume automatically."""
+    """Latch an unsafe readback; never resume automatically."""
 
 
 def _failure(error: Exception) -> dict:
@@ -235,7 +227,7 @@ class SDKSession:
         self.stop()
 
     def stop(self) -> None:
-        """Disable feedback, then apply zero pressure, attempting both operations."""
+        """Confirm disabled feedback and a zero-pressure command through SDK ACKs."""
         errors = []
         if self.pid_configured:
             try:
@@ -253,26 +245,8 @@ class SDKSession:
                 else ElveflowError
             )
             raise kind("; ".join(map(str, errors)))
-        began = self._clock()
-        consecutive = 0
-        pressure = math.nan
-        while self._clock() - began < self.config.zero_timeout_s:
-            pressure, _ = self.read()
-            if (
-                self._clock() - began >= 0.3
-                and math.isfinite(pressure)
-                and abs(pressure) <= self.config.zero_pressure_tolerance_mbar
-            ):
-                consecutive += 1
-                if consecutive >= 3:
-                    break
-            else:
-                consecutive = 0
-            self._sleep(0.1)
-        else:
-            raise ElveflowSafetyError(
-                f"Zero-pressure readback not confirmed: {pressure} mbar"
-            )
+        # Sample and sensor heights can leave nonzero measured pressure at a
+        # zero setpoint. Readbacks remain diagnostic, not a STOP condition.
         self.mode, self.flow_target = "Off", 0.0
 
     def set_flow(self, flow_ul_min: float) -> None:
