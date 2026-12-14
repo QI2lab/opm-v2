@@ -66,7 +66,7 @@ Continue then runs both image rounds and their intervening fluidics automaticall
 | Both rounds: eight source steps | 40 minutes | 20 mL |
 
 Volumes are calculated from the requested flow and duration. Total experiment
-time also includes valve movement, pressure settling, imaging, manual SETUP,
+time also includes valve movement and settling, imaging, manual SETUP,
 and any communication recovery. Successful recovery resumes the remaining step
 time on the same valve; it does not compensate an uncertain delivered volume.
 

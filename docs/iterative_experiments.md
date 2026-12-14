@@ -129,10 +129,10 @@ sample, then reset the program or load a revised CSV to start again.
 
 The SDK session remains initialized across SETUP checkpoints and image rounds.
 The Iterative tab displays flow, connection state, and recovery count. Communication
-recovery reconnects at verified zero, restores the same flow target, and resumes
-the remaining duration on the same valve. Exhausted recovery or a safety fault
-cancels MDA, including during IMAGE/AO, before the next reagent. STOP and native
-cancellation revoke a pending restart. Shutdown stops and unloads the Python
+recovery reconnects with acknowledged stopped output, restores the same flow
+target, and resumes the remaining duration on the same valve. Exhausted recovery
+or a safety fault cancels MDA, including during IMAGE/AO, before the next reagent.
+STOP and native cancellation revoke a pending restart. Shutdown stops and unloads the Python
 pump; reloading a native MM configuration initializes a fresh pump at zero.
 
 Event and round metadata records `pump_units = "uL/min"` and time units. The

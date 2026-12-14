@@ -52,11 +52,12 @@ instrument initialization.
 
 Initialization leaves output stopped. Flow startup enables feedback before
 setting the sensor target, because `OB1_Set_Sens` interprets its target as
-pressure when feedback is off. Stop disables feedback, commands zero pressure,
-and waits for three low-pressure readings after an initial settling interval.
-The default readback tolerance is 2 mbar and its deadline is 4 seconds. A stop
-that cannot be confirmed reports an error. Shutdown performs this stop before
-destroying the SDK session.
+pressure when feedback is off. Stop requires SDK acknowledgements for disabling
+feedback and commanding zero pressure. Sample and sensor heights can produce
+nonzero measured pressure or flow at this setpoint, so readback is not a stop
+criterion. A failed command reports an error. Shutdown performs this stop before
+destroying the SDK session. `Off` describes the acknowledged controller state;
+it does not guarantee zero measured flow through the sample.
 
 The worker samples at 10 Hz, validates finite readbacks, checks the sensor's
 5000 µL/min rating, and stops on its configured pressure/flow thresholds.
@@ -94,8 +95,9 @@ have different meanings.
 Recovery first tries bounded stop/destruction of the old worker, then creates a
 fresh SDK process. Initialization applies zero pressure, restores the 5000 µL/min
 sensor configuration, supplies the acknowledged P/I gains, resets integral state,
-and verifies low pressure. Only then may it restore the same pressure or flow
-target. Units do not change. The valve route and program row do not advance.
+and acknowledges disabled feedback and a zero-pressure command. Only then may
+it restore the same flow target. Units do not change. The valve route and program
+row do not advance.
 An idle session recovers to `Off`.
 
 The selected experiment policy is **resume the remaining duration**. The adapter
@@ -121,7 +123,7 @@ runner binds native MDA cancellation itself. Shutdown revokes resumption and
 closes the supervisor before releasing the device.
 
 Exhausted attempts, the repeated-failure limit, unsafe/non-finite readbacks, or
-unconfirmed pressure settling latch `Fault` and prevent further program steps.
+failed stop commands latch `Fault` and prevent further program steps.
 If zero cannot be acknowledged, `OutputState` remains `Unknown`. A zero request
 does not clear a fault. Real SDK sessions append UTC/monotonic timestamps, worker
 generations, failure reasons, recovery attempts, and output transitions to a
@@ -200,9 +202,8 @@ limit or SDK error was reported. There were 602 measurement/event records.
 Raw results are in `reports/elveflow_20261210T221111_078024Z/`:
 `measurements.csv`, `summary.json`, `trace.png`, and `stop_verification.json`.
 The immediate stop-event readback was cached at the previous pressure. A
-separate zero-only session confirmed pressure settled to 0.36 mbar and closed
-successfully. The adapter stop path was then strengthened to wait for pressure
-readback before completing the stop/destruction sequence.
+separate zero-only session measured 0.36 mbar and closed successfully. This is
+a recorded bench observation; measured proximity to zero is not a stop criterion.
 
 This run validates the request's units and initial flow control on the attached
 hardware. It does not establish tight instantaneous regulation or qualify the
@@ -221,7 +222,8 @@ or reproduce the historical stochastic timeout.
 ## Focused checks and remaining work
 
 Unit checks cover the exact 50 µL/min argument, range validation, PI gain
-selection, feedback/target order, zero-pressure settling, and stop failure paths.
+selection, feedback/target order, nonzero stopped-pressure readbacks, and command
+acknowledgement failure paths.
 Recovery checks inject uncertain command acknowledgements, idle/active failures,
 STOP during initialization/resume, MDA cancellation, bounded retry exhaustion,
 repeated failures, terminal faults, and shutdown. Integration checks use a real
@@ -229,18 +231,20 @@ UniMMCore and child processes, including an IPC timeout, worker termination,
 native MDA timing, and fault latching. They are included automatically
 in the repository's unit/integration test directories.
 
-Version 0.4.2 passed 135 focused unit, integration, and GUI cases. These include
-rejecting missing pump health properties before fluidics begins, standalone
-flow-only control, and refusing to restore flow when a replacement session
-starts with unexpected output. Existing worker-loss recovery, cancellation,
-SETUP/ROI retention, and AO-grid checks also passed. The complete repository
-suite was not run, as requested.
+Version 0.4.3 passed 138 focused unit, integration, and GUI cases. These include
+nonzero pressure readbacks after acknowledged stop commands, failure of either
+stop command, required pump health properties, and flow-only control. Existing
+worker-loss recovery, cancellation, SETUP/ROI retention, and AO-grid checks also
+passed. The complete repository suite was not run, as requested.
 
-The application's real SDK loader was checked separately at zero pressure, with
-no native microscope devices loaded: COM3 initialized `Ready`/`Off`, the pressure
-property limit was zero, and pressure read back 0.71 mbar. Application shutdown
-unloaded the device and its worker exited. The report is
-`reports/elveflow_app_20261210T230345_246798Z.json`.
+The real SDK and application's UniCore loader were checked in the GUI's Conda
+environment on 2026-12-14. Only the attached COM3 pump was loaded, with no native
+microscope devices and no nonzero output requests. The pump initialized
+`Ready`/`Off` and recovered once from termination of its stopped SDK worker,
+remaining `Off` with a zero flow target. Pressure read back -5.13 mbar after
+recovery; this did not block stopping. Shutdown was acknowledged and the worker
+exited. Reports are `reports/elveflow_connection_20261214T231303_512235Z.json`
+and `reports/elveflow_unicore_zero_20261214T231400_116478Z.json`.
 
 Remaining work includes physical USB/sensor disconnect and freshness qualification,
 and longer idle/restart testing. See the [design](elveflow_unicore_design.md)

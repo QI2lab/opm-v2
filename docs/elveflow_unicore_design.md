@@ -165,7 +165,10 @@ Every stop and shutdown uses this order:
 
 1. Disable SDK feedback.
 2. Apply zero pressure to the owned regulator.
-3. Check return codes and readback when available; preserve each failure.
+3. Require both SDK command acknowledgements; preserve each failure.
+
+Sample and sensor heights can produce nonzero measured pressure or flow at a
+zero-pressure setpoint. Readbacks remain diagnostic and are not a stop criterion.
 
 Attempt the zero-pressure call even if disabling feedback fails, but do not claim
 the instrument is stopped when the loop could still be active. Flow startup
@@ -188,7 +191,8 @@ when the most recent nonzero command was a flow target.
 The user selected **resume the remaining duration** after communication recovery.
 Worker crashes, command deadlines, and known communication errors enter bounded
 automatic recovery. Stop/destruct the old session if possible, create a new
-worker generation, and reconfigure the sensor/PI loop at verified zero pressure.
+worker generation, and reconfigure the sensor/PI loop with feedback disabled
+and an acknowledged zero-pressure command.
 Only then restore the same acknowledged/requested output target. Do not replay
 an uncertain write into the old session or restart the entire reagent step.
 Export active interruption time to the MDA fluidics clock so it resumes the
@@ -205,8 +209,8 @@ fault; an explicit manual `Recover` action remains a possible future addition.
 
 An unacknowledged stop aborts the MDA segment with output state unknown. The
 application must not proceed into imaging or valve movement on that outcome.
-Pressure decay after a successful zero command is distinct from communication
-failure and requires a qualified pressure tolerance/settling policy.
+Pressure or flow readback after a successful zero command is distinct from
+command acknowledgement and does not gate stopping or recovery.
 
 The inspected SDK exports do not expose a clear PI output-pressure clamp.
 Readback-based pressure monitoring is a software stop mechanism, not a hard
