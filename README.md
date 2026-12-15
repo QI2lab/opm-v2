@@ -57,10 +57,11 @@ See the [workflow and CSV guide](docs/iterative_experiments.md) and
 
 ## AO corrections
 
-Select **OPM-live-mode → Confocal Projection** to adjust the slit, ROI sweep
-and timing offset in **OPM Settings**. Use **Top to bottom** on this microscope.
-For AO, select **DAQ mode → confocal projection** and **Copy Live settings to AO**.
-Subsequent AO adjustments are independent of Live.
+**Confocal Projection** uses the same **ImageGalvoRange** and **Camera-Exposure**
+as Projection. In **OPM Settings**, adjust the slit width and timing offset in
+row intervals. The camera reads top to bottom with automatic margins.
+For AO, choose **DAQ mode → confocal projection**. **Copy Live settings to AO**
+copies the range, exposure, slit and offset once. Subsequent AO edits are independent.
 
 **Starting correction** immediately applies the selected correction to the mirror
 and sets the acquisition seed. **last optimized** includes the saved mirror

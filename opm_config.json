@@ -159,17 +159,11 @@
             "crop_y": 512.0
         },
         "confocal_live": {
-            "direction": "Top to bottom",
             "width_rows": 128,
-            "roi_rows": 2148,
-            "sweep_ms": 742.396,
             "offset_rows": 0.0
         },
         "confocal_ao": {
-            "direction": "Top to bottom",
             "width_rows": 128,
-            "roi_rows": 2148,
-            "sweep_ms": 742.396,
             "offset_rows": 0.0
         },
         "AO": {
