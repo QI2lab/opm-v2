@@ -17,13 +17,13 @@ Install [uv](https://docs.astral.sh/uv/), then:
 ```bash
 git clone https://github.com/QI2lab/opm_v2.git
 cd opm_v2
-uv sync --extra test --locked
+uv sync --extra test
 uv run mmcore install
 ```
 
-The lockfile pins the dependencies. Physical NI-DAQ and Imagine Optic hardware
-require their vendor SDKs. Demo mode uses the same acquisition code with
-simulated device drivers and a fluorescent specimen.
+uv creates a local `uv.lock`, which is ignored by Git. Physical NI-DAQ and
+Imagine Optic hardware require their vendor SDKs. Demo mode uses the same
+acquisition code with simulated device drivers and a fluorescent specimen.
 
 ## Usage
 
@@ -168,7 +168,7 @@ mirror states, remain available in `opm_v2.hardware.AOMirror`.
 ## Development
 
 ```bash
-uv sync --extra test --group lint --locked
+uv sync --extra test --group lint
 uv run mmcore install --test-adapters --plain-output
 uv run pytest
 uv run --group lint prek install

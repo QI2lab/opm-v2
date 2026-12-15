@@ -235,7 +235,6 @@ def test_real_ipc_deadline_replaces_stalled_worker_and_restores_flow(monkeypatch
     config = ElveflowConfig(
         heartbeat_interval_s=10,
         command_timeout_s=0.15,
-        zero_timeout_s=0.05,
         recovery_backoff_s=0.01,
     )
     device = ElveflowSupervisor(config, client_factory=factory)
