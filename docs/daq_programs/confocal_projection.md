@@ -56,6 +56,41 @@ At 128 rows, offsets of −128, 0 and +128 produced different slabs at measured
 delays of 154.830, 199.067 and 243.304 ms. At 32 rows, the AO snap and the
 first streamed frame correlated 0.9916. These measurements are for one field.
 
-See the [projection paper](https://www.nature.com/articles/s41467-024-46693-y),
-[Dean Lab implementation](https://github.com/TheDeanLab/navigate-confocal-projection/blob/main/ConfocalProjectionPlugin/model/features/confocal_projection.py)
-and [Fusion BT manual, section 11-2](https://www.hamamatsu.com/content/dam/hamamatsu-photonics/sites/static/sys/en/manual/C15440-20UP,-20UP01_IM_En.pdf).
+See the [Fusion BT manual, section 11-2](https://www.hamamatsu.com/content/dam/hamamatsu-photonics/sites/static/sys/en/manual/C15440-20UP,-20UP01_IM_En.pdf).
+
+## Dean Lab reference comparison
+
+In a separate run, O3 autofocus from 45 µm selected 44.44 µm. We used the
+system flat, 405 nm at 10%, a 100 µm scan and a 300 ms projection. The
+[Dean Lab plugin](https://github.com/TheDeanLab/navigate-confocal-projection/blob/3e06509561cd53b3f9064cc020ef25df89052629/ConfocalProjectionPlugin/model/features/confocal_projection.py#L122-L190)
+and [Navigate ramp generator](https://github.com/TheDeanLab/navigate/blob/ed5507900dee64df7c40431ef5ce06a2ebd0d9d2/src/navigate/model/waveforms.py#L140-L213)
+generated the single-plane scan offline. We replayed it through our DAQ,
+mapping `z` to the scan galvo and keeping shear and camera timing fixed.
+This tests the waveform on our instrument. A full Navigate acquisition
+could configure the [separate shear channel](https://github.com/TheDeanLab/navigate/blob/ed5507900dee64df7c40431ef5ce06a2ebd0d9d2/docs/source/05_reference/implementations/configurations/configuration_OPMv3.yaml#L209-L243)
+differently.
+
+At zero offset, all 3001 scan samples matched standard Projection exactly.
+With a 1280-row slit the reference and camera-delay images correlated at
+0.9956, the same as two standard frames. The table compares the reference
+with camera delay at each offset using Pearson r over the same 1900 × 868
+pixels without registration.
+
+| Slit width | −128 rows | 0 rows | +128 rows |
+| --- | ---: | ---: | ---: |
+| 128 rows | 0.1479 | 0.9933 | 0.1881 |
+| 32 rows | 0.0919 | 0.9863 | 0.1277 |
+
+For +128 rows the plugin applied −0.638525 V to scan, while our method
+delayed both ramps by 44.237 ms. Signs reversed for −128 rows. Undoing
+the commanded 128-row translation in the reference images recovered the
+centered slab (r = 0.9851–0.9919 over the middle 484 rows). The same
+images correlated only 0.0068–0.2409 with the requested offset slabs.
+
+In a separate control, adding +0.083465 V to shear alongside the scan
+offset for +128 rows and reversing both signs for −128 rows reproduced
+the delayed images centrally (r = 0.9582–0.9944). The scan endpoints
+differed and full-field agreement fell to 0.7078–0.8843. TIMING 2 keeps
+the scan and shear together relative to the rolling shutter, as shown in
+[Figure 1f](https://www.nature.com/articles/s41467-024-46693-y#Fig1).
+This one-field comparison does not calibrate absolute slab depth.
