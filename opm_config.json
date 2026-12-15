@@ -9,11 +9,13 @@
         ],
         "live_modes": [
             "standard",
-            "projection"
+            "projection",
+            "confocal projection"
         ],
         "daq_modes": [
             "2d",
-            "projection"
+            "projection",
+            "confocal projection"
         ],
         "angle_deg": 30.0,
         "camera_Zstage_orientation": "positive",
@@ -156,6 +158,20 @@
             "crop_x": 1900.0,
             "crop_y": 512.0
         },
+        "confocal_live": {
+            "direction": "Top to bottom",
+            "width_rows": 128,
+            "roi_rows": 2148,
+            "sweep_ms": 742.396,
+            "offset_rows": 0.0
+        },
+        "confocal_ao": {
+            "direction": "Top to bottom",
+            "width_rows": 128,
+            "roi_rows": 2148,
+            "sweep_ms": 742.396,
+            "offset_rows": 0.0
+        },
         "AO": {
             "metric": "DCT",
             "mode_delta": 0.3,
@@ -169,8 +185,6 @@
             "num_tile_positions": 3,
             "save_dir_path": "f:/optimize_now",
             "daq_mode": "projection",
-            "lightsheet_mode": "on",
-            "readout_ms": 4.868,
             "metric_precision": 10,
             "modes_to_optimize": "spherical first",
             "metric_acceptance": "accept all",

@@ -270,10 +270,14 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
                     "metric_acceptance": "accept all",
                     "modes_to_optimize": "high order first",
                     "daq_mode": "projection",
-                    "lightsheet_mode": "off",
                     "num_averaged_frames": 7,
                     "num_scan_positions": 3,
                     "num_tile_positions": 4,
+                },
+                "confocal_ao": {
+                    "direction": "Top to bottom",
+                    "width_rows": 41,
+                    "roi_rows": 112,
                 },
                 "stage_scan": {"max_stage_scan_range_um": 321.0},
             }
@@ -294,7 +298,9 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
     assert settings.cmbx_ao_accept.currentText() == "accept all"
     assert settings.cmbx_ao_modes.currentText() == "high order first"
     assert settings.cmbx_ao_daq_mode.currentText() == "projection"
-    assert settings.cmbx_ao_camera_mode.currentText() == "off"
+    assert settings.widgets["confocal_ao"]["direction"].currentText() == "Top to bottom"
+    assert settings.widgets["confocal_ao"]["roi_rows"].value() == 112
+    assert settings.widgets["confocal_ao"]["width_rows"].value() == 41
     assert settings.spbx_averaged_frames.value() == 7
     assert settings.spbx_num_scan_positions.value() == 3
     assert settings.spbx_num_tile_positions.value() == 4
@@ -425,8 +431,8 @@ def test_every_custom_combo_box_option_persists(
             str,
         ),
         (
-            settings.cmbx_ao_camera_mode,
-            ("acq_config", "AO", "lightsheet_mode"),
+            settings.widgets["confocal_ao"]["direction"],
+            ("acq_config", "confocal_ao", "direction"),
             str,
         ),
     ]
@@ -447,7 +453,6 @@ def test_every_custom_combo_box_option_persists(
         "cmbx_ao_accept",
         "cmbx_ao_modes",
         "cmbx_ao_daq_mode",
-        "cmbx_ao_camera_mode",
     }
     for combo, config_keys, transform in combo_specs:
         for index, option in enumerate(_combo_items(combo)):
@@ -493,7 +498,6 @@ def test_every_custom_numeric_channel_and_boolean_control_persists(
         ),
         "spbx_num_scan_positions": ("acq_config", "AO", "num_scan_positions"),
         "spbx_num_tile_positions": ("acq_config", "AO", "num_tile_positions"),
-        "spbx_readout_time": ("acq_config", "AO", "readout_ms"),
         "spbx_mirror_image_range": ("acq_config", "DAQ", "scan_range_um"),
         "spbx_proj_image_range": ("acq_config", "DAQ", "scan_range_um"),
         "spbx_scan_step_size": ("acq_config", "DAQ", "scan_axis_step_um"),

@@ -190,7 +190,6 @@ def test_custom_gui_selection_reaches_engine_and_tensorstore(
             settings.cmbx_ao_modes: ao_options["modes_to_optimize"],
             settings.cmbx_ao_daq_mode: ao_options["daq_mode"],
             settings.cmbx_ao_active_channel: ao_options["active_channel_id"],
-            settings.cmbx_ao_camera_mode: ao_options["lightsheet_mode"],
         }
         for combo, value in combo_values.items():
             alternate_index = (combo.findText(value) + 1) % combo.count()

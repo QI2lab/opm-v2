@@ -176,6 +176,8 @@ class OpmConfigFactory:
                 "acq_config": {
                     "opm_mode": mode,
                     "o2o3_mode": "none",
+                    "confocal_live": {"roi_rows": 0, "width_rows": 8, "sweep_ms": 20},
+                    "confocal_ao": {"roi_rows": 0, "width_rows": 8, "sweep_ms": 20},
                     "camera_roi": {
                         "center_x": self.camera_width // 2,
                         "center_y": self.camera_height // 2,
@@ -197,7 +199,6 @@ class OpmConfigFactory:
                         "active_channel_id": "405nm",
                         "active_channel_power": 10.0,
                         "exposure_ms": 150.0,
-                        "readout_ms": 4.868,
                         "metric_precision": 6,
                         "metric_acceptance": "zero",
                         "num_averaged_frames": 1,
