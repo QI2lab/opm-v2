@@ -58,7 +58,16 @@ first streamed frame correlated 0.9916. These measurements are for one field.
 
 See the [Fusion BT manual, section 11-2](https://www.hamamatsu.com/content/dam/hamamatsu-photonics/sites/static/sys/en/manual/C15440-20UP,-20UP01_IM_En.pdf).
 
-## Dean Lab reference comparison
+## Published method and Dean Lab plugin comparison
+
+The authors used LabVIEW for acquisition (see [Code availability](https://pmc.ncbi.nlm.nih.gov/articles/PMC10980818/)).
+They [added the axial offset to a shared ramp](https://static-content.springer.com/esm/art%3A10.1038%2Fs41467-024-46693-y/MediaObjects/41467_2024_46693_MOESM1_ESM.pdf#page=16).
+Their OPM used a scaling amplifier to drive the shear galvo from the
+scan signal, including its offset
+([Note 5 and Fig. 15](https://static-content.springer.com/esm/art%3A10.1038%2Fs41467-024-46693-y/MediaObjects/41467_2024_46693_MOESM1_ESM.pdf#page=24)).
+Our closest reproduction is the two-galvo test below.
+
+### Scan offset only
 
 In a separate run, O3 autofocus from 45 µm selected 44.44 µm. We used the
 system flat, 405 nm at 10%, a 100 µm scan and a 300 ms projection. The
@@ -87,10 +96,19 @@ the commanded 128-row translation in the reference images recovered the
 centered slab (r = 0.9851–0.9919 over the middle 484 rows). The same
 images correlated only 0.0068–0.2409 with the requested offset slabs.
 
-In a separate control, adding +0.083465 V to shear alongside the scan
-offset for +128 rows and reversing both signs for −128 rows reproduced
-the delayed images centrally (r = 0.9582–0.9944). The scan endpoints
-differed and full-field agreement fell to 0.7078–0.8843. TIMING 2 keeps
-the scan and shear together relative to the rolling shutter, as shown in
-[Figure 1f](https://www.nature.com/articles/s41467-024-46693-y#Fig1).
+### Coupled scan and shear offsets
+
+With our calibration, shear voltage tracks scan voltage at a gain of
+−0.00566 / 0.0433. We added +0.083465 V to shear alongside the scan
+offset for +128 rows and reversed both signs for −128 rows. For a linear
+ramp, delaying it by Δt changes its voltage by −slope × Δt wherever the
+ramps overlap. TIMING 2 shifts both ramps together relative to the slit
+([Figure 1f](https://www.nature.com/articles/s41467-024-46693-y#Fig1)).
+Our camera triggers the DAQ. The paper triggers the camera during the ramp.
+
+Across all four offset tests, the two-galvo and delay images correlated
+at 0.9582–0.9944 over the middle 484 rows. Using every row whose entire
+exposure fell inside both programmed light gates gave 0.9602–0.9947
+(611 rows for the 128-row slit and 707 for the 32-row slit). Different scan endpoints
+and light gates reduced agreement over all 868 rows to 0.7078–0.8843.
 This one-field comparison does not calibrate absolute slab depth.
