@@ -76,7 +76,7 @@
         "simulate_hardware": false
     },
     "Fluidics": {
-        "enabled": true,
+        "enabled": false,
         "pump_device": "Elveflow",
         "flow_property": "FlowRateSetpoint0",
         "pressure_property": "PressureSetpoint0",
@@ -149,7 +149,7 @@
     },
     "acq_config": {
         "opm_mode": "mirror",
-        "o2o3_mode": "once at start",
+        "o2o3_mode": "none",
         "camera_roi": {
             "center_x": 1050.0,
             "center_y": 1151.0,
@@ -186,27 +186,27 @@
         "DAQ": {
             "channel_states": [
                 false,
+                false,
                 true,
-                true,
-                true,
+                false,
                 false
             ],
             "channel_powers": [
-                0.0,
-                20.0,
-                20.0,
-                75.0,
-                6.0
+                100.0,
+                100.0,
+                5.0,
+                100.0,
+                100.0
             ],
             "channel_exposures_ms": [
-                10.0,
-                100.0,
-                100.0,
-                100.0,
-                0.0
+                30.0,
+                30.0,
+                30.0,
+                30.0,
+                30.0
             ],
             "scan_axis_step_um": 0.4,
-            "scan_range_um": 200.0,
+            "scan_range_um": 100.0,
             "laser_blanking": true,
             "laser_mode": "interleaved"
         },
