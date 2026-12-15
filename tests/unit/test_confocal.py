@@ -2,21 +2,15 @@
 
 import pytest
 
-from opm_v2.hardware.confocal import DEFAULT_CONFOCAL, plan_confocal
+from opm_v2.hardware.confocal import plan_confocal
 
 
-def plan(**settings):
-    return plan_confocal(
-        {
-            "OPM": {"camera_mirror_orientation": "positive"},
-            "acq_config": {
-                "camera_roi": {"center_x": 1050, "center_y": 1151, "crop_x": 1900},
-                "confocal_live": {**DEFAULT_CONFOCAL, **settings},
-            },
-        },
-        100,
-        0.115,
-    )
+def plan(*, ao=False, **settings):
+    acq = {
+        "camera_roi": {"center_x": 1050, "center_y": 1151, "crop_x": 1900},
+        "confocal_ao" if ao else "confocal_live": settings,
+    }
+    return plan_confocal({"acq_config": acq}, 100, 0.115, ao=ao)
 
 
 def test_confocal_sweep_means_complete_sensor_roi():
@@ -55,6 +49,7 @@ def test_fixed_roi_keeps_the_same_projection_while_selecting_depth():
         {"sweep_ms": float("nan")},
         {"offset_rows": float("inf")},
         {"direction": "alternating"},
+        {"ao": True, "direction": "Bottom to top"},
         {"offset_rows": 2000},
         {"roi_rows": 899},
         {"roi_rows": 901},

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import zarr
 from pymmcore_gui import WidgetAction
 from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtWidgets import QWidget
@@ -56,8 +57,6 @@ def test_confocal_live_edits_copy_and_restore(live_microscope, qtbot):
     core, daq = devices.core, devices.daq
     settings = controller.opm_settings_widget
     fields = settings.widgets["confocal_live"]
-    fields["sweep_ms"].setValue(20)
-    fields["width_rows"].setValue(8)
     mode = _group_control(controller, "OPM-live-mode")
     live = controller.win.get_action(CoreAction.TOGGLE_LIVE)
     previous = _next_frame(devices, qtbot, live.trigger)
@@ -111,8 +110,9 @@ def test_confocal_live_edits_copy_and_restore(live_microscope, qtbot):
             live.trigger()
 
 
+@pytest.mark.parametrize("schedule,count", [("once at start", 1), ("grid at start", 2)])
 def test_confocal_live_yields_to_independent_ao_and_normal_saved_tiles(
-    live_microscope, qtbot, workspace_tmp_path
+    live_microscope, qtbot, workspace_tmp_path, schedule, count
 ):
     controller, devices = live_microscope
     settings = _prepare_mirror_acquisition(
@@ -124,7 +124,7 @@ def test_confocal_live_yields_to_independent_ao_and_normal_saved_tiles(
     live = controller.win.get_action(CoreAction.TOGGLE_LIVE)
     preview = _next_frame(devices, qtbot, live.trigger)
     assert preview.slit_rows == 12
-    for key, value in ao_settings("once at start", "use starting correction").items():
+    for key, value in ao_settings(schedule, "use starting correction").items():
         widget = settings.widgets["AO"][key]
         if isinstance(value, str):
             widget.setCurrentText(value)
@@ -134,15 +134,31 @@ def test_confocal_live_yields_to_independent_ao_and_normal_saved_tiles(
     settings.spbx_ao_mirror_range.setValue(16)
     fields = settings.widgets["confocal_ao"]
     fields["sweep_ms"].setValue(10)
-    fields["width_rows"].setValue(8)
     fields["offset_rows"].setValue(2)
     with wait_for_acquisition(controller, qtbot):
         qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
     assert devices.core.mda.status.finish_reason.name == "COMPLETED"
     assert devices.measurements and all(
-        frame.slit_rows == 8 and frame.delay_rows > 0 and not frame.reverse
+        frame.clocked
+        and frame.slit_rows == 8
+        and not frame.reverse
+        and frame.delay_rows == pytest.approx(6, abs=0.01)
         for frame in devices.measurements
     )
+    results = list(workspace_tmp_path.rglob("ao_results.zarr"))
+    assert len(results) == count
+    for path in results:
+        saved = zarr.open_group(str(path), mode="r")
+        timing = saved.attrs["confocal"]
+        assert timing["sweep_ms"] == pytest.approx(10)
+        assert timing["width_rows"] == 8
+        assert timing["delay_ms"] == pytest.approx(
+            6 * timing["line_us"] / 1000, abs=0.002
+        )
+        assert saved.attrs["channel_exposure_ms"] == pytest.approx(
+            timing["exposure_ms"]
+        )
+        assert saved["all_images"].shape[-2:] == tuple(timing["roi"][:1:-1])
     assert devices.frames and all(frame.slit_rows is None for frame in devices.frames)
     restored = _next_frame(devices, qtbot, live.trigger)
     assert restored.slit_rows == 12 and not restored.reverse
