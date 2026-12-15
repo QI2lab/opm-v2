@@ -126,7 +126,7 @@ def test_failed_camera_programming_restores_trigger_and_roi(
     monkeypatch.setattr(core, "setProperty", change_interval)
     with (
         pytest.raises(RuntimeError, match="line interval"),
-        confocal_readout(core, plan),
+        confocal_readout(core, devices.daq, plan),
     ):
         pytest.fail("Unverified camera timing was accepted")
     assert tuple(core.getROI()) == original
@@ -150,7 +150,7 @@ def test_camera_period_readback_controls_galvo_return(confocal_instrument, monke
         )
 
     monkeypatch.setattr(core, "setProperty", quantize)
-    with confocal_readout(core, plan) as actual:
+    with confocal_readout(core, devices.daq, plan) as actual:
         assert actual == replace(
             plan,
             gate_ms=np.floor(plan.gate_ms * 1000) / 1000,

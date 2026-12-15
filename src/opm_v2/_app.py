@@ -1176,7 +1176,7 @@ class OPMAppController:
         self._updating_live_state = False
         self._live_readout = ExitStack()
         self._live_timing: ConfocalTiming | None = None
-        self._live_plan = None
+        self._live_plan: ConfocalTiming | None = None
         self._window_close_filter = None
         self._shutdown_poll_timer = None
         self._shutdown_in_progress = False
@@ -2341,12 +2341,9 @@ class OPMAppController:
 
     def _release_live_readout(self) -> None:
         """Restore AREA settings without recursively processing property changes."""
-        if self._live_plan is None:
-            return
         updating = self._updating_live_state
         self._updating_live_state = True
         try:
-            self.opm_nidaq.reset_outputs()
             self._live_plan = self._live_timing = None
             self._live_readout.close()
         finally:
@@ -2403,40 +2400,36 @@ class OPMAppController:
         ]
 
         restart_sequence = self.mmc.isSequenceRunning()
-        span = float(image_mirror_range_um)
         try:
             plan = (
-                plan_confocal(self.config, span, self.mmc.getPixelSizeUm())
+                plan_confocal(
+                    self.config, image_mirror_range_um, self.mmc.getPixelSizeUm()
+                )
                 if opm_mode == "2-Confocal Projection"
                 else None
             )
-            if plan != self._live_plan or (
-                self._live_timing is not None
-                and (
-                    tuple(self.mmc.getROI()) != self._live_timing.roi
-                    or abs(self.mmc.getExposure() - self._live_timing.exposure_ms)
-                    > 0.0001
-                )
-            ):
+            timing = self._live_timing
+            camera_changed = timing and (
+                tuple(self.mmc.getROI()) != timing.roi
+                or abs(self.mmc.getExposure() - timing.exposure_ms) > 0.0001
+            )
+            if plan != self._live_plan or camera_changed:
                 if restart_sequence:
                     self.mmc.stopSequenceAcquisition()
-                if self._live_plan is not None:
-                    self._release_live_readout()
-                else:
-                    self.opm_nidaq.reset_outputs()
+                self._release_live_readout()
                 if plan:
                     self._live_timing = self._live_readout.enter_context(
-                        confocal_readout(self.mmc, plan)
+                        confocal_readout(self.mmc, self.opm_nidaq, plan)
                     )
                     self._live_plan = plan
         except (RuntimeError, ValueError) as exc:
             if self.mmc.isSequenceRunning():
                 self.mmc.stopSequenceAcquisition()
             self._release_live_readout()
-            self._notify_live_timing(span, str(exc))
+            self._notify_live_timing(image_mirror_range_um, str(exc))
             raise
         timing = self._live_timing
-        self._notify_live_timing(span, timing)
+        self._notify_live_timing(image_mirror_range_um, timing)
         current_exposure_ms = round(float(self.mmc.getExposure()), 1)
         exposure_ms = current_exposure_ms
 

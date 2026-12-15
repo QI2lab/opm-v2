@@ -867,9 +867,6 @@ def run_ao_optimization(
     # trigger properties require direct property access.
     if (daq_mode == CONFOCAL) != (confocal is not None):
         raise ValueError("Confocal AO requires a matching confocal timing plan")
-    if confocal is None:
-        prepare_internal_snap(mmc)
-        mmc.setExposure(float(exposure_ms))
 
     # get the current stage position
     stage_position = {
@@ -880,13 +877,16 @@ def run_ao_optimization(
 
     if daq_mode not in ("projection", CONFOCAL):
         image_mirror_range_um = None
-    camera = ExitStack()
+    cleanup = ExitStack()
     timing = None
     try:
-        if confocal is not None:
-            daq.reset_outputs()
-            timing = camera.enter_context(confocal_readout(mmc, confocal))
+        if confocal:
+            timing = cleanup.enter_context(confocal_readout(mmc, daq, confocal))
             exposure_ms = timing.exposure_ms
+        else:
+            prepare_internal_snap(mmc)
+            mmc.setExposure(float(exposure_ms))
+            cleanup.callback(daq.stop_waveform_playback)
         daq.set_acquisition_params(
             scan_type="projection" if timing else daq_mode,
             channel_states=channel_states,
@@ -955,7 +955,7 @@ def run_ao_optimization(
             "image_mirror_range_um": image_mirror_range_um,
             "pos_idx": 0 if pos_idx is None else pos_idx,
         }
-        if timing is not None and confocal is not None:
+        if timing and confocal:
             metadata["confocal"] = {
                 **asdict(timing),
                 "sweep_ms": timing.sweep_ms,
@@ -1256,13 +1256,7 @@ def run_ao_optimization(
     except AOCancelled:
         return False
     finally:
-        try:
-            if confocal is not None:
-                daq.reset_outputs()
-            else:
-                daq.stop_waveform_playback()
-        finally:
-            camera.close()
+        cleanup.close()
 
     if save_dir_path:
         _save_and_plot_ao_run(

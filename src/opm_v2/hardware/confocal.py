@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
     from pymmcore_plus import CMMCorePlus
 
+    from opm_v2.hardware.OPMNIDAQ import OPMNIDAQ
+
 
 CONFOCAL = "confocal projection"
 DIRECTIONS = {"Top to bottom": "FORWARD", "Bottom to top": "BACKWARD"}
@@ -42,6 +44,11 @@ SOURCE = "OUTPUT TRIGGER SOURCE[1]"
 POLARITY = "OUTPUT TRIGGER POLARITY[1]"
 DELAY = "OUTPUT TRIGGER DELAY[1]"
 PERIOD = "OUTPUT TRIGGER PERIOD[1]"
+UNITS = {
+    f"{LINE} UNITS": "MICROSECONDS",
+    "OUTPUT TRIGGER PERIOD UNITS": "MILLISECONDS",
+    "OUTPUT TRIGGER DELAY UNITS": "MILLISECONDS",
+}
 
 
 @dataclass(frozen=True)
@@ -74,10 +81,8 @@ def plan_confocal(
 ) -> ConfocalTiming:
     """Resolve the same shutter geometry for Live and every AO schedule."""
     acq = config["acq_config"]
-    settings = {
-        **DEFAULT_CONFOCAL,
-        **acq.get("confocal_ao" if ao else "confocal_live", {}),
-    }
+    section = "confocal_ao" if ao else "confocal_live"
+    settings = DEFAULT_CONFOCAL | acq.get(section, {})
     direction = settings["direction"]
     width = int(settings["width_rows"])
     offset = float(settings["offset_rows"])
@@ -92,33 +97,26 @@ def plan_confocal(
         )
     if not all(isfinite(v) and v > 0 for v in (scan_um, pixel_um, sweep_ms)):
         raise ValueError("Confocal range, pixel size and sweep time must be positive")
-    # Match the AREA Projection subarray after the Fusion BT rounds down to
-    # multiples of four. Equal margins preserve the same physical center.
+    # Fusion BT rounds the standard Projection crop down to four-row blocks.
     scan_rows = 4 * (int(scan_um / pixel_um) // 4)
-    margin = 4 * ceil((width / 2 + abs(offset)) / 4)
-    height = int(settings["roi_rows"]) or scan_rows + 2 * margin
-    if scan_rows <= 0 or height % 4 or height < scan_rows + width + 2 * abs(offset):
+    padding = width + 2 * abs(offset)
+    minimum = scan_rows + padding
+    height = int(settings["roi_rows"]) or scan_rows + 8 * ceil(padding / 8)
+    if not scan_rows or height % 4 or height < minimum:
         raise ValueError(
-            f"Use Auto or a multiple of 4 with at least {scan_rows + width + 2 * abs(offset):g} ROI rows"
+            f"Use Auto or a multiple of 4 with at least {minimum:g} ROI rows"
         )
     crop = acq["camera_roi"]
     x, y, w, h = camera_roi_from_center(
-        (crop["center_x"], crop["center_y"]), (int(crop["crop_x"]), height)
+        (crop["center_x"], crop["center_y"]), (crop["crop_x"], height)
     )
-    y = 4 * (y // 4)
-    if h <= width or w <= 0 or min(x, y) < 0 or max(x + w, y + h) > 2304:
-        raise ValueError(
-            f"Confocal sweep and slit do not fit the sensor ROI {(x, y, w, h)}"
-        )
+    y -= y % 4
+    if w <= 0 or min(x, y) < 0 or max(x + w, y + h) > 2304:
+        raise ValueError(f"Confocal ROI {(x, y, w, h)} does not fit the sensor")
     line_us = 1000 * sweep_ms / h
-    if not MIN_LINE_US <= line_us <= MAX_LINE_US:
+    if not MIN_LINE_US <= line_us <= MAX_LINE_US or scan_rows * line_us < 200:
         raise ValueError(
-            f"For {h} rows, set ROI sweep between "
-            f"{h * MIN_LINE_US / 1000:.4f} and {h * MAX_LINE_US / 1000:.4f} ms"
-        )
-    if scan_rows * line_us < 200:
-        raise ValueError(
-            "Use a slower sweep for at least two 10 kHz projection samples"
+            f"Use {MIN_LINE_US:g} to {MAX_LINE_US:g} µs per row and at least 0.2 ms per projection"
         )
     return ConfocalTiming(
         (x, y, w, h),
@@ -133,77 +131,11 @@ def plan_confocal(
     )
 
 
-def _write(core: CMMCorePlus, camera: str, prop: str, value: str | float) -> str:
-    """Wait for the camera and verify enumerated properties after every change."""
-    core.setProperty(camera, prop, value)
-    core.waitForDevice(camera)
-    actual = core.getProperty(camera, prop)
-    if isinstance(value, str) and actual != value:
-        raise RuntimeError(f"{prop} read back {actual!r}, requested {value!r}")
-    return actual
-
-
-def _program_readout(
-    core: CMMCorePlus, camera: str, plan: ConfocalTiming
-) -> ConfocalTiming:
-    """Program the rolling slit and use the measured row interval for the DAQ."""
-    prepare_internal_snap(core, camera)
-    # HamamatsuHam rejects clearROI in PROGRESSIVE mode.
-    apply_camera_settings(core, camera, roi=plan.roi)
-    for prop, value in (
-        (KIND, "LOW"),
-        ("SENSOR MODE", "PROGRESSIVE"),
-        ("READOUT DIRECTION", DIRECTIONS[plan.direction]),
-        (f"{LINE} UNITS", "MICROSECONDS"),
-        ("OUTPUT TRIGGER PERIOD UNITS", "MILLISECONDS"),
-        ("OUTPUT TRIGGER DELAY UNITS", "MILLISECONDS"),
-    ):
-        _write(core, camera, prop, value)
-    if tuple(core.getROI()) != plan.roi:
-        raise RuntimeError(f"Confocal ROI {plan.roi} was changed to {core.getROI()}")
-    line_us = float(_write(core, camera, LINE, plan.line_us))
-    # The adapter reports line time to 0.0001 us and the camera quantizes
-    # in ~0.206 us steps. Reject stale or clamped intervals.
-    if not (0 < line_us and abs(line_us - plan.line_us) <= 0.21):
-        raise RuntimeError(f"Unexpected camera line interval {line_us} us")
-    requested = (plan.width_rows * line_us + EXPOSURE_OFFSET_US) / 1000
-    core.setExposure(requested)
-    core.waitForDevice(camera)
-    exposure = core.getExposure()
-    width = (exposure * 1000 - EXPOSURE_OFFSET_US) / line_us
-    if not abs(width - plan.width_rows) < 0.1:
-        raise RuntimeError(
-            f"Camera accepted a {width:.2f}-row slit, requested {plan.width_rows}"
-        )
-    _write(core, camera, POLARITY, "POSITIVE")
-    # PROGRAMABLE is the spelling exposed by HamamatsuHam.
-    _write(core, camera, KIND, "PROGRAMABLE")
-    _write(core, camera, SOURCE, "VSYNC")
-    # The pulse replaces the global exposure signal for ordinary Projection.
-    requested_delay = plan.delay_ms * line_us / plan.line_us
-    delay = float(_write(core, camera, DELAY, requested_delay))
-    gate = plan.scan_rows * line_us / 1000
-    actual_gate = float(_write(core, camera, PERIOD, gate))
-    if not (
-        abs(delay - requested_delay) <= 0.0021
-        and actual_gate > 0
-        and abs(actual_gate - gate) <= 0.0021
-    ):
-        raise RuntimeError(f"Unexpected TIMING 2 pulse {delay} ms + {actual_gate} ms")
-    # HamamatsuHam emits one setup pulse even with acquisition stopped. On
-    # PFI0 it rises one exposure + delay after the last write. Let it fall
-    # with the DAQ disarmed, once per configuration, before any real snap.
-    sleep((exposure + delay + actual_gate) / 1000 + 0.05)
-    return replace(
-        plan, line_us=line_us, exposure_ms=exposure, delay_ms=delay, gate_ms=actual_gate
-    )
-
-
 @contextmanager
 def confocal_readout(
-    core: CMMCorePlus, plan: ConfocalTiming
+    core: CMMCorePlus, daq: OPMNIDAQ, plan: ConfocalTiming
 ) -> Iterator[ConfocalTiming]:
-    """Own a stopped camera until the caller has stopped its confocal DAQ tasks."""
+    """Disarm the DAQ around both changes of the Fusion BT timing output."""
     camera = core.getCameraDevice()
     if core.isSequenceRunning():
         raise RuntimeError("Stop the camera before changing light-sheet readout")
@@ -211,36 +143,71 @@ def confocal_readout(
         raise RuntimeError(f"{camera} does not support light-sheet readout")
     if core.getProperty(camera, "SENSOR MODE") != "AREA":
         raise RuntimeError("Confocal projection must start from AREA sensor mode")
+
+    def write(prop: str, value: str | float) -> str:
+        core.setProperty(camera, prop, value)
+        core.waitForDevice(camera)
+        actual = core.getProperty(camera, prop)
+        if isinstance(value, str) and actual != value:
+            raise RuntimeError(f"{prop} read back {actual!r}, requested {value!r}")
+        return actual
+
+    # Switching to AREA alone leaves the programmable pulse enabled. Restore
+    # the original units before their values and enable the output last.
     roi, exposure = tuple(core.getROI()), core.getExposure()
-    # Save the pulse in the original units. Switching back to AREA alone
-    # leaves the programmable output enabled on the Fusion BT.
-    props = (
-        "SENSOR MODE",
-        f"{LINE} UNITS",
-        "OUTPUT TRIGGER PERIOD UNITS",
-        "OUTPUT TRIGGER DELAY UNITS",
-        PERIOD,
-        DELAY,
-        SOURCE,
-        POLARITY,
-        KIND,
-        *(prop for prop, _ in INTERNAL_TRIGGER_PROPERTIES),
-    )
+    triggers = dict(INTERNAL_TRIGGER_PROPERTIES)
+    props = ("SENSOR MODE", *UNITS, PERIOD, DELAY, SOURCE, POLARITY, KIND, *triggers)
     saved = {p: core.getProperty(camera, p) for p in props}
+    daq.reset_outputs()
     try:
-        yield _program_readout(core, camera, plan)
+        prepare_internal_snap(core, camera)
+        # HamamatsuHam rejects clearROI in PROGRESSIVE mode.
+        apply_camera_settings(core, camera, roi=plan.roi)
+        write(KIND, "LOW")
+        write("SENSOR MODE", "PROGRESSIVE")
+        write("READOUT DIRECTION", DIRECTIONS[plan.direction])
+        for prop, unit in UNITS.items():
+            write(prop, unit)
+        if tuple(core.getROI()) != plan.roi:
+            raise RuntimeError(f"Confocal ROI {plan.roi} changed to {core.getROI()}")
+
+        # The camera quantizes line time in steps of about 0.206 µs.
+        line = float(write(LINE, plan.line_us))
+        if not (line > 0 and abs(line - plan.line_us) <= 0.21):
+            raise RuntimeError(f"Unexpected camera line interval {line} us")
+        core.setExposure((plan.width_rows * line + EXPOSURE_OFFSET_US) / 1000)
+        core.waitForDevice(camera)
+        row_ms = core.getExposure()
+        width = (row_ms * 1000 - EXPOSURE_OFFSET_US) / line
+        if not abs(width - plan.width_rows) < 0.1:
+            raise RuntimeError(
+                f"Camera accepted a {width:.2f}-row slit, requested {plan.width_rows}"
+            )
+
+        write(POLARITY, "POSITIVE")
+        write(KIND, "PROGRAMABLE")  # Adapter spelling.
+        write(SOURCE, "VSYNC")
+        requested = plan.delay_ms * line / plan.line_us
+        gate = plan.scan_rows * line / 1000
+        delay = float(write(DELAY, requested))
+        period = float(write(PERIOD, gate))
+        if not (abs(delay - requested) <= 0.0021 and abs(period - gate) <= 0.0021):
+            raise RuntimeError(f"Unexpected TIMING 2 pulse {delay} ms + {period} ms")
+        # Let the adapter's setup pulse fall before arming projection.
+        sleep((row_ms + delay + period) / 1000 + 0.05)
+        try:
+            yield replace(
+                plan, line_us=line, exposure_ms=row_ms, delay_ms=delay, gate_ms=period
+            )
+        finally:
+            daq.reset_outputs()
     finally:
         if core.isSequenceRunning():
             core.stopSequenceAcquisition()
         core.clearCircularBuffer()
         for prop, value in saved.items():
             if core.getProperty(camera, prop) != value:
-                _write(
-                    core,
-                    camera,
-                    prop,
-                    float(value) if prop in (PERIOD, DELAY) else value,
-                )
+                write(prop, float(value) if prop in (PERIOD, DELAY) else value)
         apply_camera_settings(core, camera, roi=roi)
         core.setExposure(exposure)
         core.waitForDevice(camera)
