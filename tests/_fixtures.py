@@ -176,8 +176,8 @@ class OpmConfigFactory:
                 "acq_config": {
                     "opm_mode": mode,
                     "o2o3_mode": "none",
-                    "confocal_live": {"roi_rows": 0, "width_rows": 8, "sweep_ms": 20},
-                    "confocal_ao": {"roi_rows": 0, "width_rows": 8, "sweep_ms": 20},
+                    "confocal_live": {"width_rows": 8},
+                    "confocal_ao": {"width_rows": 8},
                     "camera_roi": {
                         "center_x": self.camera_width // 2,
                         "center_y": self.camera_height // 2,

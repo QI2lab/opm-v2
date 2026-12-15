@@ -5,37 +5,36 @@ import pytest
 from opm_v2.hardware.confocal import plan_confocal
 
 
-def plan(*, ao=False, **settings):
+def plan(*, projection_ms=300, **settings):
     acq = {
         "camera_roi": {"center_x": 1050, "center_y": 1151, "crop_x": 1900},
-        "confocal_ao" if ao else "confocal_live": settings,
+        "confocal_live": settings,
     }
-    return plan_confocal({"acq_config": acq}, 100, 0.115, ao=ao)
+    return plan_confocal({"acq_config": acq}, 100, 0.115, projection_ms)
 
 
-def test_confocal_sweep_means_complete_sensor_roi():
+def test_confocal_projection_timing():
     timing = plan()
     assert timing.roi == (100, 700, 1900, 900)
     assert timing.scan_rows == 868
-    assert timing.sweep_ms == pytest.approx(300)
-    assert timing.line_us == pytest.approx(300_000 / 900)
+    assert timing.line_us == pytest.approx(300_000 / 868)
     assert timing.exposure_ms == pytest.approx((32 * timing.line_us + 3.029411) / 1000)
     assert timing.gate_ms == pytest.approx(868 * timing.line_us / 1000)
     assert timing.delay_ms == 0
 
 
-def test_fixed_roi_keeps_the_same_projection_while_selecting_depth():
-    fixed = {"roi_rows": 2148, "sweep_ms": 300 * 2148 / 868}
-    wide = plan(width_rows=1280, **fixed)
+def test_same_projection_while_selecting_depth():
+    wide = plan(width_rows=1280)
     assert wide.roi == (100, 76, 1900, 2148)
-    assert wide.projection_ms == 300
+    assert wide.gate_ms == 300
     assert wide.delay_ms == 0
     for offset in (-128, 0, 128):
-        narrow = plan(width_rows=128, offset_rows=offset, **fixed)
-        assert narrow.roi == wide.roi
+        narrow = plan(width_rows=128, offset_rows=offset)
         assert narrow.line_us == wide.line_us
         assert narrow.gate_ms == wide.gate_ms
-        assert narrow.delay_ms == pytest.approx((576 + offset) * wide.line_us / 1000)
+        assert narrow.delay_ms == pytest.approx(
+            (abs(offset) + offset) * wide.line_us / 1000
+        )
 
 
 @pytest.mark.parametrize(
@@ -44,16 +43,11 @@ def test_fixed_roi_keeps_the_same_projection_while_selecting_depth():
         {"width_rows": 2},
         {"width_rows": 4.5},
         {"width_rows": 2000},
-        {"sweep_ms": 1},
-        {"sweep_ms": 900},
-        {"sweep_ms": float("nan")},
+        {"projection_ms": 1},
+        {"projection_ms": 900},
+        {"projection_ms": float("nan")},
         {"offset_rows": float("inf")},
-        {"direction": "alternating"},
-        {"ao": True, "direction": "Bottom to top"},
         {"offset_rows": 2000},
-        {"roi_rows": 899},
-        {"roi_rows": 901},
-        {"roi_rows": 900, "offset_rows": -0.5},
     ],
 )
 def test_confocal_invalid_geometry(settings):

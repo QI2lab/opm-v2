@@ -274,8 +274,7 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
                     "num_scan_positions": 3,
                     "num_tile_positions": 4,
                 },
-                "confocal_live": {"direction": "Bottom to top"},
-                "confocal_ao": {"width_rows": 41, "roi_rows": 112},
+                "confocal_ao": {"width_rows": 41},
                 "stage_scan": {"max_stage_scan_range_um": 321.0},
             }
         },
@@ -295,11 +294,6 @@ def test_custom_widget_loads_reusable_configuration_without_resetting_it(
     assert settings.cmbx_ao_accept.currentText() == "accept all"
     assert settings.cmbx_ao_modes.currentText() == "high order first"
     assert settings.cmbx_ao_daq_mode.currentText() == "projection"
-    assert (
-        settings.widgets["confocal_live"]["direction"].currentText() == "Bottom to top"
-    )
-    assert settings.value()["acq_config"]["confocal_ao"]["direction"] == "Top to bottom"
-    assert settings.widgets["confocal_ao"]["roi_rows"].value() == 112
     assert settings.widgets["confocal_ao"]["width_rows"].value() == 41
     assert settings.spbx_averaged_frames.value() == 7
     assert settings.spbx_num_scan_positions.value() == 3
@@ -428,11 +422,6 @@ def test_every_custom_combo_box_option_persists(
         (
             settings.cmbx_ao_active_channel,
             ("acq_config", "AO", "active_channel_id"),
-            str,
-        ),
-        (
-            settings.widgets["confocal_live"]["direction"],
-            ("acq_config", "confocal_live", "direction"),
             str,
         ),
     ]

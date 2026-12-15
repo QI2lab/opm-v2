@@ -94,7 +94,7 @@ def _ao_camera_payload(config: dict, ao: dict, pixel_size_um: float) -> dict:
         camera_crop_y = int(ao["image_mirror_range_um"] / pixel_size_um)
     elif daq_mode == CONFOCAL:
         return {
-            "exposure_ms": ao["exposure_ms"],
+            "exposure_ms": ao["confocal"]["exposure_ms"],
             "camera_crop": list(ao["confocal"]["roi"]),
         }
     else:
@@ -179,10 +179,13 @@ def _ao_payload(
     }
     if ao_config["daq_mode"] == CONFOCAL:
         timing = plan_confocal(
-            config, ao_config["image_mirror_range_um"], pixel_size_um, ao=True
+            config,
+            payload["image_mirror_range_um"],
+            pixel_size_um,
+            payload["exposure_ms"],
+            ao=True,
         )
         payload["confocal"] = asdict(timing)
-        payload["exposure_ms"] = timing.exposure_ms
     return payload
 
 

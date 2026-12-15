@@ -2350,12 +2350,12 @@ class OPMAppController:
             self._updating_live_state = updating
 
     def _notify_live_timing(
-        self, span: float, timing: ConfocalTiming | str | None
+        self, span: float, exposure_ms: float, timing: ConfocalTiming | str | None
     ) -> None:
         """Send camera readback to the optional GUI from either acquisition thread."""
         if self.opm_settings_widget is not None:
             self.opm_settings_widget.live_timing_changed.emit(
-                span, self.mmc.getPixelSizeUm(), timing
+                span, self.mmc.getPixelSizeUm(), exposure_ms, timing
             )
 
     def _update_live_state_once(self) -> None:
@@ -2399,25 +2399,49 @@ class OPMAppController:
             for channel_id in self.config["OPM"]["channel_ids"]
         ]
 
+        # During progressive readout the camera reports the slit integration.
+        # Keep the projection duration until the user edits the exposure.
+        timing = self._live_timing
+        camera_ms = float(self.mmc.getExposure())
+        row_unchanged = (
+            timing is not None and abs(camera_ms - timing.exposure_ms) <= 0.0001
+        )
+        exposure_ms = (
+            self._live_plan.gate_ms
+            if row_unchanged and self._live_plan is not None
+            else round(camera_ms, 1)
+        )
+        if scan_type == "projection" and exposure_ms < MIN_PROJECTION_EXPOSURE:
+            self.warning(
+                "PROJECTION EXPOSURE TOO LOW",
+                f"Requested exposure: {exposure_ms} ms",
+                f"Defaulting to {DEFAULT_PROJECTION_EXPOSURE} ms",
+            )
+            exposure_ms = DEFAULT_PROJECTION_EXPOSURE
+
         restart_sequence = self.mmc.isSequenceRunning()
         try:
             plan = (
                 plan_confocal(
-                    self.config, image_mirror_range_um, self.mmc.getPixelSizeUm()
+                    self.config,
+                    image_mirror_range_um,
+                    self.mmc.getPixelSizeUm(),
+                    exposure_ms,
                 )
                 if opm_mode == "2-Confocal Projection"
                 else None
             )
-            timing = self._live_timing
             camera_changed = timing and (
-                tuple(self.mmc.getROI()) != timing.roi
-                or abs(self.mmc.getExposure() - timing.exposure_ms) > 0.0001
+                tuple(self.mmc.getROI()) != timing.roi or not row_unchanged
             )
             if plan != self._live_plan or camera_changed:
                 if restart_sequence:
                     self.mmc.stopSequenceAcquisition()
                 self._release_live_readout()
                 if plan:
+                    # The readout context restores this exposure on exit or MDA handoff.
+                    if round(self.mmc.getExposure(), 1) != exposure_ms:
+                        apply_camera_settings(self.mmc, camera, exposure_ms=exposure_ms)
                     self._live_timing = self._live_readout.enter_context(
                         confocal_readout(self.mmc, self.opm_nidaq, plan)
                     )
@@ -2426,52 +2450,41 @@ class OPMAppController:
             if self.mmc.isSequenceRunning():
                 self.mmc.stopSequenceAcquisition()
             self._release_live_readout()
-            self._notify_live_timing(image_mirror_range_um, str(exc))
+            self._notify_live_timing(image_mirror_range_um, exposure_ms, str(exc))
             raise
         timing = self._live_timing
-        self._notify_live_timing(image_mirror_range_um, timing)
-        current_exposure_ms = round(float(self.mmc.getExposure()), 1)
-        exposure_ms = current_exposure_ms
-
-        # Define the y cropping and check for valid exposures
-        if timing:
-            crop_y = timing.roi[3]
-        elif scan_type == "projection":
-            crop_y = int(image_mirror_range_um / self.mmc.getPixelSizeUm())
-            if exposure_ms < MIN_PROJECTION_EXPOSURE:
-                self.warning(
-                    "PROJECTION EXPOSURE TOO LOW",
-                    f"Requested exposure: {exposure_ms} ms",
-                    f"Defaulting to {DEFAULT_PROJECTION_EXPOSURE} ms",
-                )
-                exposure_ms = DEFAULT_PROJECTION_EXPOSURE
-        else:
-            crop_y = int(self.mmc.getProperty("ImageCameraCrop", "Label"))
+        self._notify_live_timing(image_mirror_range_um, exposure_ms, timing)
 
         # Set the acquisition parameters
         self.opm_nidaq.set_acquisition_params(
             scan_type=scan_type,
             channel_states=channel_states,
             image_mirror_range_um=image_mirror_range_um,
-            exposure_ms=timing.projection_ms if timing else exposure_ms,
+            exposure_ms=exposure_ms,
             laser_blanking=True if timing else daq_config["laser_blanking"],
             simultaneous=active_channel_id in COMBINED_CHANNELS,
         )
 
-        roi = (
-            timing.roi
-            if timing
-            else tuple(
+        if timing:
+            roi = timing.roi
+        else:
+            crop_y = (
+                int(image_mirror_range_um / self.mmc.getPixelSizeUm())
+                if scan_type == "projection"
+                else int(self.mmc.getProperty("ImageCameraCrop", "Label"))
+            )
+            roi = tuple(
                 camera_roi_from_center(
                     (camera_roi["center_x"], camera_roi["center_y"]),
                     (camera_roi["crop_x"], crop_y),
                 )
             )
-        )
         roi_changed = tuple(self.mmc.getROI()) != roi
         # Hamamatsu returns quantized exposure readbacks; compare at the same
         # precision used to configure the preview waveform.
-        exposure_changed = current_exposure_ms != exposure_ms
+        exposure_changed = (
+            timing is None and round(self.mmc.getExposure(), 1) != exposure_ms
+        )
         if (
             not roi_changed
             and not exposure_changed

@@ -882,7 +882,6 @@ def run_ao_optimization(
     try:
         if confocal:
             timing = cleanup.enter_context(confocal_readout(mmc, daq, confocal))
-            exposure_ms = timing.exposure_ms
         else:
             prepare_internal_snap(mmc)
             mmc.setExposure(float(exposure_ms))
@@ -892,7 +891,7 @@ def run_ao_optimization(
             channel_states=channel_states,
             image_mirror_range_um=image_mirror_range_um,
             laser_blanking=True,
-            exposure_ms=timing.projection_ms if timing else exposure_ms,
+            exposure_ms=exposure_ms,
         )
         daq.prepare_waveforms()
         daq.start_waveform_playback()
@@ -951,16 +950,12 @@ def run_ao_optimization(
             "modes_to_optimize_names": [mode_names[i] for i in modes_to_optimize],
             "mode_acceptance": mode_acceptance,
             "channel_states": channel_states,
-            "channel_exposure_ms": exposure_ms,
+            "channel_exposure_ms": timing.exposure_ms if timing else exposure_ms,
             "image_mirror_range_um": image_mirror_range_um,
             "pos_idx": 0 if pos_idx is None else pos_idx,
         }
-        if timing and confocal:
-            metadata["confocal"] = {
-                **asdict(timing),
-                "sweep_ms": timing.sweep_ms,
-                "requested_sweep_ms": confocal.sweep_ms,
-            }
+        if timing:
+            metadata["confocal"] = asdict(timing)
         if verbose:
             print("\n++++++++    STARTING SENSORLESS AO LOOP    ++++++++\n")
 

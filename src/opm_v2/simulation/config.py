@@ -32,7 +32,8 @@ def load_demo_live_controls(core: CMMCorePlus, live_mode: str = "1-Projection") 
             core.defineStateLabel(label, 0, state)
         core.loadDevice("ImageGalvoMirrorRange", "DemoCamera", "DStage")
         core.initializeDevice("ImageGalvoMirrorRange")
-        core.setPosition("ImageGalvoMirrorRange", 32 * core.getPixelSizeUm())
+        # Allow the default 150 ms projection within the Fusion BT line-time range.
+        core.setPosition("ImageGalvoMirrorRange", 160 * core.getPixelSizeUm())
         core.waitForDevice("ImageGalvoMirrorRange")
         core.defineStateLabel("Laser", 1, "405nm")
         modes = ("0-Standard", "1-Projection", "2-Confocal Projection")
@@ -109,9 +110,8 @@ def prepare_demo_config(core: CMMCorePlus, config: dict, directory: Path) -> dic
         opm["stage_explorer_scratch_dir"] = str(directory / "scratch")
         acquisition["AO"]["save_dir_path"] = str(directory / "ao")
         max_scan_range = height * core.getPixelSizeUm()
-        # Demo Live starts at 32 scan rows on a much smaller sensor.
         for section in ("confocal_live", "confocal_ao"):
-            acquisition[section] = dict(DEFAULT_CONFOCAL, width_rows=8, sweep_ms=20)
+            acquisition[section] = dict(DEFAULT_CONFOCAL, width_rows=8)
         acquisition["AO"]["image_mirror_range_um"] = min(
             acquisition["AO"]["image_mirror_range_um"], max_scan_range
         )

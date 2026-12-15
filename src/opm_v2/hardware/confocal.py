@@ -24,14 +24,7 @@ if TYPE_CHECKING:
 
 
 CONFOCAL = "confocal projection"
-DIRECTIONS = {"Top to bottom": "FORWARD", "Bottom to top": "BACKWARD"}
-DEFAULT_CONFOCAL = {
-    "direction": "Top to bottom",
-    "width_rows": 32,
-    "roi_rows": 0,
-    "sweep_ms": 300.0,
-    "offset_rows": 0.0,
-}
+DEFAULT_CONFOCAL = {"width_rows": 32, "offset_rows": 0.0}
 
 # C15440-20UP manual, sections 11-2-3 through 11-2-6. VSYNC marks the
 # beginning of readout, when the first row has already finished exposing.
@@ -53,10 +46,9 @@ UNITS = {
 
 @dataclass(frozen=True)
 class ConfocalTiming:
-    """One ROI sweep, with sensor, slit and waveform times kept distinct."""
+    """Camera settings for a fixed projection ramp. Exposure is per row."""
 
     roi: tuple[int, int, int, int]
-    direction: str
     width_rows: int
     offset_rows: float
     scan_rows: int
@@ -65,69 +57,57 @@ class ConfocalTiming:
     delay_ms: float
     gate_ms: float
 
-    @property
-    def sweep_ms(self) -> float:
-        """Time to read the entire camera ROI, including the margins."""
-        return self.roi[3] * self.line_us / 1000
-
-    @property
-    def projection_ms(self) -> float:
-        """Duration of the existing 10 kHz Projection ramp."""
-        return round(self.gate_ms, 1)
-
 
 def plan_confocal(
-    config: dict, scan_um: float, pixel_um: float, *, ao: bool = False
+    config: dict,
+    scan_um: float,
+    pixel_um: float,
+    projection_ms: float,
+    *,
+    ao: bool = False,
 ) -> ConfocalTiming:
-    """Resolve the same shutter geometry for Live and every AO schedule."""
+    """Match the rolling shutter to the standard projection's range and exposure."""
     acq = config["acq_config"]
     section = "confocal_ao" if ao else "confocal_live"
     settings = DEFAULT_CONFOCAL | acq.get(section, {})
-    direction = settings["direction"]
     width = int(settings["width_rows"])
     offset = float(settings["offset_rows"])
-    sweep_ms = float(settings["sweep_ms"])
-    if direction not in DIRECTIONS:
-        raise ValueError(f"Invalid confocal readout direction {direction!r}")
-    if ao and DIRECTIONS[direction] != "FORWARD":
-        raise ValueError("Use Top to bottom for AO to match the projection sweep")
     if width < 3 or width != settings["width_rows"] or not isfinite(offset):
         raise ValueError(
             "Confocal slit requires at least 3 whole rows and a finite offset"
         )
-    if not all(isfinite(v) and v > 0 for v in (scan_um, pixel_um, sweep_ms)):
-        raise ValueError("Confocal range, pixel size and sweep time must be positive")
+    if not all(isfinite(v) and v > 0 for v in (scan_um, pixel_um, projection_ms)):
+        raise ValueError("Projection range, pixel size and exposure must be positive")
     # Fusion BT rounds the standard Projection crop down to four-row blocks.
     scan_rows = 4 * (int(scan_um / pixel_um) // 4)
-    padding = width + 2 * abs(offset)
-    minimum = scan_rows + padding
-    height = int(settings["roi_rows"]) or scan_rows + 8 * ceil(padding / 8)
-    if not scan_rows or height % 4 or height < minimum:
+    if not scan_rows:
+        raise ValueError("Projection must cover at least four sensor rows")
+    line_us = 1000 * projection_ms / scan_rows
+    if not MIN_LINE_US <= line_us <= MAX_LINE_US or projection_ms < 0.2:
         raise ValueError(
-            f"Use Auto or a multiple of 4 with at least {minimum:g} ROI rows"
+            f"For {scan_um:g} µm use a projection exposure of "
+            f"{max(0.2, MIN_LINE_US * scan_rows / 1000):.3f} to "
+            f"{MAX_LINE_US * scan_rows / 1000:.3f} ms"
         )
+    # Pad the sensor symmetrically for the slit and its travel before/after the ramp.
+    margin = 4 * ceil((width / 2 + abs(offset)) / 4)
+    height = scan_rows + 2 * margin
     crop = acq["camera_roi"]
     x, y, w, h = camera_roi_from_center(
         (crop["center_x"], crop["center_y"]), (crop["crop_x"], height)
     )
     y -= y % 4
     if w <= 0 or min(x, y) < 0 or max(x + w, y + h) > 2304:
-        raise ValueError(f"Confocal ROI {(x, y, w, h)} does not fit the sensor")
-    line_us = 1000 * sweep_ms / h
-    if not MIN_LINE_US <= line_us <= MAX_LINE_US or scan_rows * line_us < 200:
-        raise ValueError(
-            f"Use {MIN_LINE_US:g} to {MAX_LINE_US:g} µs per row and at least 0.2 ms per projection"
-        )
+        raise ValueError("Projection, slit and offset do not fit the camera sensor")
     return ConfocalTiming(
         (x, y, w, h),
-        direction,
         width,
         offset,
         scan_rows,
         line_us,
         (width * line_us + EXPOSURE_OFFSET_US) / 1000,
-        ((h - scan_rows - width) / 2 + offset) * line_us / 1000,
-        scan_rows * line_us / 1000,
+        (margin - width / 2 + offset) * line_us / 1000,
+        projection_ms,
     )
 
 
@@ -165,7 +145,7 @@ def confocal_readout(
         apply_camera_settings(core, camera, roi=plan.roi)
         write(KIND, "LOW")
         write("SENSOR MODE", "PROGRESSIVE")
-        write("READOUT DIRECTION", DIRECTIONS[plan.direction])
+        write("READOUT DIRECTION", "FORWARD")
         for prop, unit in UNITS.items():
             write(prop, unit)
         if tuple(core.getROI()) != plan.roi:
@@ -188,10 +168,11 @@ def confocal_readout(
         write(KIND, "PROGRAMABLE")  # Adapter spelling.
         write(SOURCE, "VSYNC")
         requested = plan.delay_ms * line / plan.line_us
-        gate = plan.scan_rows * line / 1000
         delay = float(write(DELAY, requested))
-        period = float(write(PERIOD, gate))
-        if not (abs(delay - requested) <= 0.0021 and abs(period - gate) <= 0.0021):
+        period = float(write(PERIOD, plan.gate_ms))
+        if not (
+            abs(delay - requested) <= 0.0021 and abs(period - plan.gate_ms) <= 0.0021
+        ):
             raise RuntimeError(f"Unexpected TIMING 2 pulse {delay} ms + {period} ms")
         # Let the adapter's setup pulse fall before arming projection.
         sleep((row_ms + delay + period) / 1000 + 0.05)

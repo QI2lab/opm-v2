@@ -68,29 +68,17 @@ def test_confocal_live_edits_copy_and_restore(live_microscope, qtbot):
         assert core.getProperty(devices.camera, KIND) == "PROGRAMABLE"
         assert core.getProperty(devices.camera, SOURCE) == "VSYNC"
         assert frame.slit_rows == 8 and not frame.reverse
-        assert frame.roi[3] == 40
-        assert daq.scan_type == "projection" and daq.exposure_ms == pytest.approx(16)
-        assert controller._live_timing.sweep_ms == pytest.approx(20)
-        assert controller._live_timing.line_us == pytest.approx(500)
+        assert frame.roi[3] == previous.roi[3] + 8
+        assert daq.scan_type == "projection" and daq.exposure_ms == previous.exposure_ms
+        assert controller._live_timing.line_us == pytest.approx(375)
         assert np.all(np.diff(frame.clock.galvos[:, 0]) > 0)
-        assert "500.000" in settings.live_timing.text()
-        reflected = _next_frame(
-            devices, qtbot, lambda: fields["direction"].setCurrentText("Bottom to top")
-        )
-        assert reflected.reverse
-        np.testing.assert_array_equal(reflected.clock.galvos, frame.clock.galvos)
-        assert "Alignment check" in settings.live_timing.text()
-        assert not settings.copy_live_button.isEnabled()
-        _next_frame(
-            devices, qtbot, lambda: fields["direction"].setCurrentText("Top to bottom")
-        )
-        fixed = _next_frame(devices, qtbot, lambda: fields["roi_rows"].setValue(48))
+        assert "375.000" in settings.live_timing.text()
         delayed = _next_frame(devices, qtbot, lambda: fields["offset_rows"].setValue(2))
-        np.testing.assert_array_equal(delayed.clock.galvos, fixed.clock.galvos)
-        assert delayed.delay_rows == pytest.approx(fixed.delay_rows + 2, abs=0.01)
+        np.testing.assert_array_equal(delayed.clock.galvos, frame.clock.galvos)
+        assert delayed.delay_rows == pytest.approx(6, abs=0.01)
         settings.cmbx_ao_daq_mode.setCurrentText(CONFOCAL)
         settings.copy_live_button.click()
-        assert not settings.spbx_ao_exposure.isEnabled()
+        assert settings.spbx_ao_exposure.isEnabled()
         snapshot = settings.value()["acq_config"]
         assert snapshot["confocal_ao"] == snapshot["confocal_live"]
         settings.widgets["confocal_ao"]["width_rows"].setValue(4)
@@ -118,7 +106,6 @@ def test_confocal_live_yields_to_independent_ao_and_normal_saved_tiles(
     settings = _prepare_mirror_acquisition(
         controller, workspace_tmp_path / "tile.ome.zarr"
     )
-    settings.widgets["confocal_live"]["sweep_ms"].setValue(25)
     settings.widgets["confocal_live"]["width_rows"].setValue(12)
     _group_control(controller, "OPM-live-mode").setValue("Confocal Projection")
     live = controller.win.get_action(CoreAction.TOGGLE_LIVE)
@@ -133,7 +120,6 @@ def test_confocal_live_yields_to_independent_ao_and_normal_saved_tiles(
     settings.cmbx_ao_daq_mode.setCurrentText(CONFOCAL)
     settings.spbx_ao_mirror_range.setValue(16)
     fields = settings.widgets["confocal_ao"]
-    fields["sweep_ms"].setValue(10)
     fields["offset_rows"].setValue(2)
     with wait_for_acquisition(controller, qtbot):
         qtbot.mouseClick(settings.run_button, Qt.MouseButton.LeftButton)
@@ -150,7 +136,7 @@ def test_confocal_live_yields_to_independent_ao_and_normal_saved_tiles(
     for path in results:
         saved = zarr.open_group(str(path), mode="r")
         timing = saved.attrs["confocal"]
-        assert timing["sweep_ms"] == pytest.approx(10)
+        assert timing["gate_ms"] == pytest.approx(10)
         assert timing["width_rows"] == 8
         assert timing["delay_ms"] == pytest.approx(
             6 * timing["line_us"] / 1000, abs=0.002

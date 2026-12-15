@@ -44,11 +44,11 @@ def test_ao_schedule_and_camera_order(
                 "AO": {
                     "ao_mode": ao_mode,
                     "daq_mode": ao_daq,
+                    "exposure_ms": 10,
                     "image_mirror_range_um": 16,
                     "num_scan_positions": 2,
                     "num_tile_positions": 2,
                 },
-                "confocal_ao": {"width_rows": 8, "sweep_ms": 10},
                 "stage_scan": {"max_stage_scan_range_um": 100},
             }
         },

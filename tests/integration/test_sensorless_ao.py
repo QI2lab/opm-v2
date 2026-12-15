@@ -55,7 +55,7 @@ def test_confocal_readback_and_restore(
     devices = projection_microscope
     core, daq = devices.core, devices.daq
     config = opm_config_factory(mode="projection", camera_shape=(32, 16))
-    plan = plan_confocal(config, 16, core.getPixelSizeUm(), ao=True)
+    plan = plan_confocal(config, 16, core.getPixelSizeUm(), 10, ao=True)
     original = core.getROI(), core.getExposure()
     write = core.setProperty
 

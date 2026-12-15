@@ -26,7 +26,6 @@ from pymmcore_gui._qt.QtWidgets import (
 from opm_v2.hardware.confocal import (
     CONFOCAL,
     DEFAULT_CONFOCAL,
-    DIRECTIONS,
     ConfocalTiming,
     plan_confocal,
 )
@@ -56,7 +55,7 @@ class OPMSettingsV2(QWidget):
     run_requested = Signal()
     stop_requested = Signal()
     picard_shutter_requested = Signal(bool)
-    live_timing_changed = Signal(float, float, object)
+    live_timing_changed = Signal(float, float, float, object)
 
     def __init__(self, config_path: Path, parent: QWidget | None = None) -> None:
         """Initialize settings controls from an OPM configuration file.
@@ -76,12 +75,14 @@ class OPMSettingsV2(QWidget):
 
         self.config = config
         acq = config["acq_config"]
-        acq["confocal_live"] = DEFAULT_CONFOCAL | acq.get("confocal_live", {})
-        acq["confocal_ao"] = acq["confocal_live"] | acq.get("confocal_ao", {})
-        acq["confocal_ao"]["direction"] = "Top to bottom"
+        defaults = DEFAULT_CONFOCAL
+        for section in ("confocal_live", "confocal_ao"):
+            saved = acq.get(section, {})
+            acq[section] = {k: saved.get(k, v) for k, v in defaults.items()}
+            defaults = acq[section]
         if CONFOCAL not in config["OPM"]["daq_modes"]:
             config["OPM"]["daq_modes"].append(CONFOCAL)
-        self._live_span = None
+        self._live_projection = None
         self._pixel_size = config["OPM"]["pixel_size_um"]
         self.live_timing_changed.connect(self._show_live_timing)
         self.widgets = {}
@@ -324,7 +325,7 @@ class OPMSettingsV2(QWidget):
         )
         self.spbx_ao_mirror_range = decimal(
             "image_mirror_range_um",
-            "Projection/Image mirror range (µ):",
+            "Projection/Image mirror range (µm):",
             value=int(ao["image_mirror_range_um"]),
             min=5,
             max=250,
@@ -374,37 +375,27 @@ class OPMSettingsV2(QWidget):
     def _confocal_controls(self, *, ao: bool) -> QGroupBox:
         """Keep Live edits independent of the AO run snapshot."""
         section = "confocal_ao" if ao else "confocal_live"
-        title = (
-            "AO confocal projection (top to bottom)"
-            if ao
-            else "Live confocal projection"
-        )
-        box = QGroupBox(title)
+        box = QGroupBox("AO confocal projection" if ao else "Live confocal projection")
         form = QFormLayout(box)
         self.widgets[section] = {}
         row = partial(self._add_setting_row, section, form)
-        spin = partial(row, self.create_spinbox)
-        decimal = partial(row, self.create_dbspinbox, width=110)
-        if not ao:
-            combo = partial(row, self.create_combobox, width=165)
-            combo("direction", "Readout direction", items=list(DIRECTIONS))
-        height = spin("roi_rows", "ROI height (rows)", max=2304)
-        height.setSingleStep(4)
-        height.setSpecialValueText("Auto")
-        height.setToolTip(
-            "Fix the height to keep the sweep speed constant as the slit changes."
+        slit = row(
+            self.create_spinbox, "width_rows", "Slit width (rows)", min=3, max=2303
         )
-        spin("width_rows", "Slit width (rows)", min=3, max=2303)
-        decimal("sweep_ms", "ROI sweep (ms)", min=0.01, max=2221, precision=3)
-        offset = decimal(
-            "offset_rows", "Timing offset (rows)", min=-2304, max=2304, precision=2
+        offset = row(
+            self.create_dbspinbox,
+            "offset_rows",
+            "Timing offset (rows)",
+            min=-2304,
+            max=2304,
+            precision=2,
+            width=110,
         )
         offset.setToolTip(
             "Positive offsets delay the projection by this many row intervals."
         )
-        for widget in self.widgets[section].values():
-            if isinstance(widget, (QSpinBox, QDoubleSpinBox)):
-                widget.setKeyboardTracking(False)
+        slit.setKeyboardTracking(False)
+        offset.setKeyboardTracking(False)
         summary = QLabel()
         summary.setWordWrap(True)
         form.addRow(summary)
@@ -423,30 +414,34 @@ class OPMSettingsV2(QWidget):
         for key, field in self.widgets["confocal_ao"].items():
             with QSignalBlocker(field):
                 field.setValue(live[key])
-        if self._live_span is not None:
-            with QSignalBlocker(self.spbx_ao_mirror_range):
-                self.spbx_ao_mirror_range.setValue(self._live_span)
+        if self._live_projection is not None:
+            span, exposure = self._live_projection
+            with (
+                QSignalBlocker(self.spbx_ao_mirror_range),
+                QSignalBlocker(self.spbx_ao_exposure),
+            ):
+                self.spbx_ao_mirror_range.setValue(span)
+                self.spbx_ao_exposure.setValue(exposure)
         self.update_config()
 
     @staticmethod
     def _timing_text(timing: ConfocalTiming) -> str:
-        """Display the line and integration times separately from the ROI sweep."""
-        warning = (
-            ""
-            if timing.direction == "Top to bottom"
-            else "Reverse sweep. Alignment check only.\n"
-        )
+        """Show the common projection duration and derived camera timing."""
         return (
-            f"{warning}{timing.roi[3]} rows · {timing.line_us:.3f} µs/row\n"
-            f"Row exposure {timing.exposure_ms:.3f} ms · ROI sweep {timing.sweep_ms:.3f} ms\n"
-            f"Delay {timing.delay_ms:.3f} ms · Illuminated sweep {timing.gate_ms:.3f} ms"
+            f"Projection {timing.gate_ms:g} ms · {timing.line_us:.3f} µs/row\n"
+            f"Row exposure {timing.exposure_ms:.3f} ms · "
+            f"Offset {timing.offset_rows * timing.line_us / 1000:+.3f} ms"
         )
 
     def _show_live_timing(
-        self, span: float, pixel_size: float, timing: ConfocalTiming | str | None
+        self,
+        span: float,
+        pixel_size: float,
+        exposure_ms: float,
+        timing: ConfocalTiming | str | None,
     ) -> None:
         """Display camera readbacks on the GUI thread, including after MDA."""
-        self._live_span = span
+        self._live_projection = span, exposure_ms
         self._pixel_size = pixel_size
         self.group_live_confocal.setVisible(timing is not None)
         if timing is not None:
@@ -459,14 +454,17 @@ class OPMSettingsV2(QWidget):
         """Preview the AO slit geometry without changing the live camera."""
         active = self.cmbx_ao_daq_mode.currentText() == CONFOCAL
         self.group_ao_confocal.setVisible(active)
-        self.spbx_ao_exposure.setEnabled(not active)
-        live = self.config["acq_config"]["confocal_live"]
-        self.copy_live_button.setEnabled(live["direction"] == "Top to bottom")
         if not active:
             return
         try:
             span = self.spbx_ao_mirror_range.value()
-            plan = plan_confocal(self.config, span, self._pixel_size, ao=True)
+            plan = plan_confocal(
+                self.config,
+                span,
+                self._pixel_size,
+                self.spbx_ao_exposure.value(),
+                ao=True,
+            )
             self.ao_timing.setText(self._timing_text(plan))
         except ValueError as exc:
             self.ao_timing.setText(str(exc))
