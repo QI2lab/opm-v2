@@ -172,6 +172,7 @@ class OpmConfigFactory:
                     "circular_buffer_mb": 64,
                 },
                 "Camera": {"camera_id": self.camera_id},
+                "Fluidics": {"enabled": True},
                 "acq_config": {
                     "opm_mode": mode,
                     "o2o3_mode": "none",
