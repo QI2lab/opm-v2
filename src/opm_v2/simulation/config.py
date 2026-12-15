@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from pymmcore_widgets._util import block_core
 
+from opm_v2.hardware.confocal import DEFAULT_CONFOCAL
 from opm_v2.simulation.optics import FluorescentBeads
 from opm_v2.utils.laser_modes import COMBINED_CHANNELS
 
@@ -34,14 +35,14 @@ def load_demo_live_controls(core: CMMCorePlus, live_mode: str = "1-Projection") 
         core.setPosition("ImageGalvoMirrorRange", 32 * core.getPixelSizeUm())
         core.waitForDevice("ImageGalvoMirrorRange")
         core.defineStateLabel("Laser", 1, "405nm")
-        other_mode = "0-Standard" if live_mode == "1-Projection" else "1-Projection"
-        core.defineStateLabel("OPM-live-mode", 1, other_mode)
-        core.defineConfig(
-            "OPM-live-mode", "Standard", "OPM-live-mode", "Label", "0-Standard"
-        )
-        core.defineConfig(
-            "OPM-live-mode", "Projection", "OPM-live-mode", "Label", "1-Projection"
-        )
+        modes = ("0-Standard", "1-Projection", "2-Confocal Projection")
+        for i, label in enumerate(
+            (live_mode, *(item for item in modes if item != live_mode))
+        ):
+            core.defineStateLabel("OPM-live-mode", i, label)
+            core.defineConfig(
+                "OPM-live-mode", label.split("-", 1)[1], "OPM-live-mode", "Label", label
+            )
         core.defineStateLabel("ImageCameraCrop", 1, "16")
         for crop in ("32", "16"):
             core.defineConfig(
@@ -108,6 +109,9 @@ def prepare_demo_config(core: CMMCorePlus, config: dict, directory: Path) -> dic
         opm["stage_explorer_scratch_dir"] = str(directory / "scratch")
         acquisition["AO"]["save_dir_path"] = str(directory / "ao")
         max_scan_range = height * core.getPixelSizeUm()
+        # Demo Live starts at 32 scan rows on a much smaller sensor.
+        for section in ("confocal_live", "confocal_ao"):
+            acquisition[section] = dict(DEFAULT_CONFOCAL, width_rows=8, sweep_ms=20)
         acquisition["AO"]["image_mirror_range_um"] = min(
             acquisition["AO"]["image_mirror_range_um"], max_scan_range
         )
