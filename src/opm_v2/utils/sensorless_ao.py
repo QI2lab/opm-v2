@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import time
 import traceback
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,6 +21,7 @@ from opm_v2.engine.debug_printing import info, warning
 from opm_v2.engine.opm_custom_events import create_stage_event
 from opm_v2.hardware.AOMirror import ZERNIKE_MODE_NAMES
 from opm_v2.hardware.camera import prepare_internal_snap, snap_with_recovery
+from opm_v2.hardware.confocal import CONFOCAL, ConfocalTiming, confocal_readout
 from opm_v2.utils.ao_cancel import AOCancelled, check_ao_stop
 from opm_v2.utils.ao_policy import PREVIOUS_Z
 from opm_v2.utils.metadata_serialization import json_metadata
@@ -222,7 +223,16 @@ def _recover_ao_camera_snap(
         "Resetting internal trigger state and retrying once",
     )
     opm_nidaq.stop_waveform_playback()
-    prepare_internal_snap(mmc)
+    # Rewriting trigger properties in light-sheet mode emits a setup pulse.
+    if (
+        mmc.hasProperty(mmc.getCameraDevice(), "SENSOR MODE")
+        and mmc.getProperty(mmc.getCameraDevice(), "SENSOR MODE") == "PROGRESSIVE"
+    ):
+        if mmc.isSequenceRunning():
+            mmc.stopSequenceAcquisition()
+        mmc.clearCircularBuffer()
+    else:
+        prepare_internal_snap(mmc)
 
     # Stopping and restarting valid tasks preserves every acquisition
     # parameter, including the two-galvo projection waveform.  If the tasks
@@ -694,6 +704,7 @@ def ao_optimization_kwargs(ao: dict) -> dict:
         "channel_states": ao["channel_states"],
         "metric_to_use": ao["metric"],
         "daq_mode": ao["daq_mode"],
+        **({"confocal": ConfocalTiming(**ao["confocal"])} if "confocal" in ao else {}),
         "image_mirror_range_um": float(ao["image_mirror_range_um"]),
         "num_iterations": int(ao["iterations"]),
         "num_mode_samples": int(ao["num_mode_samples"]),
@@ -736,6 +747,7 @@ def run_ao_optimization(
     mmc: CMMCorePlus,
     mirror: AOMirror,
     daq: OPMNIDAQ,
+    confocal: ConfocalTiming | None = None,
 ) -> bool:
     """Run sensorless adaptive optics.
 
@@ -749,6 +761,8 @@ def run_ao_optimization(
         Camera-image metric used to score mirror states.
     daq_mode : str
         DAQ scan mode.
+    confocal : ConfocalTiming or None
+        Requested light-sheet timing for confocal projection only.
     image_mirror_range_um : float
         Projection-mode image-mirror scan range in micrometers.
     num_iterations : int
@@ -851,8 +865,11 @@ def run_ao_optimization(
     # This routine executes the feedback loop behind the AO custom event.  Use
     # the active camera and the Core exposure API; only adapter-specific
     # trigger properties require direct property access.
-    prepare_internal_snap(mmc)
-    mmc.setExposure(float(exposure_ms))
+    if (daq_mode == CONFOCAL) != (confocal is not None):
+        raise ValueError("Confocal AO requires a matching confocal timing plan")
+    if confocal is None:
+        prepare_internal_snap(mmc)
+        mmc.setExposure(float(exposure_ms))
 
     # get the current stage position
     stage_position = {
@@ -861,15 +878,21 @@ def run_ao_optimization(
         "x": float(np.round(mmc.getXPosition(), 3)),
     }
 
-    if "projection" not in daq_mode:
+    if daq_mode not in ("projection", CONFOCAL):
         image_mirror_range_um = None
+    camera = ExitStack()
+    timing = None
     try:
+        if confocal is not None:
+            daq.reset_outputs()
+            timing = camera.enter_context(confocal_readout(mmc, confocal))
+            exposure_ms = timing.exposure_ms
         daq.set_acquisition_params(
-            scan_type=daq_mode,
+            scan_type="projection" if timing else daq_mode,
             channel_states=channel_states,
             image_mirror_range_um=image_mirror_range_um,
             laser_blanking=True,
-            exposure_ms=exposure_ms,
+            exposure_ms=timing.projection_ms if timing else exposure_ms,
         )
         daq.prepare_waveforms()
         daq.start_waveform_playback()
@@ -932,6 +955,12 @@ def run_ao_optimization(
             "image_mirror_range_um": image_mirror_range_um,
             "pos_idx": 0 if pos_idx is None else pos_idx,
         }
+        if timing is not None and confocal is not None:
+            metadata["confocal"] = {
+                **asdict(timing),
+                "sweep_ms": timing.sweep_ms,
+                "requested_sweep_ms": confocal.sweep_ms,
+            }
         if verbose:
             print("\n++++++++    STARTING SENSORLESS AO LOOP    ++++++++\n")
 
@@ -1227,7 +1256,13 @@ def run_ao_optimization(
     except AOCancelled:
         return False
     finally:
-        daq.stop_waveform_playback()
+        try:
+            if confocal is not None:
+                daq.reset_outputs()
+            else:
+                daq.stop_waveform_playback()
+        finally:
+            camera.close()
 
     if save_dir_path:
         _save_and_plot_ao_run(

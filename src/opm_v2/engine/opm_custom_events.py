@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from useq import CustomAction, MDAEvent
 
 from opm_v2.hardware.camera import INTERNAL_TRIGGER_PROPERTIES, camera_roi_from_center
+from opm_v2.hardware.confocal import CONFOCAL, plan_confocal
 from opm_v2.utils.laser_modes import is_simultaneous
 
 if TYPE_CHECKING:
@@ -82,7 +84,7 @@ def _ao_camera_payload(config: dict, ao: dict, pixel_size_um: float) -> dict:
     Raises
     ------
     ValueError
-        If the AO scan mode is neither 2D nor projection.
+        If the AO scan mode or confocal timing is invalid.
     """
     roi = config["acq_config"]["camera_roi"]
     daq_mode = ao["daq_mode"]
@@ -90,6 +92,11 @@ def _ao_camera_payload(config: dict, ao: dict, pixel_size_um: float) -> dict:
         camera_crop_y = int(roi["crop_y"])
     elif daq_mode == "projection":
         camera_crop_y = int(ao["image_mirror_range_um"] / pixel_size_um)
+    elif daq_mode == CONFOCAL:
+        return {
+            "exposure_ms": ao["exposure_ms"],
+            "camera_crop": list(ao["confocal"]["roi"]),
+        }
     else:
         raise ValueError(f"Unknown AO daq mode: {daq_mode}")
 
@@ -120,7 +127,9 @@ def _ao_channel_settings(config: dict) -> tuple[list[bool], list[float]]:
     return channel_states, channel_powers
 
 
-def _ao_payload(config: dict, output_dir_path: Path | None = None) -> dict:
+def _ao_payload(
+    config: dict, output_dir_path: Path | None, pixel_size_um: float
+) -> dict:
     """Build the shared AO optimization and grid settings.
 
     Parameters
@@ -129,6 +138,8 @@ def _ao_payload(config: dict, output_dir_path: Path | None = None) -> dict:
         OPM acquisition settings.
     output_dir_path : Path or None
         Optional AO output directory.
+    pixel_size_um : float
+        Active sensor calibration for confocal sweeps.
 
     Returns
     -------
@@ -137,7 +148,7 @@ def _ao_payload(config: dict, output_dir_path: Path | None = None) -> dict:
     """
     ao_config = config["acq_config"]["AO"]
     channel_states, channel_powers = _ao_channel_settings(config)
-    return {
+    payload = {
         "channel_states": channel_states,
         "channel_powers": channel_powers,
         "starting_correction": ao_config["starting_correction"],
@@ -160,14 +171,19 @@ def _ao_payload(config: dict, output_dir_path: Path | None = None) -> dict:
         "metric": ao_config["metric"],
         "modes_to_optimize": ao_config["modes_to_optimize"],
         "image_mirror_range_um": ao_config["image_mirror_range_um"],
-        "lightsheet_mode": ao_config["lightsheet_mode"],
-        "readout_ms": ao_config["readout_ms"],
         "apply_existing": False,
         "pos_idx": 0,
         "scan_idx": 0,
         "time_idx": 0,
         "output_path": output_dir_path,
     }
+    if ao_config["daq_mode"] == CONFOCAL:
+        timing = plan_confocal(
+            config, ao_config["image_mirror_range_um"], pixel_size_um, ao=True
+        )
+        payload["confocal"] = asdict(timing)
+        payload["exposure_ms"] = timing.exposure_ms
+    return payload
 
 
 def create_ao_optimize_event(
@@ -192,7 +208,7 @@ def create_ao_optimize_event(
     MDAEvent
         AO optimization event.
     """
-    ao = _ao_payload(config, output_dir_path)
+    ao = _ao_payload(config, output_dir_path, pixel_size_um)
     return _custom_event(
         ACTION_AO_OPTIMIZE,
         {
@@ -225,7 +241,7 @@ def create_ao_grid_event(
         AO grid event.
     """
     ao_config = config["acq_config"]["AO"]
-    ao_payload = _ao_payload(config, output_dir_path)
+    ao_payload = _ao_payload(config, output_dir_path, pixel_size_um)
     return _custom_event(
         ACTION_AO_GRID,
         {
