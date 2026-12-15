@@ -6,18 +6,22 @@
 | --- | --- | --- |
 | `2d` | Standard live, zero-range mirror scans, timelapse | Hold both galvos stationary. |
 | `mirror` | Mirror scans | Step the image galvo after each channel cycle; return to the first plane. |
-| `projection` | Projection live and acquisitions | Sweep both galvos in opposite directions during each exposure. |
+| `projection` | Projection acquisitions, ordinary and confocal Live and AO | Sweep both galvos in opposite directions during the camera pulse. |
 | `stage` | ASI stage scans | Hold both galvos stationary. |
 
-AO uses its own `2d` or `projection` setting. Timelapse holds each mirror plane
+AO uses its own `2d`, `projection` or `confocal projection` setting. Timelapse holds each mirror plane
 for the time series. Acquisition order is `t, p, c` for projection, `t, p, z, c`
 for mirror and stage, and `p, z, t, c` for timelapse.
 
-Camera exposure edges clock the lasers and mirror steps. Blanking turns lasers
+In area mode, camera exposure edges clock the lasers and mirror steps. Blanking turns lasers
 off between exposures. Each rising edge retriggers a 10 kHz projection sweep;
 the image galvo sweeps around its neutral voltage and the projection galvo around
 zero, then both return to their starting voltages. For stage scans, the camera
 is armed before ASI/PLC starts motion and triggers imaging.
+
+[Confocal projection](confocal_projection.md) uses the same projection program.
+In the diagrams below, substitute the camera's programmable TIMING 2 pulse
+for the global exposure signal when using progressive readout.
 
 See [DAQ controller](../../src/opm_v2/hardware/OPMNIDAQ.py) and
 [acquisition engine](../../src/opm_v2/engine/opm_engine.py).
