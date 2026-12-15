@@ -1821,8 +1821,13 @@ class OPMAppController:
         # Track Core connections because the provided core can outlive this window.
         events = self.mmc.events
         mda_events = self.mmc.mda.events
+        settings = self.opm_settings_widget
+        settings.live_table = self.win.get_widget(WidgetAction.CONFIG_GROUPS).table_wdg
+        settings.refresh_live_confocal()
         self._core_signal_connections = [
             (events.systemConfigurationLoaded, self._reload_fluidics),
+            (events.systemConfigurationLoaded, settings.refresh_live_confocal),
+            (events.configDefined, settings.refresh_live_confocal),
             (mda_events.sequenceFinished, self._on_mda_sequence_finished),
             (mda_events.sequenceStarted, self._on_mda_sequence_started),
             (mda_events.eventStarted, self.iterative_widget.on_event_started),

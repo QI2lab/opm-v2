@@ -58,8 +58,9 @@ See the [workflow and CSV guide](docs/iterative_experiments.md) and
 ## AO corrections
 
 **Confocal Projection** uses the same **ImageGalvoRange** and **Camera-Exposure**
-as Projection. In **OPM Settings**, adjust the slit width and timing offset in
-row intervals. The camera reads top to bottom with automatic margins.
+as Projection. In **Config Groups**, select **OPM-live-mode → Confocal Projection**
+to enable the slit width and timing offset controls directly below it.
+The camera reads top to bottom with automatic margins.
 For AO, choose **DAQ mode → confocal projection**. **Copy Live settings to AO**
 copies the range, exposure, slit and offset once. Subsequent AO edits are independent.
 

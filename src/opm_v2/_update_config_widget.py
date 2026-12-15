@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from pymmcore_gui._qt.QtWidgets import QTableWidget
+
 MIN_AO_POSITIONS = 1
 MAX_AO_POSITIONS = 20
 MAX_AO_ITERATIONS = 10
@@ -83,6 +85,8 @@ class OPMSettingsV2(QWidget):
         if CONFOCAL not in config["OPM"]["daq_modes"]:
             config["OPM"]["daq_modes"].append(CONFOCAL)
         self._live_projection = None
+        self.live_table: QTableWidget | None = None
+        self._live_timing: ConfocalTiming | str | None = None
         self._pixel_size = config["OPM"]["pixel_size_um"]
         self.live_timing_changed.connect(self._show_live_timing)
         self.widgets = {}
@@ -408,6 +412,34 @@ class OPMSettingsV2(QWidget):
             self.live_timing = summary
         return box
 
+    def refresh_live_confocal(self, *_args: object) -> None:
+        """Keep the Live controls under the mode preset, including after a reload."""
+        table = self.live_table
+        if table is None:
+            return
+        modes = table.findItems("OPM-live-mode", Qt.MatchFlag.MatchExactly)
+        if not modes:
+            self.widgets.pop("confocal_live", None)
+            return
+        mode_row = modes[0].row()
+        row = mode_row + 1
+        group = table.cellWidget(row, 0)
+        if group is None:
+            group = self._confocal_controls(ao=False)
+            table.insertRow(row)
+            table.setSpan(row, 0, 1, 2)
+            table.setCellWidget(row, 0, group)
+        preset = table.cellWidget(mode_row, 1)
+        active = preset is not None and preset.value() == "Confocal Projection"
+        group.setEnabled(active)
+        timing = self._live_timing if active else None
+        self.live_timing.setVisible(timing is not None)
+        if timing is not None:
+            self.live_timing.setText(
+                timing if isinstance(timing, str) else self._timing_text(timing)
+            )
+        table.resizeRowToContents(row)
+
     def _copy_live_confocal(self) -> None:
         """Copy the current forward sweep, slit and offset just once."""
         live = self.config["acq_config"]["confocal_live"]
@@ -443,11 +475,8 @@ class OPMSettingsV2(QWidget):
         """Display camera readbacks on the GUI thread, including after MDA."""
         self._live_projection = span, exposure_ms
         self._pixel_size = pixel_size
-        self.group_live_confocal.setVisible(timing is not None)
-        if timing is not None:
-            self.live_timing.setText(
-                timing if isinstance(timing, str) else self._timing_text(timing)
-            )
+        self._live_timing = timing
+        self.refresh_live_confocal()
         self._show_ao_timing()
 
     def _show_ao_timing(self) -> None:
@@ -801,8 +830,6 @@ class OPMSettingsV2(QWidget):
     def create_ui(self) -> None:
         """Assemble the settings groups and acquisition actions."""
         self._create_ao_settings()
-        self.group_live_confocal = self._confocal_controls(ao=False)
-        self.group_live_confocal.hide()
         self.group_ao_confocal = self._confocal_controls(ao=True)
         self._create_mode_settings()
         self._create_channel_settings()
@@ -838,7 +865,6 @@ class OPMSettingsV2(QWidget):
         )
 
         self.main_layout = QVBoxLayout()
-        self.main_layout.addWidget(self.group_live_confocal)
         self.main_layout.addWidget(self.group_ao_main)
         self.main_layout.addWidget(self.group_ao_confocal)
         self.main_layout.addWidget(self.group_opm_settings)
@@ -884,7 +910,6 @@ class OPMSettingsV2(QWidget):
         """
         settings_enabled = not running
         for group in (
-            self.group_live_confocal,
             self.group_ao_confocal,
             self.group_ao_main,
             self.group_opm_settings,
