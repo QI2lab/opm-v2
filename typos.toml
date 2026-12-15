@@ -6,6 +6,8 @@ OME = "OME"
 ome = "ome"
 DAQ = "DAQ"
 NIDAQ = "NIDAQ"
+# Exact output trigger kind reported by HamamatsuHam.
+PROGRAMABLE = "PROGRAMABLE"
 OB = "OB"
 nd = "nd"
 Tre = "Tre"
