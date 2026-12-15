@@ -76,8 +76,9 @@ class OPMSettingsV2(QWidget):
 
         self.config = config
         acq = config["acq_config"]
-        acq["confocal_live"] = {**DEFAULT_CONFOCAL, **acq.get("confocal_live", {})}
-        acq["confocal_ao"] = {**acq["confocal_live"], **acq.get("confocal_ao", {})}
+        acq["confocal_live"] = DEFAULT_CONFOCAL | acq.get("confocal_live", {})
+        acq["confocal_ao"] = acq["confocal_live"] | acq.get("confocal_ao", {})
+        acq["confocal_ao"]["direction"] = "Top to bottom"
         if CONFOCAL not in config["OPM"]["daq_modes"]:
             config["OPM"]["daq_modes"].append(CONFOCAL)
         self._live_span = None
@@ -373,50 +374,37 @@ class OPMSettingsV2(QWidget):
     def _confocal_controls(self, *, ao: bool) -> QGroupBox:
         """Keep Live edits independent of the AO run snapshot."""
         section = "confocal_ao" if ao else "confocal_live"
-        box = QGroupBox(
-            "Confocal projection for AO" if ao else "Live confocal projection"
+        title = (
+            "AO confocal projection (top to bottom)"
+            if ao
+            else "Live confocal projection"
         )
+        box = QGroupBox(title)
         form = QFormLayout(box)
         self.widgets[section] = {}
         row = partial(self._add_setting_row, section, form)
-        direction = row(
-            self.create_combobox,
-            "direction",
-            "Readout direction",
-            items=["Top to bottom"] if ao else list(DIRECTIONS),
-            width=165,
-        )
-        direction.setEnabled(not ao)
-        height = row(self.create_spinbox, "roi_rows", "ROI height (rows)", max=2304)
+        spin = partial(row, self.create_spinbox)
+        decimal = partial(row, self.create_dbspinbox, width=110)
+        if not ao:
+            combo = partial(row, self.create_combobox, width=165)
+            combo("direction", "Readout direction", items=list(DIRECTIONS))
+        height = spin("roi_rows", "ROI height (rows)", max=2304)
         height.setSingleStep(4)
         height.setSpecialValueText("Auto")
         height.setToolTip(
-            "A fixed height keeps the sweep speed constant across slit widths and offsets."
+            "Fix the height to keep the sweep speed constant as the slit changes."
         )
-        row(self.create_spinbox, "width_rows", "Slit width (rows)", min=3, max=2303)
-        row(
-            self.create_dbspinbox,
-            "sweep_ms",
-            "ROI sweep (ms)",
-            min=0.01,
-            max=2221,
-            precision=3,
-            width=110,
-        )
-        offset = row(
-            self.create_dbspinbox,
-            "offset_rows",
-            "Timing offset (rows)",
-            min=-2304,
-            max=2304,
-            precision=2,
-            width=110,
+        spin("width_rows", "Slit width (rows)", min=3, max=2303)
+        decimal("sweep_ms", "ROI sweep (ms)", min=0.01, max=2221, precision=3)
+        offset = decimal(
+            "offset_rows", "Timing offset (rows)", min=-2304, max=2304, precision=2
         )
         offset.setToolTip(
             "Positive offsets delay the projection by this many row intervals."
         )
-        for field in ("width_rows", "roi_rows", "sweep_ms", "offset_rows"):
-            self.widgets[section][field].setKeyboardTracking(False)
+        for widget in self.widgets[section].values():
+            if isinstance(widget, (QSpinBox, QDoubleSpinBox)):
+                widget.setKeyboardTracking(False)
         summary = QLabel()
         summary.setWordWrap(True)
         form.addRow(summary)
@@ -430,10 +418,9 @@ class OPMSettingsV2(QWidget):
         return box
 
     def _copy_live_confocal(self) -> None:
-        """Copy the current sweep, direction, slit and phase just once."""
+        """Copy the current forward sweep, slit and offset just once."""
         live = self.config["acq_config"]["confocal_live"]
-        for key in ("width_rows", "roi_rows", "sweep_ms", "offset_rows"):
-            field = self.widgets["confocal_ao"][key]
+        for key, field in self.widgets["confocal_ao"].items():
             with QSignalBlocker(field):
                 field.setValue(live[key])
         if self._live_span is not None:
@@ -446,11 +433,11 @@ class OPMSettingsV2(QWidget):
         """Display the line and integration times separately from the ROI sweep."""
         warning = (
             ""
-            if DIRECTIONS[timing.direction] == "FORWARD"
-            else "Opposite to the projection sweep. Alignment check only.\n"
+            if timing.direction == "Top to bottom"
+            else "Reverse sweep. Alignment check only.\n"
         )
         return (
-            warning + f"{timing.roi[3]} rows · {timing.line_us:.3f} µs/row\n"
+            f"{warning}{timing.roi[3]} rows · {timing.line_us:.3f} µs/row\n"
             f"Row exposure {timing.exposure_ms:.3f} ms · ROI sweep {timing.sweep_ms:.3f} ms\n"
             f"Delay {timing.delay_ms:.3f} ms · Illuminated sweep {timing.gate_ms:.3f} ms"
         )
@@ -473,20 +460,16 @@ class OPMSettingsV2(QWidget):
         active = self.cmbx_ao_daq_mode.currentText() == CONFOCAL
         self.group_ao_confocal.setVisible(active)
         self.spbx_ao_exposure.setEnabled(not active)
-        self.copy_live_button.setEnabled(
-            self.config["acq_config"]["confocal_live"]["direction"] == "Top to bottom"
-        )
-        if active:
-            try:
-                plan = plan_confocal(
-                    self.config,
-                    self.spbx_ao_mirror_range.value(),
-                    self._pixel_size,
-                    ao=True,
-                )
-                self.ao_timing.setText(self._timing_text(plan))
-            except ValueError as exc:
-                self.ao_timing.setText(str(exc))
+        live = self.config["acq_config"]["confocal_live"]
+        self.copy_live_button.setEnabled(live["direction"] == "Top to bottom")
+        if not active:
+            return
+        try:
+            span = self.spbx_ao_mirror_range.value()
+            plan = plan_confocal(self.config, span, self._pixel_size, ao=True)
+            self.ao_timing.setText(self._timing_text(plan))
+        except ValueError as exc:
+            self.ao_timing.setText(str(exc))
 
     def _create_mode_settings(self) -> None:
         """Build acquisition mode, autofocus, and shutter controls."""
