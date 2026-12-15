@@ -55,20 +55,12 @@ Version 0.4.0 programs use flow only; convert older pressure programs before reu
 See the [workflow and CSV guide](docs/iterative_experiments.md) and
 [example program](docs/fluidics_program_example.csv).
 
-## Confocal projection
-
-In **Config Groups → OPM-live-mode**, select **Confocal Projection**. The
-**Live confocal projection** controls in **OPM Settings** set readout direction,
-slit width, ROI height, ROI sweep time and timing offset. **ImageGalvoRange**
-controls scan distance. Use **Top to bottom** on this microscope. One frame
-captures one slab using the standard projection waveform.
-
-For sensorless AO, choose **DAQ mode → confocal projection** and click
-**Copy Live settings to AO**. Subsequent AO edits are independent of Live.
-The acquisition mode still determines the saved images. See the
-[timing, calibration and verification guide](docs/daq_programs/confocal_projection.md).
-
 ## AO corrections
+
+Select **OPM-live-mode → Confocal Projection** to adjust the slit, ROI sweep
+and timing offset in **OPM Settings**. Use **Top to bottom** on this microscope.
+For AO, select **DAQ mode → confocal projection** and **Copy Live settings to AO**.
+Subsequent AO adjustments are independent of Live.
 
 **Starting correction** immediately applies the selected correction to the mirror
 and sets the acquisition seed. **last optimized** includes the saved mirror
