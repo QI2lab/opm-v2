@@ -18,16 +18,20 @@ if TYPE_CHECKING:
 
 
 def default_source_routes() -> dict[str, list[int]]:
-    """Map B01..B15 to two eight-port MVPs, using port 1 as the chain link.
+    """Map reagent names and B01..B15 to two eight-port MVPs.
 
     Lists contain zero-based physical port indices for every valve in the
     chain, matching HamiltonMVP.changePort. The last valve has eight sources;
     the first has seven sources and the link.
     """
-    return {
+    routes = {
         **{f"B{index:02}": [index, 0] for index in range(1, 8)},
         **{f"B{index:02}": [0, index - 8] for index in range(8, 16)},
     }
+    names = ("AB1", "ADPT1", "IRI1", "DNASE", "AB2", "ADPT2", "IRI2", "PBS", "BLK")
+    for index, name in enumerate(names, start=1):
+        routes[name] = routes[f"B{index:02}"].copy()
+    return routes
 
 
 def fluidics_settings(config: dict, *, simulate: bool | None = None) -> dict:

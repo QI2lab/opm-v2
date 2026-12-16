@@ -69,9 +69,9 @@ selector. `50.25` means 50.25 µL/min, not mbar or mL/min.
   OPM MDA imaging plan, including its AO/autofocus policy and native time plan.
 - `SETUP` requires `time=0,pump=0`. It zeros pressure and stops for imaging setup.
 
-Named reagents such as `SSC` or `IMAGING BUFFER` can be added to `source_routes`
-in `opm_config.json`. The reference project's four-valve reagent lookup is
-replaced by the two-valve mapping below. Use `SETUP` for manual intervention.
+Use either the reagent name or the numbered source below in the CSV `source`
+column. Names are case-insensitive. A custom `Fluidics.source_routes` in
+`opm_config.json` replaces the default mapping.
 
 ## Hardware and simulation
 
@@ -96,10 +96,18 @@ and simulated valves. The program has no pump-simulation bypass. To connect real
 simulation. The adapted reference MVP driver uses 9600 baud, 7 data bits,
 odd parity, and one stop bit, with bounded motion waits and cancellation.
 
-| Source | First MVP physical port | Second MVP physical port |
-| --- | --- | --- |
-| B01-B07 | 2-8 | 1 |
-| B08-B15 | 1 (link) | 1-8 |
+| Reagent | Source | Valve 1 port | Valve 2 port |
+| --- | --- | --- | --- |
+| `ab1` | B01 | 2 | 1 |
+| `adpt1` | B02 | 3 | 1 |
+| `iri1` | B03 | 4 | 1 |
+| `dnase` | B04 | 5 | 1 |
+| `ab2` | B05 | 6 | 1 |
+| `adpt2` | B06 | 7 | 1 |
+| `iri2` | B07 | 8 | 1 |
+| `pbs` | B08 | 1 (link) | 1 |
+| `blk` | B09 | 1 (link) | 2 |
+| — | B10-B15 | 1 (link) | 3-8 |
 
 `Fluidics.source_routes` stores **zero-based** port indices for each valve,
 matching `HamiltonMVP.changePort`: B01 is `[1,0]`, B08 is `[0,0]`, and B15 is

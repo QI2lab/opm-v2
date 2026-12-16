@@ -88,8 +88,9 @@ class IterativeExperimentsWidget(QWidget):
         )
         self.status_label.setWordWrap(True)
         instructions = QLabel(
-            "CSV: round,source,time,pump. Time is minutes; pump is µL/min. "
-            "Sources: B01-B15, PAUSE, SETUP, IMAGE (or RUN).\n"
+            "Use CSV columns round,source,time,pump. Time is in minutes and flow is in µL/min.\n"
+            f"Choose a source ({', '.join(settings['source_routes'])}) "
+            "or use PAUSE, SETUP, IMAGE or RUN.\n"
             "Label first, configure imaging in the standard MDA / OPM controls, "
             "then Continue. Each IMAGE repeats that imaging plan."
         )
