@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 daqmx = None
 _instance_daq = None
+DAQ_SAMPLE_RATE_HZ = 10_000
 
 
 def _load_daqmx() -> None:
@@ -161,7 +162,7 @@ class OPMNIDAQ:
         self.verbose = verbose
 
         # Define waveform generation parameters
-        self._daq_sample_rate_hz = 10000
+        self._daq_sample_rate_hz = DAQ_SAMPLE_RATE_HZ
         self._do_ind = [0, 1, 2, 3, 4]
         self._channel_states = [False, False, False, False, False]
         self._active_channels_indices = None
@@ -508,7 +509,8 @@ class OPMNIDAQ:
 
         if self.scan_type == "projection":
             # Sweep both galvos during each exposure, then return to the start.
-            ramp_samples = int(self._exposure_s * self._daq_sample_rate_hz)
+            # Truncation can end a whole-sample ramp one tick before the gate falls.
+            ramp_samples = round(self._exposure_s * self._daq_sample_rate_hz)
             self.proj_mirror_min_volt = self._projection_scan_range_volts / 2
             self.proj_mirror_max_volt = -self.proj_mirror_min_volt
             if self.verbose:
