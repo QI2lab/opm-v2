@@ -460,7 +460,7 @@ class OPMSettingsV2(QWidget):
     def _timing_text(timing: ConfocalTiming) -> str:
         """Show the common projection duration and derived camera timing."""
         return (
-            f"Projection {timing.gate_ms:g} ms · {timing.line_us:.3f} µs/row\n"
+            f"Projection {timing.projection_ms:g} ms · {timing.line_us:.3f} µs/row\n"
             f"Row exposure {timing.exposure_ms:.3f} ms · "
             f"Offset {timing.offset_rows * timing.line_us / 1000:+.3f} ms"
         )

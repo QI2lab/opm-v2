@@ -68,14 +68,18 @@ def test_confocal_live_edits_copy_and_restore(live_microscope, qtbot):
         assert core.getProperty(devices.camera, KIND) == "PROGRAMABLE"
         assert core.getProperty(devices.camera, SOURCE) == "VSYNC"
         assert frame.slit_rows == 8 and not frame.reverse
-        assert frame.roi[3] == previous.roi[3] + 8
-        assert daq.scan_type == "projection" and daq.exposure_ms == previous.exposure_ms
+        assert frame.roi[3] == previous.roi[3] + 24
+        assert daq.scan_type == "projection" and daq.exposure_ms == pytest.approx(63.8)
         assert controller._live_timing.line_us == pytest.approx(375)
         assert np.all(np.diff(frame.clock.galvos[:, 0]) > 0)
         assert "375.000" in settings.live_timing.text()
         delayed = _next_frame(devices, qtbot, lambda: fields["offset_rows"].setValue(2))
-        np.testing.assert_array_equal(delayed.clock.galvos, frame.clock.galvos)
-        assert delayed.delay_rows == pytest.approx(6, abs=0.01)
+        np.testing.assert_allclose(
+            np.diff(delayed.clock.galvos, axis=0)[0],
+            np.diff(frame.clock.galvos, axis=0)[0],
+            rtol=0.001,
+        )
+        assert delayed.delay_rows == pytest.approx(7, abs=0.01)
         settings.cmbx_ao_daq_mode.setCurrentText(CONFOCAL)
         settings.copy_live_button.click()
         assert settings.spbx_ao_exposure.isEnabled()
@@ -128,7 +132,7 @@ def test_confocal_live_yields_to_independent_ao_and_normal_saved_tiles(
         frame.clocked
         and frame.slit_rows == 8
         and not frame.reverse
-        and frame.delay_rows == pytest.approx(6, abs=0.01)
+        and frame.delay_rows == pytest.approx(7, abs=0.01)
         for frame in devices.measurements
     )
     results = list(workspace_tmp_path.rglob("ao_results.zarr"))
@@ -136,15 +140,15 @@ def test_confocal_live_yields_to_independent_ao_and_normal_saved_tiles(
     for path in results:
         saved = zarr.open_group(str(path), mode="r")
         timing = saved.attrs["confocal"]
-        assert timing["gate_ms"] == pytest.approx(10)
+        assert timing["projection_ms"] == pytest.approx(10)
         assert timing["width_rows"] == 8
         assert timing["delay_ms"] == pytest.approx(
-            6 * timing["line_us"] / 1000, abs=0.002
+            7 * timing["line_us"] / 1000, abs=0.002
         )
         assert saved.attrs["channel_exposure_ms"] == pytest.approx(
             timing["exposure_ms"]
         )
-        assert saved["all_images"].shape[-2:] == tuple(timing["roi"][:1:-1])
+        assert saved["all_images"].shape[-2:] == (timing["scan_rows"], timing["roi"][2])
     assert devices.frames and all(frame.slit_rows is None for frame in devices.frames)
     restored = _next_frame(devices, qtbot, live.trigger)
     assert restored.slit_rows == 12 and not restored.reverse

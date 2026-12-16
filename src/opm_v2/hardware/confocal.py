@@ -14,6 +14,7 @@ from opm_v2.hardware.camera import (
     camera_roi_from_center,
     prepare_internal_snap,
 )
+from opm_v2.hardware.OPMNIDAQ import DAQ_SAMPLE_RATE_HZ
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -46,16 +47,24 @@ UNITS = {
 
 @dataclass(frozen=True)
 class ConfocalTiming:
-    """Camera settings for a fixed projection ramp. Exposure is per row."""
+    """Requested projection field and the camera and galvo settings that cover it."""
 
     roi: tuple[int, int, int, int]
     width_rows: int
     offset_rows: float
     scan_rows: int
+    projection_ms: float
+    sweep_um: float
     line_us: float
     exposure_ms: float
     delay_ms: float
     gate_ms: float
+
+    @property
+    def image_rows(self) -> slice:
+        """Return the same centered field as ordinary Projection."""
+        start = (self.roi[3] - self.scan_rows) // 2
+        return slice(start, start + self.scan_rows)
 
 
 def plan_confocal(
@@ -89,8 +98,17 @@ def plan_confocal(
             f"{max(0.2, MIN_LINE_US * scan_rows / 1000):.3f} to "
             f"{MAX_LINE_US * scan_rows / 1000:.3f} ms"
         )
-    # Pad the sensor symmetrically for the slit and its travel before/after the ramp.
-    margin = 4 * ceil((width / 2 + abs(offset)) / 4)
+    # VSYNC ends row zero's exposure. Start both galvos half a slit before
+    # the field and finish half a slit past it, allowing either offset sign.
+    # One extra line covers the camera's fractional-line exposure overhead.
+    # A slit wider than the entire scan is the ordinary projection reference.
+    half_slit = width / 2 + abs(offset)
+    lead = ceil(half_slit) + 1 if width < scan_rows else 0
+    # Round the gate up to a whole DAQ sample, keeping the scan speed fixed.
+    samples_per_ms = DAQ_SAMPLE_RATE_HZ / 1000
+    samples = ceil((scan_rows + 2 * lead) * projection_ms * samples_per_ms / scan_rows)
+    gate_ms = samples / samples_per_ms
+    margin = 4 * ceil((half_slit + lead) / 4)
     height = scan_rows + 2 * margin
     crop = acq["camera_roi"]
     x, y, w, h = camera_roi_from_center(
@@ -104,10 +122,12 @@ def plan_confocal(
         width,
         offset,
         scan_rows,
+        projection_ms,
+        scan_um * gate_ms / projection_ms,
         line_us,
         (width * line_us + EXPOSURE_OFFSET_US) / 1000,
-        (margin - width / 2 + offset) * line_us / 1000,
-        projection_ms,
+        (margin - lead - width / 2 + offset) * line_us / 1000,
+        gate_ms,
     )
 
 
@@ -174,6 +194,12 @@ def confocal_readout(
             abs(delay - requested) <= 0.0021 and abs(period - plan.gate_ms) <= 0.0021
         ):
             raise RuntimeError(f"Unexpected TIMING 2 pulse {delay} ms + {period} ms")
+        field = plan.image_rows
+        if plan.width_rows < plan.scan_rows and (
+            field.start * line / 1000 - row_ms < delay
+            or (field.stop - 1) * line / 1000 > delay + period
+        ):
+            raise RuntimeError("Camera timing clips the confocal projection field")
         # Let the adapter's setup pulse fall before arming projection.
         sleep((row_ms + delay + period) / 1000 + 0.05)
         try:

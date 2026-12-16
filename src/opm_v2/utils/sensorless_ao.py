@@ -263,6 +263,7 @@ def acquire_metric_image(
     num_averaged_frames: int = 1,
     opm_nidaq: OPMNIDAQ | None = None,
     *,
+    image_rows: slice = slice(None),
     gaussian_prior: GaussianSpotPrior | None = None,
     stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[NDArray, float]:
@@ -278,6 +279,8 @@ def acquire_metric_image(
         Number of camera frames to sample.
     opm_nidaq : OPMNIDAQ or None
         Optional DAQ controller used to re-arm the same waveform on snap failure.
+    image_rows : slice
+        Projection field to score and save, excluding rolling-shutter margins.
     gaussian_prior : GaussianSpotPrior or None
         Initialize the spot center once from the first averaged image.
     stop_requested : callable or None
@@ -299,7 +302,7 @@ def acquire_metric_image(
     def snap() -> np.ndarray:
         """Check cancellation before taking one recoverable camera exposure."""
         check_ao_stop(stop_requested)
-        return _snap_ao_image(mmc, opm_nidaq)
+        return _snap_ao_image(mmc, opm_nidaq)[image_rows]
 
     check_ao_stop(stop_requested)
     if num_averaged_frames > 1:
@@ -889,9 +892,9 @@ def run_ao_optimization(
         daq.set_acquisition_params(
             scan_type="projection" if timing else daq_mode,
             channel_states=channel_states,
-            image_mirror_range_um=image_mirror_range_um,
+            image_mirror_range_um=timing.sweep_um if timing else image_mirror_range_um,
             laser_blanking=True,
-            exposure_ms=exposure_ms,
+            exposure_ms=timing.gate_ms if timing else exposure_ms,
         )
         daq.prepare_waveforms()
         daq.start_waveform_playback()
@@ -966,6 +969,7 @@ def run_ao_optimization(
             metric_to_use,
             num_averaged_frames,
             opm_nidaq=daq,
+            image_rows=timing.image_rows if timing else slice(None),
             stop_requested=stop_requested,
             gaussian_prior=GaussianSpotPrior() if metric_to_use == "gauss_2d" else None,
         )

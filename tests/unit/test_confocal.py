@@ -15,12 +15,12 @@ def plan(*, projection_ms=300, **settings):
 
 def test_confocal_projection_timing():
     timing = plan()
-    assert timing.roi == (100, 700, 1900, 900)
+    assert timing.roi == (100, 680, 1900, 940)
     assert timing.scan_rows == 868
     assert timing.line_us == pytest.approx(300_000 / 868)
     assert timing.exposure_ms == pytest.approx((32 * timing.line_us + 3.029411) / 1000)
-    assert timing.gate_ms == pytest.approx(868 * timing.line_us / 1000)
-    assert timing.delay_ms == 0
+    assert timing.gate_ms == pytest.approx(311.8)
+    assert timing.delay_ms == pytest.approx(3 * timing.line_us / 1000)
 
 
 def test_same_projection_while_selecting_depth():
@@ -31,9 +31,9 @@ def test_same_projection_while_selecting_depth():
     for offset in (-128, 0, 128):
         narrow = plan(width_rows=128, offset_rows=offset)
         assert narrow.line_us == wide.line_us
-        assert narrow.gate_ms == wide.gate_ms
+        assert narrow.projection_ms == wide.projection_ms
         assert narrow.delay_ms == pytest.approx(
-            (abs(offset) + offset) * wide.line_us / 1000
+            (3 + abs(offset) + offset) * wide.line_us / 1000
         )
 
 

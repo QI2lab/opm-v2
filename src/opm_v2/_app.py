@@ -32,6 +32,7 @@ from weakref import WeakKeyDictionary, WeakMethod
 
 import numpy as np
 import useq
+from ndv.models import RingBuffer
 from ome_writers import AcquisitionSettings
 from pymmcore_gui import MicroManagerGUI, WidgetAction, create_mmgui
 from pymmcore_gui._qt.QtAds import DockWidgetArea
@@ -535,7 +536,9 @@ def _install_stage_explorer_coverslip_controls(stage_explorer: StageExplorer) ->
     stage_explorer._opm_calibration_controls = controls
 
 
-def _configure_live_preview(preview_dock: CDockWidget | None) -> None:
+def _configure_live_preview(
+    preview_dock: CDockWidget | None, *, controller: OPMAppController | None = None
+) -> None:
     """Keep live-frame display non-reentrant and bounded per timer tick."""
     preview = preview_dock.widget() if preview_dock is not None else None
     if preview is not None and hasattr(preview, "process_events_on_update"):
@@ -548,6 +551,27 @@ def _configure_live_preview(preview_dock: CDockWidget | None) -> None:
         timer_filter = _BoundedLivePreviewTimer(preview)
         preview.installEventFilter(timer_filter)
         preview._opm_bounded_timer_filter = timer_filter
+        if controller is not None:
+            append = preview.append
+
+            def append_field(image: np.ndarray) -> None:
+                """Show the projection field for both Live and Snap."""
+                timing = controller._live_timing
+                if timing and image.shape[0] == timing.roi[3]:
+                    image = image[timing.image_rows]
+                    # NDV tracks the raw camera shape separately from its display buffer.
+                    if (
+                        preview._buffer is None
+                        or preview._buffer.shape[1:] != image.shape
+                    ):
+                        preview._core_dtype = preview._get_core_dtype_shape()
+                        preview._buffer = RingBuffer(
+                            1, dtype=(image.dtype, image.shape)
+                        )
+                        preview._apply_viewer_settings()
+                append(image)
+
+            preview.append = append_field
 
 
 def _transform_stage_explorer_position(
@@ -1809,8 +1833,9 @@ class OPMAppController:
         viewers_manager = getattr(self.win, "_viewers_manager", None)
         if viewers_manager is not None:
             install_acquisition_viewer_cleanup(self.win)
-            viewers_manager.previewViewerCreated.connect(_configure_live_preview)
-            _configure_live_preview(viewers_manager._current_image_preview)
+            configure_preview = partial(_configure_live_preview, controller=self)
+            viewers_manager.previewViewerCreated.connect(configure_preview)
+            configure_preview(viewers_manager._current_image_preview)
 
         stage_explorer_action = self.win.get_action(WidgetAction.STAGE_EXPLORER)
         stage_explorer_action.triggered.connect(
@@ -2412,7 +2437,7 @@ class OPMAppController:
             timing is not None and abs(camera_ms - timing.exposure_ms) <= 0.0001
         )
         exposure_ms = (
-            self._live_plan.gate_ms
+            self._live_plan.projection_ms
             if row_unchanged and self._live_plan is not None
             else round(camera_ms, 1)
         )
@@ -2464,8 +2489,8 @@ class OPMAppController:
         self.opm_nidaq.set_acquisition_params(
             scan_type=scan_type,
             channel_states=channel_states,
-            image_mirror_range_um=image_mirror_range_um,
-            exposure_ms=exposure_ms,
+            image_mirror_range_um=timing.sweep_um if timing else image_mirror_range_um,
+            exposure_ms=timing.gate_ms if timing else exposure_ms,
             laser_blanking=True if timing else daq_config["laser_blanking"],
             simultaneous=active_channel_id in COMBINED_CHANNELS,
         )
