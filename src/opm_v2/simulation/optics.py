@@ -60,6 +60,10 @@ class ObliqueCamera:
         scan_sign = -self.lateral_sign
         # Integrate a moving stage across the exposure, or use the actual
         # internally clocked projection ramp (with its reset excluded).
+        if state.slit_rows is not None:
+            # Integrate at row resolution, independent of the DAC oversampling.
+            count = state.scan_rows
+            galvo_um = galvo_um[np.arange(count) * len(galvo_um) // count]
         sheet = galvo_um[:, 0] * self.mirror_sign
         projection = galvo_um[:, 1] * self.mirror_sign
         if state.travel_um:
@@ -76,6 +80,15 @@ class ObliqueCamera:
         column_psf = np.exp(-0.5 * ((u - dy[:, None] * self.lateral_sign) / sigma) ** 2)
         sheet_psf = np.exp(-0.5 * (normal / sample.sheet_sigma_um) ** 2)
         row_psf = np.exp(-0.5 * ((v - row[..., None]) / sigma) ** 2)
+        if state.slit_rows is not None:
+            rows = np.arange(height)
+            if state.reverse:
+                rows = rows[::-1]
+            distance = rows[None, :] - (
+                np.arange(len(sheet))[:, None] + state.delay_rows
+            )
+            row_psf *= (distance >= 0) & (distance < state.slit_rows)
+            row_psf *= len(sheet) / state.slit_rows
         illuminated_rows = np.mean(sheet_psf[..., None] * row_psf, axis=1)
         dose = state.exposure_ms * (state.powers * state.clock.rising[:5]) / 100
         brightness = (sample.spectra @ dose) / (1 + blur) ** 2

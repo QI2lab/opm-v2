@@ -9,7 +9,10 @@
 | `projection` | Projection live and acquisitions | Sweep both galvos in opposite directions during each exposure. |
 | `stage` | ASI stage scans | Hold both galvos stationary. |
 
-AO uses its own `2d` or `projection` setting. Timelapse holds each mirror plane
+Confocal Live and AO reuse `projection` with a programmable TIMING 2 pulse
+in place of the global exposure signal.
+
+AO uses its own `2d`, `projection` or `confocal projection` setting. Timelapse holds each mirror plane
 for the time series. Acquisition order is `t, p, c` for projection, `t, p, z, c`
 for mirror and stage, and `p, z, t, c` for timelapse.
 

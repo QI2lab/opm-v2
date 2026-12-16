@@ -17,11 +17,12 @@ if TYPE_CHECKING:
 
     from opm_v2.handlers.iterative_data_handler import IterativeDataHandler
     from opm_v2.handlers.opm_data_handler import OpmDataHandler
+    from opm_v2.hardware.confocal import ConfocalTiming
     from opm_v2.simulation.microscope import SimulatedMicroscope
 
 
 import json
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
@@ -31,6 +32,7 @@ from weakref import WeakKeyDictionary, WeakMethod
 
 import numpy as np
 import useq
+from ndv.models import RingBuffer
 from ome_writers import AcquisitionSettings
 from pymmcore_gui import MicroManagerGUI, WidgetAction, create_mmgui
 from pymmcore_gui._qt.QtAds import DockWidgetArea
@@ -59,6 +61,7 @@ from opm_v2.engine.setup_events import (
 )
 from opm_v2.hardware.AOMirror import AOMirror
 from opm_v2.hardware.camera import apply_camera_settings, camera_roi_from_center
+from opm_v2.hardware.confocal import confocal_readout, plan_confocal
 from opm_v2.hardware.core import OPMCore
 from opm_v2.hardware.elveflow_app import (
     check_native_pump_config,
@@ -533,7 +536,9 @@ def _install_stage_explorer_coverslip_controls(stage_explorer: StageExplorer) ->
     stage_explorer._opm_calibration_controls = controls
 
 
-def _configure_live_preview(preview_dock: CDockWidget | None) -> None:
+def _configure_live_preview(
+    preview_dock: CDockWidget | None, *, controller: OPMAppController | None = None
+) -> None:
     """Keep live-frame display non-reentrant and bounded per timer tick."""
     preview = preview_dock.widget() if preview_dock is not None else None
     if preview is not None and hasattr(preview, "process_events_on_update"):
@@ -546,6 +551,27 @@ def _configure_live_preview(preview_dock: CDockWidget | None) -> None:
         timer_filter = _BoundedLivePreviewTimer(preview)
         preview.installEventFilter(timer_filter)
         preview._opm_bounded_timer_filter = timer_filter
+        if controller is not None:
+            append = preview.append
+
+            def append_field(image: np.ndarray) -> None:
+                """Show the projection field for both Live and Snap."""
+                timing = controller._live_timing
+                if timing and image.shape[0] == timing.roi[3]:
+                    image = image[timing.image_rows]
+                    # NDV tracks the raw camera shape separately from its display buffer.
+                    if (
+                        preview._buffer is None
+                        or preview._buffer.shape[1:] != image.shape
+                    ):
+                        preview._core_dtype = preview._get_core_dtype_shape()
+                        preview._buffer = RingBuffer(
+                            1, dtype=(image.dtype, image.shape)
+                        )
+                        preview._apply_viewer_settings()
+                append(image)
+
+            preview.append = append_field
 
 
 def _transform_stage_explorer_position(
@@ -1172,6 +1198,9 @@ class OPMAppController:
         self._opm_acquisition_active = False
         self._opm_scan_footprint_active = False
         self._updating_live_state = False
+        self._live_readout = ExitStack()
+        self._live_timing: ConfocalTiming | None = None
+        self._live_plan: ConfocalTiming | None = None
         self._window_close_filter = None
         self._shutdown_poll_timer = None
         self._shutdown_in_progress = False
@@ -1510,6 +1539,7 @@ class OPMAppController:
                 self.data_handler = None
             if self.opm_nidaq is not None:
                 self._cleanup("reset NI-DAQ outputs", self.opm_nidaq.reset_outputs)
+            self._cleanup("restore Live camera readout", self._release_live_readout)
             if self.elveflow_device is not None:
                 self._cleanup("stop SDK fluidics", self.elveflow_device.shutdown)
                 label = fluidics_settings(self.config)["pump_device"]
@@ -1803,8 +1833,9 @@ class OPMAppController:
         viewers_manager = getattr(self.win, "_viewers_manager", None)
         if viewers_manager is not None:
             install_acquisition_viewer_cleanup(self.win)
-            viewers_manager.previewViewerCreated.connect(_configure_live_preview)
-            _configure_live_preview(viewers_manager._current_image_preview)
+            configure_preview = partial(_configure_live_preview, controller=self)
+            viewers_manager.previewViewerCreated.connect(configure_preview)
+            configure_preview(viewers_manager._current_image_preview)
 
         stage_explorer_action = self.win.get_action(WidgetAction.STAGE_EXPLORER)
         stage_explorer_action.triggered.connect(
@@ -1815,8 +1846,13 @@ class OPMAppController:
         # Track Core connections because the provided core can outlive this window.
         events = self.mmc.events
         mda_events = self.mmc.mda.events
+        settings = self.opm_settings_widget
+        settings.live_table = self.win.get_widget(WidgetAction.CONFIG_GROUPS).table_wdg
+        settings.refresh_live_confocal()
         self._core_signal_connections = [
             (events.systemConfigurationLoaded, self._reload_fluidics),
+            (events.systemConfigurationLoaded, settings.refresh_live_confocal),
+            (events.configDefined, settings.refresh_live_confocal),
             (mda_events.sequenceFinished, self._on_mda_sequence_finished),
             (mda_events.sequenceStarted, self._on_mda_sequence_started),
             (mda_events.eventStarted, self.iterative_widget.on_event_started),
@@ -2037,6 +2073,7 @@ class OPMAppController:
         """Prevent the live preview timer from consuming MDA camera frames."""
         if self.mmc.isSequenceRunning():
             self.mmc.stopSequenceAcquisition()
+        self._release_live_readout()
         self._live_exposure_before_mda = self.mmc.getExposure()
         self._set_stage_explorer_position_polling(False)
 
@@ -2271,6 +2308,7 @@ class OPMAppController:
                 for key in ("center_x", "center_y", "crop_x")
             )
             or old_acq["DAQ"]["laser_blanking"] != new_acq["DAQ"]["laser_blanking"]
+            or old_acq.get("confocal_live") != new_acq.get("confocal_live")
         )
         self.config_store.replace(config)
         self.config["OPM"]["simulate_hardware"] = self.simulate_hardware
@@ -2331,6 +2369,25 @@ class OPMAppController:
         finally:
             self._updating_live_state = False
 
+    def _release_live_readout(self) -> None:
+        """Restore AREA settings without recursively processing property changes."""
+        updating = self._updating_live_state
+        self._updating_live_state = True
+        try:
+            self._live_plan = self._live_timing = None
+            self._live_readout.close()
+        finally:
+            self._updating_live_state = updating
+
+    def _notify_live_timing(
+        self, span: float, exposure_ms: float, timing: ConfocalTiming | str | None
+    ) -> None:
+        """Send camera readback to the optional GUI from either acquisition thread."""
+        if self.opm_settings_widget is not None:
+            self.opm_settings_widget.live_timing_changed.emit(
+                span, self.mmc.getPixelSizeUm(), exposure_ms, timing
+            )
+
     def _update_live_state_once(self) -> None:
         """Apply live camera, DAQ, and channel state after MM config changes.
 
@@ -2351,15 +2408,13 @@ class OPMAppController:
         opm_mode = self.mmc.getProperty("OPM-live-mode", "Label")
         if opm_mode == "0-Standard":
             scan_type = "2d"
-        elif opm_mode == "1-Projection":
+        elif opm_mode in ("1-Projection", "2-Confocal Projection"):
             scan_type = "projection"
         else:
             self.warning("UNKNOWN LIVE MODE", f"OPM-live-mode: {opm_mode}")
             return
 
         camera = str(self.config["Camera"]["camera_id"])
-        current_exposure_ms = round(float(self.mmc.getExposure()), 1)
-        exposure_ms = current_exposure_ms
         image_mirror_range_um = np.round(
             float(self.mmc.getProperty("ImageGalvoMirrorRange", "Position")),
             0,
@@ -2374,39 +2429,92 @@ class OPMAppController:
             for channel_id in self.config["OPM"]["channel_ids"]
         ]
 
-        # Define the y cropping and check for valid exposures
-        if scan_type == "projection":
-            crop_y = int(image_mirror_range_um / self.mmc.getPixelSizeUm())
-            if exposure_ms < MIN_PROJECTION_EXPOSURE:
-                self.warning(
-                    "PROJECTION EXPOSURE TOO LOW",
-                    f"Requested exposure: {exposure_ms} ms",
-                    f"Defaulting to {DEFAULT_PROJECTION_EXPOSURE} ms",
+        # During progressive readout the camera reports the slit integration.
+        # Keep the projection duration until the user edits the exposure.
+        timing = self._live_timing
+        camera_ms = float(self.mmc.getExposure())
+        row_unchanged = (
+            timing is not None and abs(camera_ms - timing.exposure_ms) <= 0.0001
+        )
+        exposure_ms = (
+            self._live_plan.projection_ms
+            if row_unchanged and self._live_plan is not None
+            else round(camera_ms, 1)
+        )
+        if scan_type == "projection" and exposure_ms < MIN_PROJECTION_EXPOSURE:
+            self.warning(
+                "PROJECTION EXPOSURE TOO LOW",
+                f"Requested exposure: {exposure_ms} ms",
+                f"Defaulting to {DEFAULT_PROJECTION_EXPOSURE} ms",
+            )
+            exposure_ms = DEFAULT_PROJECTION_EXPOSURE
+
+        restart_sequence = self.mmc.isSequenceRunning()
+        try:
+            plan = (
+                plan_confocal(
+                    self.config,
+                    image_mirror_range_um,
+                    self.mmc.getPixelSizeUm(),
+                    exposure_ms,
                 )
-                exposure_ms = DEFAULT_PROJECTION_EXPOSURE
-        else:
-            crop_y = int(self.mmc.getProperty("ImageCameraCrop", "Label"))
+                if opm_mode == "2-Confocal Projection"
+                else None
+            )
+            camera_changed = timing and (
+                tuple(self.mmc.getROI()) != timing.roi or not row_unchanged
+            )
+            if plan != self._live_plan or camera_changed:
+                if restart_sequence:
+                    self.mmc.stopSequenceAcquisition()
+                self._release_live_readout()
+                if plan:
+                    # The readout context restores this exposure on exit or MDA handoff.
+                    if round(self.mmc.getExposure(), 1) != exposure_ms:
+                        apply_camera_settings(self.mmc, camera, exposure_ms=exposure_ms)
+                    self._live_timing = self._live_readout.enter_context(
+                        confocal_readout(self.mmc, self.opm_nidaq, plan)
+                    )
+                    self._live_plan = plan
+        except (RuntimeError, ValueError) as exc:
+            if self.mmc.isSequenceRunning():
+                self.mmc.stopSequenceAcquisition()
+            self._release_live_readout()
+            self._notify_live_timing(image_mirror_range_um, exposure_ms, str(exc))
+            raise
+        timing = self._live_timing
+        self._notify_live_timing(image_mirror_range_um, exposure_ms, timing)
 
         # Set the acquisition parameters
         self.opm_nidaq.set_acquisition_params(
             scan_type=scan_type,
             channel_states=channel_states,
-            image_mirror_range_um=image_mirror_range_um,
-            exposure_ms=exposure_ms,
-            laser_blanking=daq_config["laser_blanking"],
+            image_mirror_range_um=timing.sweep_um if timing else image_mirror_range_um,
+            exposure_ms=timing.gate_ms if timing else exposure_ms,
+            laser_blanking=True if timing else daq_config["laser_blanking"],
             simultaneous=active_channel_id in COMBINED_CHANNELS,
         )
 
-        roi = tuple(
-            camera_roi_from_center(
-                (camera_roi["center_x"], camera_roi["center_y"]),
-                (camera_roi["crop_x"], crop_y),
+        if timing:
+            roi = timing.roi
+        else:
+            crop_y = (
+                int(image_mirror_range_um / self.mmc.getPixelSizeUm())
+                if scan_type == "projection"
+                else int(self.mmc.getProperty("ImageCameraCrop", "Label"))
             )
-        )
+            roi = tuple(
+                camera_roi_from_center(
+                    (camera_roi["center_x"], camera_roi["center_y"]),
+                    (camera_roi["crop_x"], crop_y),
+                )
+            )
         roi_changed = tuple(self.mmc.getROI()) != roi
         # Hamamatsu returns quantized exposure readbacks; compare at the same
         # precision used to configure the preview waveform.
-        exposure_changed = current_exposure_ms != exposure_ms
+        exposure_changed = (
+            timing is None and round(self.mmc.getExposure(), 1) != exposure_ms
+        )
         if (
             not roi_changed
             and not exposure_changed
@@ -2414,8 +2522,7 @@ class OPMAppController:
             and self.opm_nidaq.programmed()
         ):
             return
-        restart_sequence = self.mmc.isSequenceRunning()
-        if restart_sequence:
+        if self.mmc.isSequenceRunning():
             self.mmc.stopSequenceAcquisition()
         elif self.opm_nidaq.running():
             self.opm_nidaq.reset_outputs()

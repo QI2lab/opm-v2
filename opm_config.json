@@ -9,11 +9,13 @@
         ],
         "live_modes": [
             "standard",
-            "projection"
+            "projection",
+            "confocal projection"
         ],
         "daq_modes": [
             "2d",
-            "projection"
+            "projection",
+            "confocal projection"
         ],
         "angle_deg": 30.0,
         "camera_Zstage_orientation": "positive",
@@ -156,6 +158,14 @@
             "crop_x": 1900.0,
             "crop_y": 512.0
         },
+        "confocal_live": {
+            "width_rows": 256,
+            "offset_rows": 0.0
+        },
+        "confocal_ao": {
+            "width_rows": 256,
+            "offset_rows": 0.0
+        },
         "AO": {
             "metric": "DCT",
             "mode_delta": 0.3,
@@ -164,21 +174,19 @@
             "num_mode_samples": 3,
             "image_mirror_range_um": 100.0,
             "exposure_ms": 250.0,
-            "ao_mode": "none",
+            "ao_mode": "once at start",
             "num_scan_positions": 3,
             "num_tile_positions": 3,
             "save_dir_path": "f:/optimize_now",
-            "daq_mode": "projection",
-            "lightsheet_mode": "on",
-            "readout_ms": 4.868,
+            "daq_mode": "confocal projection",
             "metric_precision": 10,
             "modes_to_optimize": "spherical first",
-            "metric_acceptance": "accept all",
+            "metric_acceptance": "optimal",
             "num_averaged_frames": 3,
             "mode_accept": "zero",
             "time_interval": 6,
             "active_channel_id": "488nm",
-            "active_channel_power": 20.0,
+            "active_channel_power": 10.0,
             "starting_correction": "system flat",
             "sequential_correction": "use starting correction",
             "alignment_refocus_every_n_modes": 0
@@ -186,14 +194,14 @@
         "DAQ": {
             "channel_states": [
                 false,
-                false,
                 true,
+                false,
                 false,
                 false
             ],
             "channel_powers": [
                 100.0,
-                100.0,
+                10.0,
                 5.0,
                 100.0,
                 100.0

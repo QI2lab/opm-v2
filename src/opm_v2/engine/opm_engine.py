@@ -387,7 +387,10 @@ class OPMEngineV2(MDAEngine):
     def _configure_ao_imaging(self, camera: dict, settings: dict) -> None:
         """Prepare camera and illumination for AO measurements."""
         self.opmDAQ.clear_tasks()
-        self.configure_camera(camera["camera_crop"], camera["exposure_ms"])
+        # Confocal AO owns a complete camera session around each optimization,
+        # including the switch back to the preceding sensor mode and ROI.
+        if "confocal" not in settings:
+            self.configure_camera(camera["camera_crop"], camera["exposure_ms"])
         self.configure_lasers(settings)
 
     def setup_sequence(self, sequence: MDASequence) -> SummaryMetaV1 | None:

@@ -13,6 +13,7 @@ from opm_v2.engine.opm_custom_events import (
 from opm_v2.engine.setup_events import OPMEventBuilder
 
 
+@pytest.mark.parametrize("ao_daq", ["projection", "confocal projection"])
 @pytest.mark.parametrize("mode", ["projection", "mirror", "stage"])
 @pytest.mark.parametrize(
     "ao_mode",
@@ -27,6 +28,7 @@ from opm_v2.engine.setup_events import OPMEventBuilder
 def test_ao_schedule_and_camera_order(
     mode,
     ao_mode,
+    ao_daq,
     demo_core,
     workspace_tmp_path,
     opm_config_factory,
@@ -41,6 +43,9 @@ def test_ao_schedule_and_camera_order(
             "acq_config": {
                 "AO": {
                     "ao_mode": ao_mode,
+                    "daq_mode": ao_daq,
+                    "exposure_ms": 10,
+                    "image_mirror_range_um": 16,
                     "num_scan_positions": 2,
                     "num_tile_positions": 2,
                 },
@@ -85,6 +90,11 @@ def test_ao_schedule_and_camera_order(
                     if payload[apply_key]:
                         actual.append(("apply", payload["pos_idx"]))
                     else:
+                        settings = payload["ao_dict"] if is_grid else payload
+                        assert settings["daq_mode"] == ao_daq
+                        assert ("confocal" in settings) == (
+                            ao_daq == "confocal projection"
+                        )
                         actual.append(
                             ("optimize", payload["time_idx"], payload["pos_idx"])
                         )

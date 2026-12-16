@@ -23,6 +23,12 @@ from pymmcore_gui._qt.QtWidgets import (
     QWidget,
 )
 
+from opm_v2.hardware.confocal import (
+    CONFOCAL,
+    DEFAULT_CONFOCAL,
+    ConfocalTiming,
+    plan_confocal,
+)
 from opm_v2.utils.ao_policy import SEQUENTIAL_CORRECTIONS
 from opm_v2.utils.laser_modes import (
     INTERLEAVED,
@@ -36,12 +42,12 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from pymmcore_gui._qt.QtWidgets import QTableWidget
+
 MIN_AO_POSITIONS = 1
 MAX_AO_POSITIONS = 20
 MAX_AO_ITERATIONS = 10
 MAX_STAGE_RANGE = 1000
-MIN_READOUT_MS = 4.867647
-MAX_READOUT_MS = 963.8
 
 
 class OPMSettingsV2(QWidget):
@@ -51,6 +57,7 @@ class OPMSettingsV2(QWidget):
     run_requested = Signal()
     stop_requested = Signal()
     picard_shutter_requested = Signal(bool)
+    live_timing_changed = Signal(float, float, float, object)
 
     def __init__(self, config_path: Path, parent: QWidget | None = None) -> None:
         """Initialize settings controls from an OPM configuration file.
@@ -69,6 +76,19 @@ class OPMSettingsV2(QWidget):
             config = json.load(config_file)
 
         self.config = config
+        acq = config["acq_config"]
+        defaults = DEFAULT_CONFOCAL
+        for section in ("confocal_live", "confocal_ao"):
+            saved = acq.get(section, {})
+            acq[section] = {k: saved.get(k, v) for k, v in defaults.items()}
+            defaults = acq[section]
+        if CONFOCAL not in config["OPM"]["daq_modes"]:
+            config["OPM"]["daq_modes"].append(CONFOCAL)
+        self._live_projection = None
+        self.live_table: QTableWidget | None = None
+        self._live_timing: ConfocalTiming | str | None = None
+        self._pixel_size = config["OPM"]["pixel_size_um"]
+        self.live_timing_changed.connect(self._show_live_timing)
         self.widgets = {}
         self.create_ui()
         self.update_config()
@@ -220,21 +240,27 @@ class OPMSettingsV2(QWidget):
             dbspbx.valueChanged.connect(connect_to_fn)
         return dbspbx
 
-    def _add_ao_row[W: QWidget](
+    def _add_setting_row[W: QWidget](
         self,
+        section: str,
+        layout: QFormLayout,
         factory: Callable[..., W],
         key: str,
         label: str,
         **kwargs: Any,
     ) -> W:
-        """Create, display, and bind one AO setting to the configuration.
+        """Bind a form row to an acquisition setting.
 
         Parameters
         ----------
+        section : str
+            Configuration section to update.
+        layout : QFormLayout
+            Form containing this control.
         factory : callable
             Existing Qt control factory.
         key : str
-            Field in the AO settings dictionary.
+            Field in the selected settings dictionary.
         label : str
             Visible form-row label.
         **kwargs : Any
@@ -245,10 +271,10 @@ class OPMSettingsV2(QWidget):
         QWidget
             Typed control bound to the settings change signal.
         """
-        kwargs.setdefault("value", self.config["acq_config"]["AO"][key])
+        kwargs.setdefault("value", self.config["acq_config"][section][key])
         widget = factory(connect_to_fn=self.update_config, **kwargs)
-        self.widgets["AO"][key] = widget
-        self.layout_ao_main.addRow(label, widget)
+        self.widgets[section][key] = widget
+        layout.addRow(label, widget)
         return widget
 
     def _create_ao_settings(self) -> None:
@@ -258,9 +284,10 @@ class OPMSettingsV2(QWidget):
         self.group_ao_main = QGroupBox("AO optimization settings")
         self.layout_ao_main = QFormLayout(self.group_ao_main)
         self.widgets["AO"] = {}
-        combo = partial(self._add_ao_row, self.create_combobox, width=125)
-        spin = partial(self._add_ao_row, self.create_spinbox)
-        decimal = partial(self._add_ao_row, self.create_dbspinbox)
+        row = partial(self._add_setting_row, "AO", self.layout_ao_main)
+        combo = partial(row, self.create_combobox, width=125)
+        spin = partial(row, self.create_spinbox)
+        decimal = partial(row, self.create_dbspinbox)
 
         self.cmbx_ao_starting_correction = combo(
             "starting_correction", "Starting correction:", items=opm["ao_mirror_states"]
@@ -288,7 +315,9 @@ class OPMSettingsV2(QWidget):
         self.cmbx_ao_modes = combo(
             "modes_to_optimize", "Modes to Opt.:", items=opm["ao_modes_to_optimize"]
         )
-        self.cmbx_ao_daq_mode = combo("daq_mode", "DAQ mode:", items=opm["daq_modes"])
+        self.cmbx_ao_daq_mode = combo(
+            "daq_mode", "DAQ mode:", items=opm["daq_modes"], width=180
+        )
         self.cmbx_ao_active_channel = combo(
             "active_channel_id", "Active Channel", items=opm["channel_ids"], width=80
         )
@@ -300,7 +329,7 @@ class OPMSettingsV2(QWidget):
         )
         self.spbx_ao_mirror_range = decimal(
             "image_mirror_range_um",
-            "Projection/Image mirror range (µ):",
+            "Projection/Image mirror range (µm):",
             value=int(ao["image_mirror_range_um"]),
             min=5,
             max=250,
@@ -346,16 +375,128 @@ class OPMSettingsV2(QWidget):
             min=MIN_AO_POSITIONS,
             max=MAX_AO_POSITIONS,
         )
-        self.cmbx_ao_camera_mode = combo(
-            "lightsheet_mode", "LS camera mode:", items=["on", "off"], width=80
+
+    def _confocal_controls(self, *, ao: bool) -> QGroupBox:
+        """Keep Live edits independent of the AO run snapshot."""
+        section = "confocal_ao" if ao else "confocal_live"
+        box = QGroupBox("AO confocal projection" if ao else "Live confocal projection")
+        form = QFormLayout(box)
+        self.widgets[section] = {}
+        row = partial(self._add_setting_row, section, form)
+        slit = row(
+            self.create_spinbox, "width_rows", "Slit width (rows)", min=3, max=2303
         )
-        self.spbx_readout_time = decimal(
-            "readout_ms",
-            "LS camera readout time (ms):",
-            min=MIN_READOUT_MS,
-            max=MAX_READOUT_MS,
-            precision=3,
+        offset = row(
+            self.create_dbspinbox,
+            "offset_rows",
+            "Timing offset (rows)",
+            min=-2304,
+            max=2304,
+            precision=2,
+            width=110,
         )
+        offset.setToolTip(
+            "Positive offsets delay the projection by this many row intervals."
+        )
+        slit.setKeyboardTracking(False)
+        offset.setKeyboardTracking(False)
+        summary = QLabel()
+        summary.setWordWrap(True)
+        form.addRow(summary)
+        if ao:
+            self.ao_timing = summary
+            self.copy_live_button = QPushButton("Copy Live settings to AO")
+            self.copy_live_button.clicked.connect(self._copy_live_confocal)
+            form.addRow(self.copy_live_button)
+        else:
+            self.live_timing = summary
+        return box
+
+    def refresh_live_confocal(self, *_args: object) -> None:
+        """Keep the Live controls under the mode preset, including after a reload."""
+        table = self.live_table
+        if table is None:
+            return
+        modes = table.findItems("OPM-live-mode", Qt.MatchFlag.MatchExactly)
+        if not modes:
+            self.widgets.pop("confocal_live", None)
+            return
+        mode_row = modes[0].row()
+        row = mode_row + 1
+        group = table.cellWidget(row, 0)
+        if group is None:
+            group = self._confocal_controls(ao=False)
+            table.insertRow(row)
+            table.setSpan(row, 0, 1, 2)
+            table.setCellWidget(row, 0, group)
+        preset = table.cellWidget(mode_row, 1)
+        active = preset is not None and preset.value() == "Confocal Projection"
+        group.setEnabled(active)
+        timing = self._live_timing if active else None
+        self.live_timing.setVisible(timing is not None)
+        if timing is not None:
+            self.live_timing.setText(
+                timing if isinstance(timing, str) else self._timing_text(timing)
+            )
+        table.resizeRowToContents(row)
+
+    def _copy_live_confocal(self) -> None:
+        """Copy the current forward sweep, slit and offset just once."""
+        live = self.config["acq_config"]["confocal_live"]
+        for key, field in self.widgets["confocal_ao"].items():
+            with QSignalBlocker(field):
+                field.setValue(live[key])
+        if self._live_projection is not None:
+            span, exposure = self._live_projection
+            with (
+                QSignalBlocker(self.spbx_ao_mirror_range),
+                QSignalBlocker(self.spbx_ao_exposure),
+            ):
+                self.spbx_ao_mirror_range.setValue(span)
+                self.spbx_ao_exposure.setValue(exposure)
+        self.update_config()
+
+    @staticmethod
+    def _timing_text(timing: ConfocalTiming) -> str:
+        """Show the common projection duration and derived camera timing."""
+        return (
+            f"Projection {timing.projection_ms:g} ms · {timing.line_us:.3f} µs/row\n"
+            f"Row exposure {timing.exposure_ms:.3f} ms · "
+            f"Offset {timing.offset_rows * timing.line_us / 1000:+.3f} ms"
+        )
+
+    def _show_live_timing(
+        self,
+        span: float,
+        pixel_size: float,
+        exposure_ms: float,
+        timing: ConfocalTiming | str | None,
+    ) -> None:
+        """Display camera readbacks on the GUI thread, including after MDA."""
+        self._live_projection = span, exposure_ms
+        self._pixel_size = pixel_size
+        self._live_timing = timing
+        self.refresh_live_confocal()
+        self._show_ao_timing()
+
+    def _show_ao_timing(self) -> None:
+        """Preview the AO slit geometry without changing the live camera."""
+        active = self.cmbx_ao_daq_mode.currentText() == CONFOCAL
+        self.group_ao_confocal.setVisible(active)
+        if not active:
+            return
+        try:
+            span = self.spbx_ao_mirror_range.value()
+            plan = plan_confocal(
+                self.config,
+                span,
+                self._pixel_size,
+                self.spbx_ao_exposure.value(),
+                ao=True,
+            )
+            self.ao_timing.setText(self._timing_text(plan))
+        except ValueError as exc:
+            self.ao_timing.setText(str(exc))
 
     def _create_mode_settings(self) -> None:
         """Build acquisition mode, autofocus, and shutter controls."""
@@ -689,6 +830,7 @@ class OPMSettingsV2(QWidget):
     def create_ui(self) -> None:
         """Assemble the settings groups and acquisition actions."""
         self._create_ao_settings()
+        self.group_ao_confocal = self._confocal_controls(ao=True)
         self._create_mode_settings()
         self._create_channel_settings()
         self._create_scan_settings()
@@ -724,6 +866,7 @@ class OPMSettingsV2(QWidget):
 
         self.main_layout = QVBoxLayout()
         self.main_layout.addWidget(self.group_ao_main)
+        self.main_layout.addWidget(self.group_ao_confocal)
         self.main_layout.addWidget(self.group_opm_settings)
         self.main_layout.addWidget(self.group_scan_settings)
         self.main_layout.addWidget(self.group_channels)
@@ -767,6 +910,7 @@ class OPMSettingsV2(QWidget):
         """
         settings_enabled = not running
         for group in (
+            self.group_ao_confocal,
             self.group_ao_main,
             self.group_opm_settings,
             self.group_scan_settings,
@@ -907,6 +1051,7 @@ class OPMSettingsV2(QWidget):
                 config["acq_config"][section][key] = value
 
         config["acq_config"]["opm_mode"] = self.cmbx_opm_mode.currentText()
+        self._show_ao_timing()
         config["acq_config"]["o2o3_mode"] = self.cmbx_o2o3_mode.currentText()
         self.spbx_alignment_refocus.setEnabled(
             self.cmbx_ao_mode.currentText() == "optimize now"

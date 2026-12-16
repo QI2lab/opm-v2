@@ -10,6 +10,15 @@ from tests._specimen import grid_phantom, set_grid_aberration
 
 from opm_v2.engine.opm_custom_events import create_ao_grid_event
 from opm_v2.hardware.camera import INTERNAL_TRIGGER_PROPERTIES
+from opm_v2.hardware.confocal import (
+    DELAY,
+    KIND,
+    LINE,
+    PERIOD,
+    SOURCE,
+    confocal_readout,
+    plan_confocal,
+)
 from opm_v2.utils import sensorless_ao
 from opm_v2.utils.ao_policy import PREVIOUS_AO, PREVIOUS_Z, USE_START
 from opm_v2.utils.position_tools import plan_ao_grid, tile_footprints_um
@@ -37,6 +46,43 @@ def projection_microscope(mock_instrument, mock_microscope, opm_config_factory):
     daq.start_waveform_playback()
     yield devices
     devices.drivers.daq.failure = None
+
+
+@pytest.mark.parametrize("bad_line", [False, True], ids=["quantized", "invalid-line"])
+def test_confocal_readback_and_restore(
+    projection_microscope, opm_config_factory, monkeypatch, bad_line
+):
+    devices = projection_microscope
+    core, daq = devices.core, devices.daq
+    config = opm_config_factory(mode="projection", camera_shape=(32, 16))
+    plan = plan_confocal(config, 16, core.getPixelSizeUm(), 10, ao=True)
+    original = core.getROI(), core.getExposure()
+    write = core.setProperty
+
+    def quantize(camera, prop, value):
+        if prop == LINE and bad_line:
+            value = float(value) + 1
+        if prop == PERIOD:
+            value = np.floor(float(value) * 1000) / 1000
+        write(camera, prop, value)
+
+    monkeypatch.setattr(core, "setProperty", quantize)
+    readout = confocal_readout(core, daq, plan)
+    if bad_line:
+        with pytest.raises(RuntimeError, match="line interval"), readout:
+            pytest.fail("Unverified camera timing was accepted")
+    else:
+        with readout as actual:
+            assert actual.gate_ms == np.floor(plan.gate_ms * 1000) / 1000
+            assert actual.exposure_ms == core.getExposure()
+            assert core.getProperty(devices.camera, SOURCE) == "VSYNC"
+            assert not daq.running()
+    assert (core.getROI(), core.getExposure()) == original
+    assert core.getProperty(devices.camera, "SENSOR MODE") == "AREA"
+    assert core.getProperty(devices.camera, KIND) == "EXPOSURE"
+    assert core.getProperty(devices.camera, SOURCE) == "READOUT END"
+    assert float(core.getProperty(devices.camera, DELAY)) == 0
+    assert not daq.running()
 
 
 def _fail_snaps(monkeypatch, devices, *outcomes):

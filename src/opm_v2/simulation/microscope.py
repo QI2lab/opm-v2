@@ -11,6 +11,15 @@ import numpy as np
 from pymmcore_plus import PropertyType
 
 from opm_v2.hardware.camera import INTERNAL_TRIGGER_PROPERTIES, STAGE_TRIGGER_PROPERTIES
+from opm_v2.hardware.confocal import (
+    DELAY,
+    EXPOSURE_OFFSET_US,
+    KIND,
+    LINE,
+    PERIOD,
+    POLARITY,
+    SOURCE,
+)
 from opm_v2.hardware.stage import XY_SPEED_PROPERTIES
 from opm_v2.simulation.daq import CameraExposure
 from opm_v2.simulation.optics import ObliqueCamera
@@ -42,6 +51,10 @@ class FrameState:
     voltage: np.ndarray
     alignment_open: bool
     travel_um: float = 0.0
+    slit_rows: int | None = None
+    delay_rows: float = 0.0
+    scan_rows: int = 0
+    reverse: bool = False
 
 
 @dataclass(frozen=True)
@@ -141,11 +154,26 @@ class SimulatedMicroscope:
             },
             (self.camera, "CONVERSION FACTOR OFFSET"): str(self.optics.offset_adu),
             (self.camera, "CONVERSION FACTOR COEFF"): "1.0",
+            (self.camera, "SENSOR MODE"): "AREA",
+            (self.camera, "READOUT DIRECTION"): "FORWARD",
+            (self.camera, LINE): "0.0049",
+            (self.camera, f"{LINE} UNITS"): "MILLISECONDS",
+            (self.camera, "OUTPUT TRIGGER PERIOD UNITS"): "SECONDS",
+            (self.camera, "OUTPUT TRIGGER DELAY UNITS"): "SECONDS",
+            (self.camera, KIND): "EXPOSURE",
+            (self.camera, POLARITY): "POSITIVE",
+            (self.camera, SOURCE): "READOUT END",
+            (self.camera, DELAY): "0.0",
+            (self.camera, PERIOD): "0.001",
             (config["PLC"]["name"], config["PLC"]["position"]): "0",
             (config["PLC"]["name"], config["PLC"]["cellconfig"]): "0",
             **dict.fromkeys(self.laser_keys, "0"),
         }
         self._allowed = {
+            (self.camera, "SENSOR MODE"): ("AREA", "PROGRESSIVE"),
+            (self.camera, "READOUT DIRECTION"): ("FORWARD", "BACKWARD"),
+            (self.camera, KIND): ("EXPOSURE", "PROGRAMABLE", "LOW"),
+            (self.camera, SOURCE): ("READOUT END", "VSYNC"),
             (self.camera, "Trigger"): ("NORMAL", "START"),
             (self.camera, "TriggerPolarity"): ("POSITIVE", "NEGATIVE"),
             (self.camera, "TRIGGER SOURCE"): ("INTERNAL", "EXTERNAL"),
@@ -256,6 +284,8 @@ class SimulatedMicroscope:
             )
         previous = self.properties[key]
         self.properties[key] = str(value)
+        if key == (self.camera, "SENSOR MODE") and value == "AREA":
+            self.properties[self.camera, "READOUT DIRECTION"] = "FORWARD"
         if previous != self.properties[key] and device in (self.xy, self.camera):
             self.core.events.propertyChanged.emit(device, prop, self.properties[key])
 
@@ -332,8 +362,21 @@ class SimulatedMicroscope:
         driver = self._daq_driver
         exposure = float(core.getExposure())
         clocked = driver.running
+        progressive = self.properties[self.camera, "SENSOR MODE"] == "PROGRESSIVE"
+        slit_rows = None
+        delay_rows = 0.0
+        scan_rows = 0
+        gate = exposure
+        if progressive:
+            assert self.properties[self.camera, KIND] == "PROGRAMABLE"
+            assert self.properties[self.camera, SOURCE] == "VSYNC"
+            gate = float(self.properties[self.camera, PERIOD])
+            line_us = float(self.properties[self.camera, LINE])
+            slit_rows = round((1000 * exposure - EXPOSURE_OFFSET_US) / line_us)
+            delay_rows = 1000 * float(self.properties[self.camera, DELAY]) / line_us
+            scan_rows = round(1000 * gate / line_us)
         clock = (
-            driver.expose(exposure)
+            driver.expose(gate)
             if clocked
             else CameraExposure(
                 driver.digital.copy(),
@@ -354,6 +397,10 @@ class SimulatedMicroscope:
             voltage=self._mirror_driver.get_voltage(),
             alignment_open=self._shutter_driver.device.State == "Open",
             travel_um=travel_um,
+            slit_rows=slit_rows,
+            delay_rows=delay_rows,
+            scan_rows=scan_rows,
+            reverse=self.properties[self.camera, "READOUT DIRECTION"] == "BACKWARD",
         )
         self._last_image = self.render(state)
         return self._last_image.copy()
