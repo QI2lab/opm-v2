@@ -140,10 +140,10 @@ class FluidicsController:
         """Apply changed gains while the pump is stopped."""
         device = self.settings["pump_device"]
         for prop, value in (("PIGainP0", p), ("PIGainI0", i)):
-            if (
-                self.mmc.hasProperty(device, prop)
-                and float(self.mmc.getProperty(device, prop)) != value
-            ):
+            if not self.mmc.hasProperty(device, prop):
+                continue
+            current = self.mmc.getProperty(device, prop)
+            if current != "" and float(current) != value:
                 self.mmc.setProperty(device, prop, value)
 
     def set_flow(self, flow_ul_min: float) -> None:
