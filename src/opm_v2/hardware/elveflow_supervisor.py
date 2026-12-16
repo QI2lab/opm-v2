@@ -24,10 +24,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _LOG = logging.getLogger(__name__)
+_PRESSURE_PAUSE_S = 10.0
 
 
 class ElveflowSupervisor:
-    """Monitor idle and active sessions, restoring only communication failures.
+    """Monitor pump sessions and resume interrupted program flow.
 
     The IO lock serializes heartbeat, user commands, and recovery. A separate
     state lock lets STOP revoke the pending output before waiting for that IO
@@ -41,11 +42,13 @@ class ElveflowSupervisor:
         client_factory: Callable[..., ElveflowClient] = ElveflowClient,
         stop_requested: Callable[[], bool] | None = None,
         fault_callback: Callable[[str], None] | None = None,
+        program_active: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self._factory = client_factory
         self._stop_requested = stop_requested
         self._fault_callback = fault_callback
+        self._program_active = program_active or (lambda: False)
         self._io_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self._closing = threading.Event()
@@ -111,14 +114,24 @@ class ElveflowSupervisor:
         return client
 
     def _accept(self, snapshot: dict) -> dict:
+        stopped_at = snapshot.get("pressure_stopped_at")
         if snapshot.get("fault"):
             kind = (
                 ElveflowConnectionError
-                if snapshot.get("recoverable")
+                if snapshot.get("recoverable") and stopped_at is None
                 else ElveflowError
             )
             raise kind(snapshot["fault"])
         with self._state_lock:
+            if stopped_at is not None and self._state == "Ready":
+                self._pause_started = stopped_at
+                self._state = "Recovering"
+                self._last_failure = "Pressure limit reached. Pausing for 10 seconds."
+                self._record_incident(stopped_at)
+                self._journal("pressure_stop", desired_flow_ul_min=self._desired_flow)
+            elif stopped_at is None and "pressure_stopped_at" in self._last:
+                self._finish_pause()
+                self._state = "Ready"
             self._last = dict(snapshot)
             self._last_good = monotonic()
             self._output_state = snapshot["mode"]
@@ -151,6 +164,8 @@ class ElveflowSupervisor:
         if self._client is None:
             raise ElveflowConnectionError("No SDK session is connected")
         try:
+            if operation == "flow" and self._program_active():
+                operation = "program_flow"
             return self._accept(self._client.request(operation, value))
         except Exception:
             with self._state_lock:
@@ -235,8 +250,8 @@ class ElveflowSupervisor:
             intent = self._intent
         if self._closing.is_set():
             return False
-        if flow:
-            self._exchange("flow", flow)
+        if flow and "pressure_stopped_at" in self._exchange("flow", flow):
+            raise ElveflowError("Pressure limit reached immediately on restart")
         # STOP can arrive while the vendor is acknowledging resume.
         # Confirm it before declaring the session recovered.
         self._revoke_if_cancelled()
@@ -245,6 +260,35 @@ class ElveflowSupervisor:
         if revoked:
             self._exchange("stop")
         return bool(flow) and not revoked
+
+    def _record_incident(self, began: float) -> None:
+        while self._incidents and (
+            began - self._incidents[0] > self.config.recovery_incident_window_s
+        ):
+            self._incidents.popleft()
+        self._incidents.append(began)
+
+    def _resume_after_pressure_stop(self, sample: dict) -> None:
+        """Use the heartbeat to keep STOP responsive throughout the pause."""
+        if not self._desired_flow:
+            self._exchange("stop")
+            return
+        if not self._program_active():
+            raise ElveflowError("Program ended during pressure pause")
+        if len(self._incidents) > self.config.recovery_incident_limit:
+            raise ElveflowError("Repeated recovery limit reached")
+        if (
+            sample["sdk_read_completed_s"]
+            < sample["pressure_stopped_at"] + _PRESSURE_PAUSE_S
+        ):
+            return
+        if sample["pressure_mbar"] >= self.config.pressure_limit_mbar:
+            raise ElveflowError("Pressure still at the limit after 10 seconds")
+        if abs(sample["flow_ul_min"]) > self.config.flow_limit_ul_min:
+            raise ElveflowError("Flow above the limit after pressure stop")
+        if self._restore_flow():
+            self._recoveries += 1
+            self._journal("pressure_resumed", active_pause_s=self._pause_total)
 
     def _recover(self, error: ElveflowConnectionError) -> None:
         began = monotonic()
@@ -257,11 +301,7 @@ class ElveflowSupervisor:
             if self._desired_flow:
                 # Include the failed request's detection/deadline interval.
                 self._pause_started = self._last_good
-            while self._incidents and (
-                began - self._incidents[0] > self.config.recovery_incident_window_s
-            ):
-                self._incidents.popleft()
-            self._incidents.append(began)
+            self._record_incident(began)
         self._journal(
             "recovery_started",
             reason=str(error),
@@ -346,10 +386,15 @@ class ElveflowSupervisor:
             if operation == "flow" and intent != self._intent:
                 raise ElveflowError("Output request superseded by STOP")
             try:
-                self._exchange(operation, value)
+                sample = self._exchange(operation, value)
+                if "pressure_stopped_at" in sample:
+                    self._resume_after_pressure_stop(sample)
                 if self._revoke_if_cancelled() and operation == "flow":
                     self._exchange("stop")
             except ElveflowConnectionError as error:
+                if self._state == "Recovering":
+                    self._latch(str(error))
+                    raise
                 self._recover(error)
                 if operation == "gains":
                     try:
@@ -367,15 +412,20 @@ class ElveflowSupervisor:
             return self.snapshot()
 
     def _heartbeat(self) -> None:
-        while not self._closing.wait(self.config.heartbeat_interval_s):
+        delay = self.config.heartbeat_interval_s
+        while not self._closing.wait(delay):
+            delay = self.config.heartbeat_interval_s
             if self._state == "Fault":
                 continue
             try:
                 # No GUI polling or image acquisition is required for monitoring.
                 cancelled = self._revoke_if_cancelled()
-                self.request(
+                status = self.request(
                     "stop" if cancelled and self._output_state != "Off" else "snapshot"
                 )
+                if "pressure_stopped_at" in status:
+                    resume_at = status["pressure_stopped_at"] + _PRESSURE_PAUSE_S
+                    delay = min(delay, max(0.0, resume_at - monotonic()))
             except Exception:
                 pass  # request() either recovered or latched and journaled the fault.
 

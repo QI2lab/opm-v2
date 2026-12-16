@@ -1381,6 +1381,7 @@ class OPMAppController:
             self.config,
             stop_requested=self._pump_stop_requested,
             fault_callback=self._on_pump_fault,
+            program_active=lambda: self._iterative_end is not None,
         )
 
     def _reload_fluidics(self) -> None:

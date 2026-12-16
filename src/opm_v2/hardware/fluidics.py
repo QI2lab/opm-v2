@@ -175,11 +175,16 @@ class FluidicsController:
         if state == "Ready" and self.flow_ul_min > 0:
             target = float(self.mmc.getProperty(device, self.settings["flow_property"]))
             if target != self.flow_ul_min:
-                raise RuntimeError("Fluidics pump did not restore the requested flow")
+                # A pressure stop can zero the target between the two reads.
+                state = self.mmc.getProperty(device, "ConnectionState")
+                if state != "Recovering":
+                    raise RuntimeError(
+                        "Fluidics pump did not restore the requested flow"
+                    )
         return state, pause
 
     def wait(self, seconds: float) -> None:
-        """Count healthy step time, preserving the remainder across reconnection."""
+        """Count healthy step time across pressure stops and reconnections."""
         deadline = monotonic() + seconds
         _, last_pause = self._pump_health()
         while True:
