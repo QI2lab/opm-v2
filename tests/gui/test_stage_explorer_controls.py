@@ -205,7 +205,7 @@ def test_projection_mosaic_recovers_specimen_landmarks(
     demo_core.setPixelSizeAffine(pixel_config, (*affine[0], 0, *affine[1], 0))
     demo_core.setZPosition(0)
     demo_core.waitForSystem()
-    load_demo_live_controls(demo_core)
+    load_demo_live_controls(demo_core, projection_rows=32)
     demo_core.setExposure(50)
     config = opm_config_factory(
         mode="projection",
