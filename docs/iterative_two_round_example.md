@@ -33,10 +33,9 @@ round,source,time,pump
    Select the MVP port and disable valve simulation when using connected valves.
    Close ESI so the SDK can own the OB1 connection.
 2. Confirm that the configured flow limit permits **500 µL/min**. This is
-   **0.5 mL/min**, within the attached sensor's **5 mL/min** range. The configured
-   pressure stop still applies: the default is 100 mbar, and the experiment stops
-   if reaching the requested flow exceeds that threshold. Use limits qualified
-   for your tubing and sample.
+   **0.5 mL/min**, within the attached sensor's **5 mL/min** range. OPM stops
+   flow when measured pressure exceeds `Fluidics.elveflow.pressure_limit_mbar`
+   in `opm_config.json`. Use a limit qualified for your tubing and sample.
 3. Open **Iterative Experiments**, load the CSV, and click **Run first fluidics
    round**. B01, B02, B03, and B04 each run for five minutes. The pump stops at
    the first `SETUP`, after the initial labeling steps.
