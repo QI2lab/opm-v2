@@ -1,4 +1,4 @@
-"""Execute MDA fluidics actions using Micro-Manager and the MVP driver."""
+"""Control manual and MDA fluidics using Micro-Manager and the MVP driver."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from copy import deepcopy
 from time import monotonic, sleep
 from typing import TYPE_CHECKING
 
+from opm_v2.hardware.elveflow_sdk import ElveflowConfig
 from opm_v2.hardware.HamiltonMVP import HamiltonMVP, ValveOperationCancelled
 
 if TYPE_CHECKING:
@@ -68,13 +69,25 @@ class FluidicsController:
         *,
         stop_requested: Callable[[], bool],
     ) -> None:
-        """Keep one immutable hardware configuration for an MDA run."""
+        """Keep a separate hardware configuration for each controller."""
         self.mmc = mmc
         self.settings = deepcopy(settings)
         self.stop_requested = stop_requested
         self.valves: HamiltonMVP | None = None
         self.flow_ul_min = 0.0
         self._pump_used = False
+
+    def _route(self, source: str) -> list[int]:
+        route = self.settings["source_routes"].get(source)
+        if route is None:
+            raise ValueError(
+                f"Unknown fluidics source {source!r}; configure source_routes"
+            )
+        if len(route) != self.settings["valve_count"] or any(
+            not isinstance(port, int) or not 0 <= port < 8 for port in route
+        ):
+            raise ValueError(f"Invalid MVP route for {source!r}")
+        return route
 
     def validate_program(self, program: Sequence[FluidicsStep]) -> None:
         """Check every source and setpoint before the first hardware command."""
@@ -109,15 +122,7 @@ class FluidicsController:
                 raise ValueError(f"Pump property is read only: {device}.{prop}")
         for step in program:
             if step.command == "FLOW":
-                route = settings["source_routes"].get(step.source)
-                if route is None:
-                    raise ValueError(
-                        f"Unknown fluidics source {step.source!r}; configure source_routes"
-                    )
-                if len(route) != count or any(
-                    not isinstance(port, int) or not 0 <= port < 8 for port in route
-                ):
-                    raise ValueError(f"Invalid MVP route for {step.source!r}")
+                self._route(step.source)
             prop = settings["flow_property"]
             if self.mmc.hasPropertyLimits(device, prop):
                 low = self.mmc.getPropertyLowerLimit(device, prop)
@@ -130,6 +135,16 @@ class FluidicsController:
             raise ValueError(
                 "The pump is reconnecting; wait before starting the program"
             )
+
+    def set_pi(self, p: float, i: float) -> None:
+        """Apply changed gains while the pump is stopped."""
+        device = self.settings["pump_device"]
+        for prop, value in (("PIGainP0", p), ("PIGainI0", i)):
+            if (
+                self.mmc.hasProperty(device, prop)
+                and float(self.mmc.getProperty(device, prop)) != value
+            ):
+                self.mmc.setProperty(device, prop, value)
 
     def set_flow(self, flow_ul_min: float) -> None:
         """Request flow in uL/min; zero disables feedback and applies zero pressure."""
@@ -186,41 +201,63 @@ class FluidicsController:
                     return
             sleep(min(max(deadline - monotonic(), 0.001), 0.05))
 
+    def select_source(self, source: str, *, valves_only: bool = False) -> None:
+        """Stop the connected pump and route both valves without starting flow."""
+        route = self._route(source)
+        if not valves_only:
+            self.set_flow(0)
+            self.wait(0)
+        if self.valves is None:
+            self.valves = HamiltonMVP(
+                com_port=self.settings["valve_com_port"],
+                num_simulated_valves=(
+                    self.settings["valve_count"]
+                    if self.settings["simulate_valves"]
+                    else 0
+                ),
+                move_timeout_s=self.settings["valve_move_timeout_s"],
+                stop_requested=self.stop_requested,
+            )
+            if self.valves.howManyValves() != self.settings["valve_count"]:
+                self.release_valves()
+                raise RuntimeError("The detected MVP chain does not match valve_count")
+        for valve_id, port_id in enumerate(route):
+            if not valves_only:
+                self.wait(0)
+            if self.stop_requested():
+                raise ValveOperationCancelled("Valve selection cancelled")
+            if not self.valves.changePort(valve_id, port_id, wait_until_done=True):
+                raise RuntimeError(f"MVP valve {valve_id} rejected port {port_id + 1}")
+        settle = float(self.settings["settle_time_s"])
+        if valves_only:
+            sleep(settle)
+        else:
+            self.wait(settle)
+
     def execute(self, step: FluidicsStep) -> None:
         """Execute exactly one event; pressure is zero before valve movement."""
-        self.set_flow(0)
         try:
-            self.wait(0)
             if step.command == "FLOW":
-                if self.valves is None:
-                    self.valves = HamiltonMVP(
-                        com_port=self.settings["valve_com_port"],
-                        num_simulated_valves=(
-                            self.settings["valve_count"]
-                            if self.settings["simulate_valves"]
-                            else 0
-                        ),
-                        move_timeout_s=self.settings["valve_move_timeout_s"],
-                        stop_requested=self.stop_requested,
-                    )
-                    if self.valves.howManyValves() != self.settings["valve_count"]:
-                        raise RuntimeError(
-                            "The detected MVP chain does not match valve_count"
-                        )
-                route = self.settings["source_routes"][step.source]
-                for valve_id, port_id in enumerate(route):
-                    self.wait(0)
-                    if not self.valves.changePort(
-                        valve_id, port_id, wait_until_done=True
-                    ):
-                        raise RuntimeError(
-                            f"MVP valve {valve_id} rejected port {port_id + 1}"
-                        )
-                self.wait(float(self.settings["settle_time_s"]))
+                self.select_source(step.source)
+                # Manual tuning must not change the gains used by a program.
+                config = self.settings["elveflow"]
+                self.set_pi(
+                    config.get("gain_p", ElveflowConfig.gain_p),
+                    config.get("gain_i", ElveflowConfig.gain_i),
+                )
                 self.set_flow(step.pump)
+            else:
+                self.set_flow(0)
+                self.wait(0)
             self.wait(step.duration_s)
         finally:
             self.set_flow(0)
+
+    def release_valves(self) -> None:
+        """Release the serial port so another controller can take ownership."""
+        if self.valves is not None:
+            self.valves.close()
+            self.valves = None
 
     def close(self) -> None:
         """Release pressure even if the valve transport cannot be closed."""
@@ -228,6 +265,4 @@ class FluidicsController:
             if self._pump_used:
                 self.set_flow(0)
         finally:
-            if self.valves is not None:
-                self.valves.close()
-                self.valves = None
+            self.release_valves()
