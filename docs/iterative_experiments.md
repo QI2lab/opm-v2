@@ -86,8 +86,10 @@ COM port, SDK/runtime paths, gains, software limits, and recovery settings.
 The attached controller is **COM3**, serial **48V200000096049**, with **P = I = 0.01**
 and a **5000 µL/min (5 mL/min)** sensor. Close ESI before launching. Flow writes
 use `FlowRateSetpoint0`. `PressureSetpoint0` accepts only zero;
-it disables feedback and stops flow. The pressure limit is a software
-stop threshold, not a separate pressure-program setting.
+it disables feedback and stops flow. If a reagent step reaches the software
+pressure limit, the pump stops for 10 seconds. Once pressure is below the
+limit, the same valve route and flow target are used for the remaining time.
+If pressure is still at the limit after the pause, the program stops.
 
 The default configuration uses the **real pump and two simulated MVP units**.
 Select `Fluidics.elveflow.backend = "Simulator"` to simulate the pump through
