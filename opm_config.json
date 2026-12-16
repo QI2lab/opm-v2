@@ -84,7 +84,7 @@
         "pressure_property": "PressureSetpoint0",
         "simulate_valves": true,
         "valve_count": 2,
-        "valve_com_port": "",
+        "valve_com_port": "COM8",
         "elveflow": {
             "backend": "SDK",
             "port": "COM3",
