@@ -81,6 +81,7 @@ from opm_v2.utils.fluidics_program import first_image_index
 from opm_v2.utils.laser_modes import COMBINED_CHANNELS
 from opm_v2.utils.script_io import create_run_directory
 from opm_v2.widgets._calibration_controls import StageExplorerCalibrationControls
+from opm_v2.widgets._fluidics_controller import FluidicsControllerWidget
 from opm_v2.widgets._iterative_experiments import IterativeExperimentsWidget
 from opm_v2.widgets._stage_explorer import StageExplorer
 
@@ -90,6 +91,7 @@ MIN_PROJECTION_EXPOSURE = 50  # ms
 DEFAULT_PROJECTION_EXPOSURE = 150
 OPM_WIDGET_KEY = "opm.settings"
 ITERATIVE_WIDGET_KEY = "opm.iterative"
+FLUIDICS_WIDGET_KEY = "opm.fluidics"
 OPM_PREVIEW_INTERVAL_MS = 250
 LIVE_DISPLAY_INTERVAL_MS = 33
 MAX_LIVE_FRAMES_PER_TICK = 64
@@ -963,29 +965,30 @@ def _ensure_opm_widget_registered() -> None:
     WidgetActionInfo.for_key(
         WidgetAction.STAGE_EXPLORER
     ).create_widget = _create_opm_stage_explorer
-    try:
-        WidgetActionInfo.for_key(OPM_WIDGET_KEY)
-    except KeyError:
-        WidgetActionInfo(
-            key=OPM_WIDGET_KEY,
-            text="OPM Settings",
-            create_widget=_create_opm_settings_widget,
-            dock_area=DockWidgetArea.LeftDockWidgetArea,
-        )
-    try:
-        WidgetActionInfo.for_key(ITERATIVE_WIDGET_KEY)
-    except KeyError:
-        WidgetActionInfo(
-            key=ITERATIVE_WIDGET_KEY,
-            text="Iterative Experiments",
-            create_widget=_create_iterative_widget,
-            dock_area=DockWidgetArea.LeftDockWidgetArea,
-        )
+    for key, title, create in (
+        (OPM_WIDGET_KEY, "OPM Settings", _create_opm_settings_widget),
+        (ITERATIVE_WIDGET_KEY, "Iterative Experiments", _create_iterative_widget),
+        (FLUIDICS_WIDGET_KEY, "Fluidics Controller", _create_fluidics_widget),
+    ):
+        try:
+            WidgetActionInfo.for_key(key)
+        except KeyError:
+            WidgetActionInfo(
+                key=key,
+                text=title,
+                create_widget=create,
+                dock_area=DockWidgetArea.LeftDockWidgetArea,
+            )
 
 
 def _create_iterative_widget(parent: MicroManagerGUI) -> IterativeExperimentsWidget:
     """Build the iterative tab through the standard GUI widget registry."""
     return IterativeExperimentsWidget(parent.opm_controller.config, parent)
+
+
+def _create_fluidics_widget(parent: MicroManagerGUI) -> FluidicsControllerWidget:
+    """Build the manual controls without opening a serial connection."""
+    return FluidicsControllerWidget(parent.opm_controller, parent)
 
 
 def _create_opm_stage_explorer(parent: QWidget | None) -> StageExplorer:
@@ -1029,12 +1032,13 @@ def enhance_main_window(main_window: MicroManagerGUI) -> OPMSettingsV2:
                 opm_dock, mda_dock.dockAreaWidget()
             )
         mda_dock.raise_()
-    main_window.get_widget(ITERATIVE_WIDGET_KEY)
-    iterative_dock = main_window.get_dock_widget(ITERATIVE_WIDGET_KEY)
-    if iterative_dock.dockAreaWidget() is not opm_dock.dockAreaWidget():
-        main_window.dock_manager.addDockWidgetTabToArea(
-            iterative_dock, opm_dock.dockAreaWidget()
-        )
+    for key in (ITERATIVE_WIDGET_KEY, FLUIDICS_WIDGET_KEY):
+        main_window.get_widget(key)
+        dock = main_window.get_dock_widget(key)
+        if dock.dockAreaWidget() is not opm_dock.dockAreaWidget():
+            main_window.dock_manager.addDockWidgetTabToArea(
+                dock, opm_dock.dockAreaWidget()
+            )
     return widget
 
 
@@ -1173,6 +1177,7 @@ class OPMAppController:
         self.mda_widget = None
         self.opm_settings_widget = None
         self.iterative_widget = None
+        self.fluidics_widget = None
         self.opm_ao_mirror = None
         self.opm_nidaq = None
         self.opm_picard_shutter = None
@@ -1251,6 +1256,7 @@ class OPMAppController:
             self._simulation.configure_live_powers()
         self.opm_settings_widget = enhance_main_window(self.win)
         self.iterative_widget = self.win.get_widget(ITERATIVE_WIDGET_KEY)
+        self.fluidics_widget = self.win.get_widget(FLUIDICS_WIDGET_KEY)
         prepare_preview = WeakMethod(self.prepare_live_preview_after_mda)
 
         def post_teardown() -> None:
@@ -1351,6 +1357,8 @@ class OPMAppController:
         """Read cancellation flags without taking UniMMCore's device lock."""
         if self._shutdown_in_progress or self._shutdown_complete:
             return True
+        if self.fluidics_widget is not None and self.fluidics_widget.cancel.is_set():
+            return True
         if self.opm_engine is not None:
             return self.opm_engine._fluidics_stop_requested()
         return self.mmc is not None and self.mmc.mda.status.cancel_requested
@@ -1364,9 +1372,9 @@ class OPMAppController:
             self.mmc.mda.cancel()
         self.warning("FLUIDICS PUMP FAULT", reason)
 
-    def initialize_fluidics(self) -> None:
-        """Keep the SDK pump initialized across SETUP and all imaging rounds."""
-        if not fluidics_settings(self.config)["enabled"]:
+    def initialize_fluidics(self, *, manual: bool = False) -> None:
+        """Connect at startup when enabled or on explicit manual request."""
+        if not manual and not fluidics_settings(self.config)["enabled"]:
             return
         self.elveflow_device = load_elveflow(
             self.mmc,
@@ -1540,6 +1548,8 @@ class OPMAppController:
             if self.opm_nidaq is not None:
                 self._cleanup("reset NI-DAQ outputs", self.opm_nidaq.reset_outputs)
             self._cleanup("restore Live camera readout", self._release_live_readout)
+            if self.fluidics_widget is not None:
+                self._cleanup("close manual fluidics", self.fluidics_widget.shutdown)
             if self.elveflow_device is not None:
                 self._cleanup("stop SDK fluidics", self.elveflow_device.shutdown)
                 label = fluidics_settings(self.config)["pump_device"]
@@ -1801,6 +1811,9 @@ class OPMAppController:
         self.iterative_widget.label_requested.connect(self.run_initial_fluidics)
         self.iterative_widget.run_requested.connect(self.run_iterative_experiment)
         self.iterative_widget.stop_requested.connect(self.request_opm_stop)
+        self.win.get_dock_widget(FLUIDICS_WIDGET_KEY).closed.connect(
+            self.fluidics_widget.stop_flow
+        )
         self.opm_settings_widget.picard_shutter_requested.connect(
             self.set_picard_shutter_open
         )
@@ -2647,6 +2660,11 @@ class OPMAppController:
         widget = self.iterative_widget
         if widget is None or not widget.program or widget.cursor >= len(widget.program):
             return
+        if self.fluidics_widget.busy:
+            widget.status_label.setText(
+                "Finish manual commands and stop flow in Fluidics Controller first."
+            )
+            return
         start = widget.cursor
         if initial_labeling and start != 0:
             return
@@ -2742,7 +2760,9 @@ class OPMAppController:
                     encoding="utf-8",
                 )
             self.update_config_snapshot(config)
+            self.fluidics_widget.release_valves()
             self._iterative_end = end
+            self.fluidics_widget.refresh()
             widget.set_busy(True, own_run=True)
             widget.status_label.setText(
                 f"Running program rows {start + 1}-{end} through MDA."
@@ -2762,6 +2782,7 @@ class OPMAppController:
 
     def _poll_iterative_state(self) -> None:
         """Update Qt controls after the MDA worker and writer relay both exit."""
+        self.fluidics_widget.refresh()
         widget = self.iterative_widget
         if widget is None:
             return

@@ -39,6 +39,19 @@ Launch the instrument:
 uv run opm-v2 --config opm_config.json --mm-config OPM_mmgr.cfg
 ```
 
+## Manual fluidics
+
+Open **Fluidics Controller** to test valves and flow without a CSV. Choose a
+[named source](docs/iterative_experiments.md#hardware-and-simulation) and press
+**Move valves**. For physical valves, clear **Simulate valves** and enter the
+MVP serial port. The pump connection is independent of valve simulation.
+
+Use **Connect pump** if the pump is disconnected. Set P and I while stopped,
+then press **Apply PI** or **Start flow**. **Measured flow** shows the sensor
+reading in µL/min. **Update flow** changes the target while running. **STOP flow**
+or closing the dock stops manual output. Iterative programs use the configured
+gains and take exclusive control of fluidics while running.
+
 ## Iterative experiments
 
 Use the **Iterative Experiments** tab to load a `round,source,time,pump` CSV.
