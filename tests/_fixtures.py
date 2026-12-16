@@ -186,6 +186,7 @@ class OpmConfigFactory:
                     },
                     "AO": {
                         "ao_mode": "none",
+                        "daq_mode": "projection",
                         "starting_correction": "system flat",
                         "sequential_correction": "use starting correction",
                         "metric": "DCT",
