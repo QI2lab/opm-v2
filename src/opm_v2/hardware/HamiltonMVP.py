@@ -81,8 +81,8 @@ class HamiltonMVP(AbstractValve):
 
         # Define important serial characters
         self.acknowledge = "\x06"
-        self.carriage_return = "\x13"
-        self.negative_acknowledge = "\x21"
+        self.carriage_return = "\r"
+        self.negative_acknowledge = "\x15"
         self.read_length = 64
         self.char_offset = 97  # offset to convert int current_device
         # to ascii addresses (0=a, 1=b, ...)
@@ -353,12 +353,14 @@ class HamiltonMVP(AbstractValve):
             actual_response = actual_response[len(echo) :]
         actual_response = actual_response.strip("\r\n\x13")
 
-        # Check for negative acknowledge
-        if actual_response == self.negative_acknowledge:
+        # Accept both ASCII NAK and the legacy 0x21 response.
+        if actual_response in (self.negative_acknowledge, "\x21"):
             return ("Negative Acknowledge", False, response)
 
-        # Check for acknowledge
-        if actual_response == self.acknowledge:
+        # Queries need a value after the ACK. Commands only need the ACK.
+        if dictionary:
+            actual_response = actual_response.removeprefix(self.acknowledge)
+        elif actual_response == self.acknowledge:
             return ("Acknowledge", True, response)
 
         # Parse provided dictionary with response

@@ -18,7 +18,9 @@ if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
 
 
-def load_demo_live_controls(core: CMMCorePlus, live_mode: str = "1-Projection") -> None:
+def load_demo_live_controls(
+    core: CMMCorePlus, live_mode: str = "1-Projection", *, projection_rows: int = 160
+) -> None:
     """Install the native demo adapters used by the OPM live presets."""
     # Preset observers require complete property sets, not intermediate definitions.
     with block_core(core.events):
@@ -32,8 +34,10 @@ def load_demo_live_controls(core: CMMCorePlus, live_mode: str = "1-Projection") 
             core.defineStateLabel(label, 0, state)
         core.loadDevice("ImageGalvoMirrorRange", "DemoCamera", "DStage")
         core.initializeDevice("ImageGalvoMirrorRange")
-        # Allow the default 150 ms projection within the Fusion BT line-time range.
-        core.setPosition("ImageGalvoMirrorRange", 160 * core.getPixelSizeUm())
+        # The 160-row default accommodates a 150 ms confocal sweep.
+        core.setPosition(
+            "ImageGalvoMirrorRange", projection_rows * core.getPixelSizeUm()
+        )
         core.waitForDevice("ImageGalvoMirrorRange")
         core.defineStateLabel("Laser", 1, "405nm")
         modes = ("0-Standard", "1-Projection", "2-Confocal Projection")

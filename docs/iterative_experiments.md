@@ -37,12 +37,15 @@ The column names and time units follow
 
 ```csv
 round,source,time,pump
-1,B01,0.5,50.25
+1,ab1,0.5,50.25
 1,PAUSE,5,0
 1,SETUP,0,0
 1,IMAGE,0,0
-2,B15,0.5,50
-2,RUN,0,0
+2,blk,0.5,50
+2,PAUSE,0.25,0
+2,adpt1,0.5,50
+2,PAUSE,5,0
+2,IMAGE,0,0
 ```
 
 Replace example flow rates, source assignments, and durations with your protocol.
@@ -69,9 +72,30 @@ selector. `50.25` means 50.25 µL/min, not mbar or mL/min.
   OPM MDA imaging plan, including its AO/autofocus policy and native time plan.
 - `SETUP` requires `time=0,pump=0`. It zeros pressure and stops for imaging setup.
 
-Named reagents such as `SSC` or `IMAGING BUFFER` can be added to `source_routes`
-in `opm_config.json`. The reference project's four-valve reagent lookup is
-replaced by the two-valve mapping below. Use `SETUP` for manual intervention.
+## Source names and valve ports
+
+Enter the name in the CSV `source` column. Names are case-insensitive and
+OPM displays them in uppercase. The table lists the physical port numbers
+on the two Hamilton MVP valves.
+
+| Source | Valve 1 port | Valve 2 port |
+| --- | ---: | ---: |
+| `ab1` | 2 | 1 |
+| `adpt1` | 3 | 1 |
+| `iri1` | 4 | 1 |
+| `dnase` | 5 | 1 |
+| `ab2` | 6 | 1 |
+| `adpt2` | 7 | 1 |
+| `iri2` | 8 | 1 |
+| `pbs` | 1 | 1 |
+| `blk` | 1 | 2 |
+
+Valve 1 port 1 links to valve 2. Check the tubing before running the short
+example, which selects `blk` on valve 2 port 2 at the start of round 2.
+
+A custom `Fluidics.source_routes` in `opm_config.json` replaces the default
+mapping. Use uppercase keys and zero-based port indices in the configuration.
+For example, `"AB1": [1, 0]` selects physical ports 2 and 1.
 
 ## Hardware and simulation
 
@@ -86,24 +110,19 @@ COM port, SDK/runtime paths, gains, software limits, and recovery settings.
 The attached controller is **COM3**, serial **48V200000096049**, with **P = I = 0.01**
 and a **5000 µL/min (5 mL/min)** sensor. Close ESI before launching. Flow writes
 use `FlowRateSetpoint0`. `PressureSetpoint0` accepts only zero;
-it disables feedback and stops flow. The pressure limit is a software
-stop threshold, not a separate pressure-program setting.
+it disables feedback and stops flow. If a reagent step reaches the software
+pressure limit, the pump stops for 10 seconds. Once pressure is below the
+limit, the same valve route and flow target are used for the remaining time.
+If pressure is still at the limit after the pause, the program stops.
 
-The default configuration uses the **real pump and two simulated MVP units**.
+The instrument is configured for the **real pump and two simulated MVP units**.
+If the pump is disconnected, click **Connect pump** in **Fluidics Controller**.
+To use both physical valves, enter **COM8** in **MVP serial port** and clear
+**Simulate Hamilton MVP valves (two units)**.
 Select `Fluidics.elveflow.backend = "Simulator"` to simulate the pump through
 the same UniMMCore properties and worker lifecycle. Demo mode forces this backend
-and simulated valves. The program has no pump-simulation bypass. To connect real valves, enter their serial port and disable valve
-simulation. The adapted reference MVP driver uses 9600 baud, 7 data bits,
+and simulated valves. The MVP driver uses 9600 baud, 7 data bits,
 odd parity, and one stop bit, with bounded motion waits and cancellation.
-
-| Source | First MVP physical port | Second MVP physical port |
-| --- | --- | --- |
-| B01-B07 | 2-8 | 1 |
-| B08-B15 | 1 (link) | 1-8 |
-
-`Fluidics.source_routes` stores **zero-based** port indices for each valve,
-matching `HamiltonMVP.changePort`: B01 is `[1,0]`, B08 is `[0,0]`, and B15 is
-`[0,7]`. The UI/physical ports in the table above are one based.
 
 ## MDA execution and output
 

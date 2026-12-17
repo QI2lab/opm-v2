@@ -61,9 +61,14 @@ it does not guarantee zero measured flow through the sample.
 
 The worker samples at 10 Hz, validates finite readbacks, checks the sensor's
 5000 µL/min rating, and stops on its configured pressure/flow thresholds.
-These checks are software stops, not hardware pressure clamps. Safety and
-configuration faults prevent automatic resumption; unload/reinitialize before
-restarting after resolving the cause.
+Pressure can exceed a software threshold between samples.
+During an iterative flow step, reaching the software pressure limit disables
+feedback and commands zero pressure. After 10 seconds, OPM checks the pressure
+and resumes the same target for the remaining time if pressure is below the limit.
+The valves stay put. STOP or cancellation prevents resumption. Pressure stops
+count toward the existing recovery incident limit. Manual pressure trips,
+unconfirmed stops, and other safety faults still require reinitialization.
+
 Initialization includes acquisition warmup because the SDK initially exposes
 zero-filled cached measurements.
 

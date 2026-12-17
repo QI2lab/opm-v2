@@ -480,7 +480,7 @@ def test_stage_explorer_export_activates_unambiguous_mda_positions(
 ) -> None:
     """Export a real Stage Explorer ROI with and without a fitted plane."""
     if live_mode is not None:
-        load_demo_live_controls(demo_core, live_mode)
+        load_demo_live_controls(demo_core, live_mode, projection_rows=32)
         demo_core.setConfig("Camera-CropY", "16-px")
     config_path = opm_config_factory.write(
         opm_config_factory(mode="projection"),
@@ -886,7 +886,7 @@ def test_stage_explorer_selected_roi_uses_current_mm_channel_preset(
             }
         },
     )
-    load_demo_live_controls(demo_core, live_mode)
+    load_demo_live_controls(demo_core, live_mode, projection_rows=32)
     demo_core.setConfig("Camera-CropY", "16-px")
     demo_core.setExposure(150)
     controller, _ = mock_app(preview_config, "opm_explorer_scan.json")

@@ -61,6 +61,7 @@ def load_elveflow(
     *,
     stop_requested: Callable[[], bool],
     fault_callback: Callable[[str], None],
+    program_active: Callable[[], bool] | None = None,
     simulate: bool | None = None,
 ) -> ElveflowOB1:
     """Initialize one explicitly configured pump at zero, cleaning up on failure."""
@@ -84,6 +85,7 @@ def load_elveflow(
         sdk,
         stop_requested=stop_requested,
         fault_callback=fault_callback,
+        program_active=program_active,
     )
     core.loadPyDevice(label, pump)
     try:

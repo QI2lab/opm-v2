@@ -363,19 +363,29 @@ class SimulatedSession:
         self.stop()
 
 
-def _sample(session: Any, config: ElveflowConfig, fault: str) -> dict:
+def _sample(
+    session: Any, config: ElveflowConfig, fault: str, *, program_flow: bool = False
+) -> dict:
     pressure, flow = session.read()
     if not math.isfinite(pressure) or not math.isfinite(flow):
         raise ElveflowSafetyError("Non-finite pressure or flow readback")
     if abs(flow) > SENSOR_FULL_SCALE_UL_MIN:
         raise ElveflowSafetyError("Flow readback exceeds the 5000 uL/min sensor range")
+    pause = {}
     if session.mode != "Off" and (
-        pressure > config.pressure_limit_mbar or abs(flow) > config.flow_limit_ul_min
+        pressure >= config.pressure_limit_mbar or abs(flow) > config.flow_limit_ul_min
     ):
-        raise ElveflowSafetyError(
-            f"Software stop threshold exceeded: {pressure} mbar, {flow} uL/min"
-        )
+        if not program_flow or abs(flow) > config.flow_limit_ul_min:
+            raise ElveflowSafetyError(
+                f"Software stop threshold exceeded: {pressure} mbar, {flow} uL/min"
+            )
+        try:
+            session.stop()
+        except ElveflowError as error:
+            raise ElveflowSafetyError(f"Pressure stop unconfirmed: {error}") from error
+        pause["pressure_stopped_at"] = monotonic()
     return {
+        **pause,
         "pressure_mbar": pressure,
         "flow_ul_min": flow,
         "flow_target_ul_min": session.flow_target,
@@ -407,6 +417,7 @@ def _worker(connection: Connection, config: ElveflowConfig) -> None:
             handler.close()
     session = (SDKSession if config.backend == "SDK" else SimulatedSession)(config)
     fault, snapshot = "", {}
+    program_flow = False
     try:
         session.initialize()
         snapshot = _sample(session, config, fault)
@@ -425,7 +436,11 @@ def _worker(connection: Connection, config: ElveflowConfig) -> None:
                         continue
                     if fault and operation not in {"stop", "snapshot"}:
                         raise ElveflowError(fault)
-                    if operation == "flow":
+                    if operation in {"flow", "program_flow", "stop"}:
+                        # Keep the stop timestamp across polls until acknowledged.
+                        snapshot.pop("pressure_stopped_at", None)
+                        program_flow = operation == "program_flow"
+                    if operation in {"flow", "program_flow"}:
                         session.set_flow(value)
                     elif operation == "gains":
                         session.set_gains(*value)
@@ -433,7 +448,9 @@ def _worker(connection: Connection, config: ElveflowConfig) -> None:
                         session.stop()
                     elif operation != "snapshot":
                         raise ElveflowError(f"Unknown operation: {operation}")
-                    snapshot.update(_sample(session, config, fault))
+                    snapshot.update(
+                        _sample(session, config, fault, program_flow=program_flow)
+                    )
                     connection.send((request_id, True, snapshot))
                 except Exception as error:
                     failure = _stop_after_failure(session, snapshot, error)
@@ -441,7 +458,9 @@ def _worker(connection: Connection, config: ElveflowConfig) -> None:
                     connection.send((request_id, False, failure))
             if monotonic() >= next_poll:
                 try:
-                    snapshot.update(_sample(session, config, fault))
+                    snapshot.update(
+                        _sample(session, config, fault, program_flow=program_flow)
+                    )
                 except Exception as error:
                     fault = _stop_after_failure(session, snapshot, error)["message"]
                 next_poll = monotonic() + config.poll_interval_s

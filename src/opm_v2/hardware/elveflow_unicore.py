@@ -34,11 +34,13 @@ class ElveflowOB1(GenericDevice):
         *,
         stop_requested: Callable[[], bool] | None = None,
         fault_callback: Callable[[str], None] | None = None,
+        program_active: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         self.config = config or ElveflowConfig()
         self.stop_requested = stop_requested
         self.fault_callback = fault_callback
+        self.program_active = program_active
         self._client: ElveflowSupervisor | None = None
         self._offline_snapshot: dict = {
             "pressure_mbar": 0.0,
@@ -183,6 +185,7 @@ class ElveflowOB1(GenericDevice):
                 self.config,
                 stop_requested=self.stop_requested,
                 fault_callback=self.fault_callback,
+                program_active=self.program_active,
             )
         except Exception as error:
             self._offline_snapshot.update(
