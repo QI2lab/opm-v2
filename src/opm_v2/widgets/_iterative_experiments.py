@@ -24,7 +24,7 @@ from qtpy.QtCore import Slot
 
 from opm_v2.engine.opm_custom_events import ACTION_FLUIDICS
 from opm_v2.handlers.iterative_data_handler import ITERATIVE_METADATA_KEY
-from opm_v2.hardware.fluidics import fluidics_settings
+from opm_v2.hardware.fluidics import MVP_SOURCES, fluidics_settings
 from opm_v2.utils.fluidics_program import first_image_index, load_fluidics_program
 
 if TYPE_CHECKING:
@@ -87,9 +87,10 @@ class IterativeExperimentsWidget(QWidget):
             "Load a program. SETUP stops for ROI and AO configuration."
         )
         self.status_label.setWordWrap(True)
+        sources = config.get("Fluidics", {}).get("source_routes", MVP_SOURCES)
         instructions = QLabel(
             "Use CSV columns round,source,time,pump. Time is in minutes and flow is in µL/min.\n"
-            f"Choose a source ({', '.join(settings['source_routes'])}) "
+            f"Choose a source ({', '.join(sources)}) "
             "or use PAUSE, SETUP, IMAGE or RUN.\n"
             "Label first, configure imaging in the standard MDA / OPM controls, "
             "then Continue. Each IMAGE repeats that imaging plan."

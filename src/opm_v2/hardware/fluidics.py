@@ -17,9 +17,11 @@ if TYPE_CHECKING:
 
     from opm_v2.utils.fluidics_program import FluidicsStep
 
+MVP_SOURCES = ("AB1", "ADPT1", "IRI1", "DNASE", "AB2", "ADPT2", "IRI2", "PBS", "BLK")
+
 
 def default_source_routes() -> dict[str, list[int]]:
-    """Map reagent names and B01..B15 to two eight-port MVPs.
+    """Map reagent names to two eight-port MVPs.
 
     Lists contain zero-based physical port indices for every valve in the
     chain, matching HamiltonMVP.changePort. The last valve has eight sources;
@@ -29,8 +31,7 @@ def default_source_routes() -> dict[str, list[int]]:
         **{f"B{index:02}": [index, 0] for index in range(1, 8)},
         **{f"B{index:02}": [0, index - 8] for index in range(8, 16)},
     }
-    names = ("AB1", "ADPT1", "IRI1", "DNASE", "AB2", "ADPT2", "IRI2", "PBS", "BLK")
-    for index, name in enumerate(names, start=1):
+    for index, name in enumerate(MVP_SOURCES, start=1):
         routes[name] = routes[f"B{index:02}"].copy()
     return routes
 
